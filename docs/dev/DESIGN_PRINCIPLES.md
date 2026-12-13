@@ -196,7 +196,7 @@
      - **系统光标与 PointerLock 态**（`cursor_state`）可在 `<0.1ms` 内瞬时区分 3D 操控态与弹窗/菜单/结算态；
      - **局部帧间差分**（`roi_diff`）专克闪烁图标、动态预警环与脉冲按钮；
      - **跨模态时间窗融合**（`fusions`）把音画信号联合共现，大幅压低复杂特效下的误触发。
-   - 若某关键信号源或采样手段在引擎里尚不存在，应视为**通用引擎缺口**登记到 `docs/ENGINE_GAPS.md`，而非在任务流里勉强硬凑。
+   - 若某关键信号源或采样手段在引擎里尚不存在，应视为**通用引擎缺口**登记到 `docs/dev/ENGINE_GAPS.md`，而非在任务流里勉强硬凑。
 2. **多渠道求真，拒绝闭门编造机制（Multi-Channel Grounding）**：
    - **应用内权威页**：优先用 `explore_action` 翻看设置/键位/教学说明页 OCR 核实真实按键；
    - **动作-效果因果探针**：用 `probe_action_effect` 1 秒实测每个候选按键/长按的真实画面或传感器响应，先验证再写进规则；
@@ -247,9 +247,9 @@
    - 发现静态校验、测试或文档未能提前拦截的真实回归故障。
 2. **四层精准落盘去向（各司其职，不堆砌杂乱笔记）**：
    - **目标应用/游戏机制与实测坐标** → `upsert_project_knowledge`（严格标注 `verification` + `evidence`，用 `supersedes` 清理旧假设）；
-   - **通用引擎能力缺口与演进记录** → `docs/ENGINE_GAPS.md` + 同步 `src/shared/sdk-registry.js` / MCP / `validation.js`；
-   - **通用工程设计原则、控制律规范与反模式案例** → `docs/DESIGN_PRINCIPLES.md`；
-   - **跨对话必须无条件遵守的高优红线** → `MeoAssistant/AGENTS.md` 与工作区根 `AGENTS.md`（保持精炼高信噪比）。
+   - **通用引擎能力缺口与演进记录** → `docs/dev/ENGINE_GAPS.md` + 同步 `src/shared/sdk-registry.js` / MCP / `validation.js`；
+   - **通用工程设计原则、控制律规范与反模式案例** → `docs/dev/DESIGN_PRINCIPLES.md`；
+   - **引擎开发架构宪法** → `docs/dev/ARCHITECTURE.md`（入口分流在 `AGENTS.md`）。
 3. **每次重大改造前的「三问防复发自检」**：
    - ① 我现在选的方案是**全局最优解**，还是在一条低效路径上硬打补丁？
    - ② 引擎里（如 `RouteFollower`、`MapTracker`、`RealtimeController`、`solver`）是否**已有经过实战验证的同类成熟内核**可以抽离复用，而不是另写简陋版本？

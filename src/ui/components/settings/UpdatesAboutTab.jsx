@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Download, RefreshCw, RotateCcw, ExternalLink, Heart, CheckCircle2, AlertTriangle, Loader2, GitBranch,
+  Download, RefreshCw, RotateCcw, ExternalLink, Heart, CheckCircle2, AlertTriangle, Loader2, GitBranch, ShieldCheck,
 } from 'lucide-react';
 
 const REPO_URL = 'https://github.com/LLroday/MeoAssistant';
@@ -19,10 +19,17 @@ function formatBytes(n) {
 export default function UpdatesAboutTab({ health, settings, onChangeSetting, toast }) {
   const [upd, setUpd] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [isElevated, setIsElevated] = useState(false);
+  const [elevating, setElevating] = useState(false);
 
   useEffect(() => {
     let active = true;
     const desk = window.meoDesktop;
+    if (desk?.getBackendInfo) {
+      desk.getBackendInfo().then((info) => {
+        if (active && info) setIsElevated(Boolean(info.isElevated));
+      }).catch(() => {});
+    }
     if (desk?.getUpdateState) {
       desk.getUpdateState().then((s) => {
         if (active && s) setUpd(s);
@@ -85,6 +92,24 @@ export default function UpdatesAboutTab({ health, settings, onChangeSetting, toa
     const res = await window.meoDesktop.installUpdate();
     if (res && !res.ok && res.error) {
       toast?.(`安装失败：${res.error}`, 'error');
+    }
+  };
+
+  const handleRelaunchAdmin = async () => {
+    if (!window.meoDesktop?.relaunchAsAdmin) return;
+    setElevating(true);
+    try {
+      const res = await window.meoDesktop.relaunchAsAdmin();
+      if (res?.alreadyElevated) {
+        setIsElevated(true);
+        toast?.('当前已以管理员身份运行', 'info');
+      } else if (res && !res.ok) {
+        toast?.(res.error || '未能切换至管理员权限', 'warn');
+      }
+    } catch (e) {
+      toast?.(`管理员重启失败：${e.message || e}`, 'error');
+    } finally {
+      setElevating(false);
     }
   };
 
@@ -198,6 +223,30 @@ export default function UpdatesAboutTab({ health, settings, onChangeSetting, toa
         />
         <span className="muted-sm">修改后点击「保存设置」并重新检查更新即可生效。</span>
       </div>
+
+      {window.meoDesktop && (
+        <div className="bench-box mt-10">
+          <div className="row justify-between">
+            <div>
+              <strong>运行权限状态</strong>
+              <div className="muted-sm mt-2">
+                {isElevated
+                  ? '当前已以管理员身份运行，可正常操控管理员权限启动的游戏/应用窗口。'
+                  : '当前为普通用户权限；若目标游戏以管理员身份运行导致键鼠无法生效，可一键提权重启。'}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn small"
+              disabled={isElevated || elevating}
+              onClick={handleRelaunchAdmin}
+            >
+              {elevating ? <Loader2 size={12} className="spin" /> : <ShieldCheck size={12} />}
+              {isElevated ? '已为管理员权限' : '以管理员身份重启'}
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="bench-box mt-10">
         <div className="row justify-between mb-8">

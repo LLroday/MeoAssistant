@@ -24,7 +24,7 @@ Before choosing sensors, explicitly audit all available signal modalities:
 3. **OS / Input State**: `cursor_state` (`<0.1ms` cursor visibility, `pointerLocked`, `cursorHash` for instant menu/modal/3D-mode detection).
 4. **Process-Isolated Audio (WASAPI)**: `meo.audio.start({ mode: "auto" })` + `audio_rms_spike`, `audio_band_energy`, `audio_template_match` (critical for attack telegraphs, warning chimes, rhythm cues, and off-screen events).
 5. **Cross-Modal Temporal Fusion**: `fusions` (`coincide` / `sequence` over `windowMs`) to combine audio + visual cues and eliminate false positives from noisy VFX.
-6. **Gap Check**: If a needed sampling/actuation channel does not exist in the engine, **stop and log an Engine Gap** via `engine-first-rfc` before hacking around it.
+6. **Gap Check**: If a needed sampling/actuation channel does not exist in the engine, inform the user clearly about the capability boundary (only switch to `engine-first-rfc` / `docs/dev/ENGINE_GAPS.md` when the user explicitly asks to develop the engine itself).
 
 ## Phase 3: Multi-Channel Mechanics Grounding (Zero Guessing)
 Ground real controls and mechanics using all applicable channels:
@@ -52,7 +52,7 @@ Before optimizing, anchor objective quality using `save_baseline_benchmark`:
 2. **Verify Prerequisite Harness First**: Never test complex upper-layer combat/policy on top of an unverified 2D navigation/entry/exit harness. Verify the 2D navigation + engagement + safe-exit harness independently with visual screenshots at every stage (and NEVER use blind `else { press ESC }` fallbacks!).
 3. **Visual-Proof Fail-Fast & Single-Fix `reload_engine`**: During live tests, ALWAYS inspect real screenshots (`watch_run(include_screenshot=true)` or phase captures). Abort within 15–20s if the screen deviates — never blind-poll text logs for minutes. After each engine fix, call `reload_engine` (~30ms hot-reload / zero-UAC `full_restart=true`) and re-verify immediately.
 4. Run live tests and call `compare_run_with_baseline({ baseline_id, metrics })`.
-5. **Continual Playbook Distillation**: Whenever live runs or user feedback expose a directional flaw, subtle root cause, or unconsolidated engine kernel, immediately distill it into `project.knowledge`, `docs/DESIGN_PRINCIPLES.md`, `docs/ENGINE_GAPS.md`, and/or `AGENTS.md`.
+5. **Continual Playbook Distillation**: Persist verified app mechanics into `project.knowledge` (and when working as an engine developer, distill engine lessons into `docs/dev/DESIGN_PRINCIPLES.md` / `docs/dev/ENGINE_GAPS.md`).
 6. **Honest Maturity Disclosure (Mandatory on every delivery)**:
    - Clearly separate **verified reliable parts** vs **remaining `heuristic` assumptions**;
    - Report per-rule `ruleEfficacy` (call out any low-efficacy or suspected dead rules);

@@ -3,6 +3,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const { spawn, spawnSync } = require('node:child_process');
 const { app, BrowserWindow, Menu, Tray, nativeImage, shell, ipcMain, dialog, screen } = require('electron');
 const { startBackendServer } = require('../backend/server');
 const { createAppUpdater, REPO_URL } = require('./updater');
@@ -34,7 +35,36 @@ if (process.platform === 'win32') {
 }
 
 const ALLOW_MULTI = process.env.MEO_ALLOW_MULTI === '1';
-const GOT_SINGLE_INSTANCE_LOCK = ALLOW_MULTI ? true : app.requestSingleInstanceLock();
+const IS_ELEVATED_RELAUNCH = process.argv.includes('--elevated-relaunch');
+
+function detectIsElevated() {
+  if (process.platform !== 'win32') return false;
+  try {
+    const r = spawnSync('net', ['session'], { stdio: 'ignore', windowsHide: true, timeout: 2500 });
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+const IS_ELEVATED = detectIsElevated();
+
+function acquireSingleInstanceLock() {
+  if (ALLOW_MULTI) return true;
+  if (app.requestSingleInstanceLock()) return true;
+  if (!IS_ELEVATED_RELAUNCH) return false;
+  // Wait briefly for the previous non-elevated instance to release the lock and port
+  const deadline = Date.now() + 4500;
+  while (Date.now() < deadline) {
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    } catch { break; }
+    if (app.requestSingleInstanceLock()) return true;
+  }
+  return false;
+}
+
+const GOT_SINGLE_INSTANCE_LOCK = acquireSingleInstanceLock();
 if (!GOT_SINGLE_INSTANCE_LOCK) {
   app.quit();
 }
@@ -60,6 +90,7 @@ function getDesktopPrefs() {
     closeToTray: s.close_to_tray !== false,
     autoStart: loginAuto,
     startMinimized: s.start_minimized !== false,
+    isElevated: IS_ELEVATED,
   };
 }
 
@@ -144,6 +175,13 @@ function rebuildTrayMenu() {
       checked: prefs.autoStart,
       click: (item) => applyDesktopPrefs({ autoStart: item.checked }),
     },
+    ...(process.platform === 'win32'
+      ? [{
+          label: IS_ELEVATED ? '当前已以管理员身份运行' : '以管理员身份重启（兼容管理员游戏窗口）',
+          enabled: !IS_ELEVATED,
+          click: () => { void relaunchAsAdmin().catch(() => {}); },
+        }]
+      : []),
     { type: 'separator' },
     {
       label: '检查版本更新',
@@ -180,17 +218,6 @@ function initTray() {
   });
   rebuildTrayMenu();
   return tray;
-}
-
-if (!IS_DEV && process.env.MEO_ALLOW_MULTI !== '1') {
-  const gotLock = app.requestSingleInstanceLock();
-  if (!gotLock) {
-    app.quit();
-  } else {
-    app.on('second-instance', () => {
-      showMainWindow();
-    });
-  }
 }
 
 function buildMenu() {
@@ -382,6 +409,45 @@ async function shutdownBackend() {
   }
 }
 
+async function relaunchAsAdmin() {
+  if (process.platform !== 'win32') {
+    return { ok: false, error: '仅 Windows 支持管理员身份重启' };
+  }
+  if (IS_ELEVATED) {
+    return { ok: true, alreadyElevated: true };
+  }
+  const exePath = process.execPath;
+  const relaunchArgs = IS_PACKAGED
+    ? ['--elevated-relaunch']
+    : [ROOT_DIR, '--elevated-relaunch'];
+  const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+  const argExpr = `@(${relaunchArgs.map(psQuote).join(', ')})`;
+  const psCmd = `Start-Process -FilePath ${psQuote(exePath)} -ArgumentList ${argExpr} -WorkingDirectory ${psQuote(IS_PACKAGED ? path.dirname(exePath) : ROOT_DIR)} -Verb RunAs`;
+
+  const ok = await new Promise((resolve) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd], {
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    child.on('error', () => resolve(false));
+    child.on('exit', (code) => resolve(code === 0));
+  });
+
+  if (!ok) {
+    return { ok: false, cancelled: true, error: '已取消管理员授权或提权失败' };
+  }
+
+  quitting = true;
+  if (tray) {
+    try { tray.destroy(); } catch { /* ignore */ }
+    tray = null;
+  }
+  await shutdownBackend();
+  try { app.releaseSingleInstanceLock(); } catch { /* ignore */ }
+  app.exit(0);
+  return { ok: true };
+}
+
 ipcMain.on('meo:getApiToken', (ev) => {
   ev.returnValue = SESSION_API_TOKEN;
 });
@@ -399,7 +465,9 @@ ipcMain.handle('meo:getBackendInfo', () => ({
   baseUrl: backendHandle?.baseUrl || `http://127.0.0.1:${BACKEND_PORT}`,
   dataDir: DATA_DIR,
   packaged: IS_PACKAGED,
+  isElevated: IS_ELEVATED,
 }));
+ipcMain.handle('meo:relaunchAsAdmin', () => relaunchAsAdmin());
 ipcMain.handle('meo:openCollectorWindow', (_ev, opts) => openOrFocusCollectorWindow(opts || {}));
 ipcMain.handle('meo:setCollectorAlwaysOnTop', (_ev, flag) => {
   if (collectorWindow && !collectorWindow.isDestroyed()) {

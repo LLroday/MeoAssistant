@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('meoDesktop', {
   openDataDir: () => ipcRenderer.invoke('meo:openDataDir'),
   openExternal: (url) => ipcRenderer.invoke('meo:openExternal', url),
   getBackendInfo: () => ipcRenderer.invoke('meo:getBackendInfo'),
+  relaunchAsAdmin: () => ipcRenderer.invoke('meo:relaunchAsAdmin'),
   openCollectorWindow: (opts) => ipcRenderer.invoke('meo:openCollectorWindow', opts || {}),
   setCollectorAlwaysOnTop: (flag) => ipcRenderer.invoke('meo:setCollectorAlwaysOnTop', Boolean(flag)),
   onCollectorFocus: (cb) => {

@@ -19,7 +19,7 @@ Follow this exact procedure before writing engine code (`src/`, `tools/`) or bui
     2. *Sampling & Modality Audit*: "What is the cleanest, highest-SNR real signal in this scenario (pixels/HSV, 360° static pointer symmetry, WASAPI process audio / frequency bands / sound templates, Win32 cursor/PointerLock state, temporal `roi_diff`, or cross-modal `fusions`)? Does the engine provide the sampling, causal probing, offline demo calibration, or multi-track actuation channel I actually need? If NOT, why not?"
     3. *Ergonomics & Reuse Audit*: "Does the engine ALREADY contain a battle-tested kernel (e.g. `RouteFollower`'s 10Hz PD + stop-before-turn alignment, `MapTracker`, `RealtimeController`, `meo.solver`) that should be extracted & shared instead of reinventing a degraded loop?"
   - If solving the problem in a flow requires >30 lines of low-level heuristics, noisy single-modality workarounds, blocking camera/movement loops, or hardcoded state glue, **STOP** — do not quietly work around it.
-  - Record the gap in `docs/ENGINE_GAPS.md` under **Table B (Flow-Driven Universal Primitives)** and switch to the Engine Hat.
+  - Record the gap in `docs/dev/ENGINE_GAPS.md` under **Table B (Flow-Driven Universal Primitives)** and switch to the Engine Hat.
 
 - **Engine Hat (通用闭源平台架构师)**:
   - Never implement a feature named after, scoped to, or tuned solely for one game, one map, one third-party tool, or one keybinding.
@@ -43,7 +43,7 @@ Write out a brief 5-line check in your reasoning / RFC before editing `src/` or 
 1. Keep modules small, cohesive, and single-responsibility (prefer extracting into `src/engine/nav/`, `src/engine/vision/`, etc. rather than growing monolithic files).
 2. **Mandatory Synchronized Exposure (Definition of Done)**: Update `src/shared/sdk-registry.js` (guides, SDK docs, `VALID_MEO_*` symbol tables, recipes), MCP tool schemas/handlers (`src/backend/tools/*`, `bin/mcp-server.js`), node property `help` descriptions (`src/shared/nodes/index.js`), and `src/shared/validation.js` anti-footgun linting in the **same change** — never ship dark features.
 3. Add unit/regression tests covering at least 2 distinct simulated genres/scenarios (and extend `tests/blind-agent-e2e.test.mjs` when adding major MCP/SDK capabilities).
-4. Update `docs/ENGINE_GAPS.md` and `tests/architecture-debt-baseline.json` (only shrink debt, never grow).
+4. Update `docs/dev/ENGINE_GAPS.md` and `tests/architecture-debt-baseline.json` (only shrink debt, never grow).
 5. **Offline Ground-Truth Gate & Single-Fix `reload_engine` Loop**: Verify new vision/heading/state-anchor logic offline on real positive+negative screenshots (`<5°` error, `0%` false positives) before live runs, and use `reload_engine` (~30ms JS hot-reload or zero-UAC `full_restart=true`) to validate each fix immediately instead of batching unverified edits.
-6. **Continual Playbook Distillation**: Whenever user feedback or live debugging uncovers a directional mistake, subtle root cause, or unconsolidated engine kernel, immediately distill it into `project.knowledge`, `docs/DESIGN_PRINCIPLES.md`, and/or `AGENTS.md`.
+6. **Continual Playbook Distillation**: Whenever user feedback or live debugging uncovers a directional mistake, subtle root cause, or unconsolidated engine kernel, immediately distill it into `project.knowledge`, `docs/dev/DESIGN_PRINCIPLES.md`, and/or `docs/dev/ARCHITECTURE.md`.
 7. Run full `npm test` (including `tests/architecture-purity.test.mjs` and `tests/blind-agent-e2e.test.mjs`) and confirm 100% pass.
