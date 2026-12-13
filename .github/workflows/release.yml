@@ -48,15 +48,20 @@ jobs:
       - name: Verify release package prerequisites
         run: npm run dist:verify
 
-      - name: Package Windows NSIS & Portable installers
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if ("${{ github.event_name }}" -eq "push" -or "${{ inputs.publish_mode }}" -eq "always") {
-            npx electron-builder --win nsis portable --publish always
-          } else {
-            npx electron-builder --win nsis portable --publish never
-          }
+      - name: Package Windows NSIS & Portable installers (with latest.yml & .blockmap)
+        run: npx electron-builder --win nsis portable --publish never
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || inputs.publish_mode == 'always'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            release/MeoAssistant-*-Setup.exe
+            release/MeoAssistant-*-Setup.exe.blockmap
+            release/MeoAssistant-*-Portable.exe
+            release/latest.yml
 
       - name: Upload release artifacts (workflow backup)
         uses: actions/upload-artifact@v4
