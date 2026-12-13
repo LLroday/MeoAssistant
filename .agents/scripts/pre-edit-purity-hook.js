@@ -23,13 +23,14 @@ function readStdin() {
   });
 }
 
+const REPO_ROOT = path.resolve(__dirname, '../..');
+
 function isEngineSourcePath(filePath) {
   if (!filePath) return false;
-  const norm = String(filePath).replace(/\\/g, '/').toLowerCase();
-  if (!norm.includes('/meoassistant/')) return false;
-  const after = norm.split('/meoassistant/')[1] || '';
-  if (after.startsWith('tests/') || after.startsWith('data/') || after.startsWith('docs/')) return false;
-  return after.startsWith('src/') || after.startsWith('tools/');
+  const rel = path.relative(REPO_ROOT, path.resolve(String(filePath))).replace(/\\/g, '/').toLowerCase();
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  if (rel.startsWith('tests/') || rel.startsWith('data/') || rel.startsWith('docs/')) return false;
+  return rel.startsWith('src/') || rel.startsWith('tools/');
 }
 
 (async () => {
