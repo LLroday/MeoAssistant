@@ -1,0 +1,28 @@
+node_modules/
+dist/
+release/
+
+# User runtime data (keep directory structure clean for open-source repo)
+data/*
+!data/.gitkeep
+!data/captures/
+data/captures/*
+!data/captures/.gitkeep
+data/runs/
+data/child-session-profiles/
+data/*.log
+data/config.json
+
+# Compiled native binaries & .NET build outputs (rebuilt via npm run build:all or GitHub Actions)
+native/*.exe
+native/visionpro/
+tools/*/bin/
+tools/*/obj/
+
+# Temp / OS files
+*.tmp
+*.tmp.exe
+*.old.exe
+*.old.*.exe
+.DS_Store
+Thumbs.db

@@ -1,0 +1,252 @@
+'use strict';
+
+const { evaluate, isExpr, exprSource } = require('../shared/expr');
+const { num, integer, boolean, text } = require('../shared/util');
+const {
+  toPhysicalPoint,
+  toPhysicalRegion,
+  toPhysicalPointsSpec,
+  scaleAreaThreshold,
+  adaptScalesParam,
+  toLogicalBoxResult,
+} = require('./coord-space');
+
+function copyColorPredParams(when, chk) {
+  if (when.color) {
+    chk.color = text(when.color, '#ffffff');
+    if (when.tolerance !== undefined) chk.tolerance = integer(when.tolerance, 28);
+  }
+  if (when.hsvSpace) chk.hsvSpace = text(when.hsvSpace, 'std');
+  for (const k of ['hMin', 'hMax', 'sMin', 'sMax', 'vMin', 'vMax']) {
+    if (when[k] !== undefined) chk[k] = num(when[k], 0);
+  }
+}
+
+/**
+ * Convert a list of condition specs ({ id, when }) into native winhelper `scan` checks.
+ * Returns { nativeChecks, specList } where each specList item preserves { id, when, isNative }.
+ */
+async function buildScanChecks(ctx, items) {
+  const nativeChecks = [];
+  const specList = [];
+  const sc = typeof ctx?.getCoordScale === 'function' ? ctx.getCoordScale(ctx.window) : null;
+  const rScale = sc?.active ? (sc.sx + sc.sy) * 0.5 : 1;
+  for (let i = 0; i < (items || []).length; i += 1) {
+    const item = items[i];
+    if (!item || item.enabled === false) continue;
+    const id = String(item.id || `chk_${i}`);
+    const when = item.when || item;
+    const kind = String(when.kind || when.type || 'always').toLowerCase();
+    if (kind === 'always' || kind === 'expr') {
+      specList.push({ id, item, when, kind, isNative: false });
+      continue;
+    }
+    const chk = { id, kind };
+    if (kind === 'pixels') {
+      chk.points = toPhysicalPointsSpec(text(when.points, ''), sc);
+      chk.mode = text(when.mode, 'all');
+    } else if (kind === 'color_ratio') {
+      chk.color = text(when.color, '#ffffff');
+      chk.tolerance = integer(when.tolerance, 25);
+      chk.region = toPhysicalRegion(text(when.region, ''), sc);
+      chk.minRatio = num(when.minRatio, 0.05);
+      chk.minCount = scaleAreaThreshold(integer(when.minCount, 10), sc, 1);
+    } else if (kind === 'find_color') {
+      chk.color = text(when.color, '#ffffff');
+      chk.tolerance = integer(when.tolerance, 20);
+      chk.region = toPhysicalRegion(text(when.region, ''), sc);
+    } else if (kind === 'template') {
+      const assetName = text(when.asset || when.image, '').trim();
+      if (!assetName) continue;
+      if (typeof ctx.asset === 'function') {
+        const asset = await ctx.asset(assetName);
+        if (!asset || !asset.base64) continue;
+        chk.image = asset.base64;
+        chk.templateKey = `${asset.name}:${asset.mtime || 0}`;
+      } else {
+        chk.image = assetName;
+        chk.templateKey = assetName;
+      }
+      chk.threshold = num(when.threshold, 0.8);
+      chk.region = toPhysicalRegion(text(when.region, ''), sc);
+      chk.scales = adaptScalesParam(text(when.scales, '1.0'), sc);
+      chk.grayscale = boolean(when.grayscale, false);
+      chk.maxResults = 1;
+    } else if (kind === 'diff') {
+      chk.otherCaptureId = integer(when.otherCaptureId, 0);
+      chk.region = toPhysicalRegion(text(when.region, ''), sc);
+      chk.threshold = num(when.threshold, 2.5);
+    } else if (kind === 'bar_fill') {
+      chk.region = toPhysicalRegion(text(when.region, ''), sc);
+      copyColorPredParams(when, chk);
+      if (when.orientation) chk.orientation = text(when.orientation, 'horizontal');
+      if (when.direction) chk.direction = text(when.direction, 'ltr');
+      if (when.fillMode) chk.fillMode = text(when.fillMode, 'extent');
+      if (when.minSliceCoverage !== undefined) chk.minSliceCoverage = num(when.minSliceCoverage, 0.3);
+      if (when.minFillRatio !== undefined) chk.minFillRatio = num(when.minFillRatio, 0.02);
+      if (when.maxFillRatio !== undefined) chk.maxFillRatio = num(when.maxFillRatio, 1.0);
+      if (when.gapTolerance !== undefined) chk.gapTolerance = Math.max(0, Math.round(num(when.gapTolerance, 8) * rScale));
+    } else if (kind === 'radial_fill') {
+      copyColorPredParams(when, chk);
+      if (when.cx !== undefined && when.cy !== undefined) {
+        const pt = toPhysicalPoint(num(when.cx, 0), num(when.cy, 0), sc);
+        chk.cx = pt.x;
+        chk.cy = pt.y;
+      } else if (when.region) {
+        chk.region = toPhysicalRegion(text(when.region, ''), sc);
+      }
+      if (when.rInner !== undefined) chk.rInner = Math.max(1, Math.round(num(when.rInner, 24) * rScale));
+      if (when.rOuter !== undefined) chk.rOuter = Math.max(2, Math.round(num(when.rOuter, 34) * rScale));
+      if (when.sectors !== undefined) chk.sectors = integer(when.sectors, 36);
+      if (when.startAngleDeg !== undefined) chk.startAngleDeg = num(when.startAngleDeg, -90);
+      if (when.clockwise !== undefined) chk.clockwise = boolean(when.clockwise, true);
+      if (when.minFillRatio !== undefined) chk.minFillRatio = num(when.minFillRatio, 0.85);
+      if (when.maxFillRatio !== undefined) chk.maxFillRatio = num(when.maxFillRatio, 1.0);
+      if (when.minInnerV !== undefined) chk.minInnerV = num(when.minInnerV, 0);
+      if (when.maxInnerV !== undefined) chk.maxInnerV = num(when.maxInnerV, 100);
+    } else if (kind === 'hsv_ratio') {
+      chk.region = toPhysicalRegion(text(when.region, ''), sc);
+      copyColorPredParams(when, chk);
+      if (when.step !== undefined) chk.step = integer(when.step, 1);
+      if (when.minRatio !== undefined) chk.minRatio = num(when.minRatio, 0.02);
+      if (when.maxRatio !== undefined) chk.maxRatio = num(when.maxRatio, 1.0);
+      if (when.minCount !== undefined) chk.minCount = scaleAreaThreshold(integer(when.minCount, 8), sc, 1);
+    } else if (kind === 'hsv_blobs') {
+      chk.region = toPhysicalRegion(text(when.region, ''), sc);
+      copyColorPredParams(when, chk);
+      if (when.step !== undefined) chk.step = integer(when.step, 2);
+      if (when.minArea !== undefined) chk.minArea = scaleAreaThreshold(integer(when.minArea, 24), sc, 1);
+      if (when.maxArea !== undefined) chk.maxArea = scaleAreaThreshold(integer(when.maxArea, 0), sc, 0);
+      if (when.minWidth !== undefined) chk.minWidth = Math.max(0, Math.round(num(when.minWidth, 0) * (sc?.active ? sc.sx : 1)));
+      if (when.maxWidth !== undefined) chk.maxWidth = Math.max(0, Math.round(num(when.maxWidth, 0) * (sc?.active ? sc.sx : 1)));
+      if (when.minHeight !== undefined) chk.minHeight = Math.max(0, Math.round(num(when.minHeight, 0) * (sc?.active ? sc.sy : 1)));
+      if (when.maxHeight !== undefined) chk.maxHeight = Math.max(0, Math.round(num(when.maxHeight, 0) * (sc?.active ? sc.sy : 1)));
+      if (when.minAspect !== undefined) chk.minAspect = num(when.minAspect, 0);
+      if (when.maxAspect !== undefined) chk.maxAspect = num(when.maxAspect, 0);
+      if (when.maxBlobs !== undefined) chk.maxBlobs = integer(when.maxBlobs, 8);
+      if (when.sortBy) chk.sortBy = text(when.sortBy, 'area');
+    } else if (kind === 'guide_path') {
+      chk.region = toPhysicalRegion(text(when.region, ''), sc);
+      copyColorPredParams(when, chk);
+      if (when.centerX !== undefined && when.centerY !== undefined) {
+        const pt = toPhysicalPoint(num(when.centerX, 0), num(when.centerY, 0), sc);
+        chk.centerX = pt.x;
+        chk.centerY = pt.y;
+      }
+      if (when.radiusPx !== undefined) chk.radiusPx = Math.max(8, Math.round(num(when.radiusPx, 72) * rScale));
+      if (when.excludeInnerRadiusPx !== undefined) chk.excludeInnerRadiusPx = Math.max(0, num(when.excludeInnerRadiusPx, 11) * rScale);
+      if (when.lookaheadPx !== undefined) chk.lookaheadPx = Math.max(6, num(when.lookaheadPx, 26) * rScale);
+      if (when.farLookaheadPx !== undefined) chk.farLookaheadPx = Math.max(12, num(when.farLookaheadPx, 52) * rScale);
+      if (when.solidMinLengthPx !== undefined) chk.solidMinLengthPx = Math.max(8, num(when.solidMinLengthPx, 26) * rScale);
+      if (when.solidMinPixels !== undefined) chk.solidMinPixels = scaleAreaThreshold(integer(when.solidMinPixels, 80), sc, 1);
+      if (when.stanleyGain !== undefined) chk.stanleyGain = num(when.stanleyGain, 1.35);
+      if (when.offRoadDistPx !== undefined) chk.offRoadDistPx = Math.max(4, num(when.offRoadDistPx, 14) * rScale);
+      if (when.enablePointer !== undefined) chk.enablePointer = boolean(when.enablePointer, true);
+      if (when.ptrRadiusPx !== undefined) chk.ptrRadiusPx = Math.max(6, num(when.ptrRadiusPx, 14) * rScale);
+      for (const pk of ['ptrHMin', 'ptrHMax', 'ptrSMin', 'ptrSMax', 'ptrVMin', 'ptrVMax']) {
+        if (when[pk] !== undefined) chk[pk] = num(when[pk], 0);
+      }
+      if (when.ptrHsvSpace) chk.ptrHsvSpace = text(when.ptrHsvSpace, 'deg');
+      if (when.enableViewCone !== undefined) chk.enableViewCone = boolean(when.enableViewCone, false);
+      if (when.coneInnerRadiusPx !== undefined) chk.coneInnerRadiusPx = Math.max(6, num(when.coneInnerRadiusPx, 15.5) * rScale);
+      if (when.coneOuterRadiusPx !== undefined) chk.coneOuterRadiusPx = Math.max(12, num(when.coneOuterRadiusPx, 33.5) * rScale);
+      if (when.coneFovDeg !== undefined) chk.coneFovDeg = num(when.coneFovDeg, 82);
+      if (when.coneMinScore !== undefined) chk.coneMinScore = num(when.coneMinScore, 0.9);
+    } else if (kind === 'flash_spike') {
+      chk.region = toPhysicalRegion(text(when.region, ''), sc);
+      copyColorPredParams(when, chk);
+      chk.slot = text(when.slot || id, id);
+      if (when.step !== undefined) chk.step = integer(when.step, 3);
+      if (when.emaAlpha !== undefined) chk.emaAlpha = num(when.emaAlpha, 0.14);
+      if (when.minDelta !== undefined) chk.minDelta = num(when.minDelta, 0.015);
+      if (when.minSpikeRatio !== undefined) chk.minSpikeRatio = num(when.minSpikeRatio, 2.0);
+      if (when.minRatio !== undefined) chk.minRatio = num(when.minRatio, 0.008);
+      if (when.warmupFrames !== undefined) chk.warmupFrames = integer(when.warmupFrames, 4);
+      if (when.reset !== undefined) chk.reset = boolean(when.reset, false);
+    } else if (kind === 'roi_diff') {
+      chk.region = toPhysicalRegion(text(when.region, ''), sc);
+      chk.slot = text(when.slot || id, id);
+      if (when.mode) chk.mode = text(when.mode, 'prev_frame');
+      if (when.step !== undefined) chk.step = integer(when.step, 2);
+      if (when.emaAlpha !== undefined) chk.emaAlpha = num(when.emaAlpha, 0.25);
+      if (when.pixelThreshold !== undefined) chk.pixelThreshold = num(when.pixelThreshold, 18);
+      if (when.minMeanDiff !== undefined) chk.minMeanDiff = num(when.minMeanDiff, 6);
+      if (when.minChangedRatio !== undefined) chk.minChangedRatio = num(when.minChangedRatio, 0.06);
+      if (when.warmupFrames !== undefined) chk.warmupFrames = integer(when.warmupFrames, 2);
+      if (when.reset !== undefined) chk.reset = boolean(when.reset, false);
+    } else if (kind === 'cursor_state') {
+      if (when.expectPointerLocked !== undefined) chk.expectPointerLocked = boolean(when.expectPointerLocked, true);
+      if (when.expectShowing !== undefined) chk.expectShowing = boolean(when.expectShowing, true);
+      if (when.expectHash) chk.expectHash = text(when.expectHash, '');
+    } else if (kind === 'audio_rms_spike') {
+      chk.slot = text(when.slot || id, id);
+      if (when.windowMs !== undefined) chk.windowMs = integer(when.windowMs, 60);
+      if (when.emaAlpha !== undefined) chk.emaAlpha = num(when.emaAlpha, 0.15);
+      if (when.minRms !== undefined) chk.minRms = num(when.minRms, 0.04);
+      if (when.minDelta !== undefined) chk.minDelta = num(when.minDelta, 0.02);
+      if (when.minSpikeRatio !== undefined) chk.minSpikeRatio = num(when.minSpikeRatio, 2.0);
+      if (when.warmupFrames !== undefined) chk.warmupFrames = integer(when.warmupFrames, 4);
+      if (when.reset !== undefined) chk.reset = boolean(when.reset, false);
+    } else if (kind === 'audio_band_energy') {
+      chk.slot = text(when.slot || id, id);
+      if (when.windowMs !== undefined) chk.windowMs = integer(when.windowMs, 80);
+      if (when.freqMinHz !== undefined) chk.freqMinHz = num(when.freqMinHz, 2000);
+      if (when.freqMaxHz !== undefined) chk.freqMaxHz = num(when.freqMaxHz, 7500);
+      if (when.emaAlpha !== undefined) chk.emaAlpha = num(when.emaAlpha, 0.15);
+      if (when.minBandEnergy !== undefined) chk.minBandEnergy = num(when.minBandEnergy, 1e-5);
+      if (when.minBandRatio !== undefined) chk.minBandRatio = num(when.minBandRatio, 0.12);
+      if (when.minSpikeRatio !== undefined) chk.minSpikeRatio = num(when.minSpikeRatio, 2.0);
+      if (when.warmupFrames !== undefined) chk.warmupFrames = integer(when.warmupFrames, 4);
+      if (when.reset !== undefined) chk.reset = boolean(when.reset, false);
+    } else if (kind === 'audio_template_match') {
+      chk.templateKey = text(when.templateKey || when.key || '', '');
+      if (when.windowMs !== undefined) chk.windowMs = integer(when.windowMs, 250);
+      if (when.threshold !== undefined) chk.threshold = num(when.threshold, 0.82);
+      if (when.minRms !== undefined) chk.minRms = num(when.minRms, 0.01);
+    } else {
+      continue;
+    }
+    nativeChecks.push(chk);
+    specList.push({ id, item, when, kind, isNative: true });
+  }
+  return { nativeChecks, specList };
+}
+
+function scaleScanResults(results, sc) {
+  if (!results || typeof results !== 'object' || !sc || !sc.active) return results || {};
+  const out = {};
+  for (const [k, v] of Object.entries(results)) {
+    out[k] = toLogicalBoxResult(v, sc);
+  }
+  return out;
+}
+
+function evalWhen(spec, scanResults, scope) {
+  const { id, when, kind, isNative } = spec;
+  let matched = false;
+  if (kind === 'always') {
+    matched = true;
+  } else if (kind === 'expr') {
+    const raw = text(when.expr || when.expression || '', '').trim();
+    if (!raw) matched = false;
+    else {
+      try {
+        const code = isExpr(raw) ? exprSource(raw) : raw;
+        matched = Boolean(evaluate(code, scope));
+      } catch {
+        matched = false;
+      }
+    }
+  } else if (isNative) {
+    const r = scanResults && scanResults[id];
+    matched = Boolean(r && (r.matched ?? r.found));
+  }
+  if (when.negate) matched = !matched;
+  return matched;
+}
+
+module.exports = {
+  buildScanChecks,
+  evalWhen,
+  scaleScanResults,
+};

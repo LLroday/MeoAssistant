@@ -1,0 +1,17 @@
+{
+  "engine-purity-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/pre-edit-purity-hook.js",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

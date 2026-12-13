@@ -1,0 +1,98 @@
+{
+  "$schema": "https://raw.githubusercontent.com/electron-userland/electron-builder/master/packages/app-builder-lib/scheme.json",
+  "appId": "com.meo.assistant",
+  "productName": "妙妙助手",
+  "copyright": "Copyright © MeoAssistant Contributors (AGPL-3.0)",
+  "asar": true,
+  "directories": {
+    "output": "release",
+    "buildResources": "assets"
+  },
+  "publish": [
+    {
+      "provider": "github",
+      "owner": "LLroday",
+      "repo": "MeoAssistant",
+      "releaseType": "release"
+    }
+  ],
+  "files": [
+    "package.json",
+    "LICENSE",
+    "src/**/*",
+    "bin/**/*",
+    "dist/ui/**/*",
+    "scripts/child-session-agent.js",
+    "assets/meo-assistant.ico",
+    "assets/meo-assistant.png",
+    "!**/*.map"
+  ],
+  "extraResources": [
+    {
+      "from": "native",
+      "to": "native",
+      "filter": [
+        "winhelper.exe",
+        "meo-childsession-host.exe",
+        "ocr.ps1",
+        "ocr-server.ps1",
+        "!**/*.old*.exe",
+        "!**/*.tmp.exe",
+        "!**/*.pdb",
+        "!**/*.lib"
+      ]
+    },
+    {
+      "from": "dist/visionpro",
+      "to": "native/visionpro",
+      "filter": [
+        "**/*",
+        "!**/*.pdb",
+        "!**/*.lib"
+      ]
+    },
+    {
+      "from": "dist/mcp",
+      "to": "mcp",
+      "filter": [
+        "mcp-server.cjs"
+      ]
+    },
+    {
+      "from": "assets",
+      "to": "assets",
+      "filter": [
+        "meo-assistant.ico",
+        "meo-assistant.png"
+      ]
+    }
+  ],
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      },
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      }
+    ],
+    "icon": "assets/meo-assistant.ico",
+    "artifactName": "MeoAssistant-${version}-${arch}-Setup.${ext}",
+    "requestedExecutionLevel": "asInvoker"
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "妙妙助手",
+    "include": "build/installer.nsh",
+    "differentialPackage": true
+  },
+  "portable": {
+    "artifactName": "MeoAssistant-${version}-${arch}-Portable.${ext}"
+  }
+}

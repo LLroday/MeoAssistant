@@ -1,0 +1,30 @@
+name: Bug 反馈
+description: 报告程序异常、崩溃、打包/更新问题或引擎缺陷
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本
+      placeholder: 例如 v1.0.0（可在「设置 → 更新与关于」查看）
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: 系统环境
+      placeholder: 例如 Windows 11 23H2 / 缩放 125% / 分辨率 2560x1440
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 请清晰描述预期行为、实际行为以及如何复现
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志或截图（可选）
+      placeholder: 粘贴报错日志或拖入截图

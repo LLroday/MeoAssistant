@@ -1,0 +1,69 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      publish_mode:
+        description: 'Publish mode (always = upload to GitHub Release, never = build artifacts only)'
+        required: true
+        default: 'never'
+        type: choice
+        options:
+          - never
+          - always
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build native helpers (self-contained VisionPro), MCP bundle, and UI
+        run: npm run build:all
+
+      - name: Run automated test suite
+        run: npm test
+
+      - name: Verify release package prerequisites
+        run: npm run dist:verify
+
+      - name: Package Windows NSIS & Portable installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ("${{ github.event_name }}" -eq "push" -or "${{ inputs.publish_mode }}" -eq "always") {
+            npx electron-builder --win nsis portable --publish always
+          } else {
+            npx electron-builder --win nsis portable --publish never
+          }
+
+      - name: Upload release artifacts (workflow backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeoAssistant-win-x64-${{ github.ref_name }}
+          path: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
+          if-no-files-found: error

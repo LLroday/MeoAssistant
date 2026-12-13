@@ -1,0 +1,613 @@
+'use strict';
+
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { WebSocketServer } = require('ws');
+
+const { createConfigStore, resolveDataDir } = require('./config');
+const { createProjectStore } = require('./projects');
+const { createCustomNodeStore } = require('./custom-nodes');
+const { createStorage, mimeOf } = require('./storage');
+const { createCollectionStore } = require('./collections');
+const { createAgentBridge } = require('./agent-bridge');
+const llm = require('./llm');
+const { createRunner } = require('./runner');
+const { createScheduler } = require('./scheduler');
+const { createAutoTaskManager } = require('./auto-tasks');
+const { createSidecarStore } = require('./sidecars');
+const { createToolkit } = require('./tools');
+const { createSupervisor } = require('./supervisor');
+const { createLiveDebugManager } = require('./live-debug');
+const { sendError, serveFile, safeJoin } = require('./http/util');
+const { createRouter } = require('./http/router');
+const { registerSystemRoutes } = require('./routes/system');
+const { registerLibraryRoutes } = require('./routes/library');
+const { registerFlowRoutes } = require('./routes/flows');
+const { registerRunRoutes } = require('./routes/runs');
+const { registerAssetRoutes } = require('./routes/assets');
+const { registerConfigRoutes } = require('./routes/config');
+const { registerAiRoutes } = require('./routes/ai');
+const { registerToolRoutes } = require('./routes/tools');
+const { registerReviewRoutes } = require('./routes/reviews');
+const { registerCustomNodeRoutes } = require('./routes/custom-nodes');
+const { registerScheduleRoutes } = require('./routes/schedules');
+const { registerAutoTaskRoutes } = require('./routes/auto-tasks');
+const { registerCollectionRoutes, captureByMode } = require('./routes/collections');
+const { registerAgentRoutes } = require('./routes/agents');
+const { registerSidecarRoutes } = require('./routes/sidecars');
+const { registerBundleRoutes } = require('./routes/bundles');
+const { registerUserDataRoutes } = require('./routes/userdata');
+const { createRouteRecorder } = require('./route-recorder');
+const { registerRouteStudioRoutes } = require('./routes/routes-studio');
+const { createDemoRecorder } = require('./demo-recorder');
+const { registerDemoRecorderRoutes } = require('./routes/demo-recorder');
+const { createBenchmarkStore } = require('./benchmarks');
+const { registerBenchmarkRoutes } = require('./routes/benchmarks');
+const { createNotificationService } = require('./notifications');
+const { createChildSessionManager } = require('./child-session');
+const { registerChildSessionRoutes } = require('./routes/child-session');
+
+const pkg = require('../../package.json');
+
+function isLoopbackHostHeader(rawHost) {
+  if (!rawHost) return true;
+  const h = String(rawHost).trim().toLowerCase();
+  if (h.startsWith('[')) {
+    const end = h.indexOf(']');
+    const ipv6 = end > 0 ? h.slice(1, end) : h;
+    return ipv6 === '::1';
+  }
+  const hostname = h.split(':')[0];
+  return hostname === '127.0.0.1' || hostname === 'localhost';
+}
+
+function isAllowedLoopbackOrigin(origin) {
+  if (!origin) return true;
+  try {
+    const u = new URL(String(origin));
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function timingSafeTokenMatch(expected, actual) {
+  if (!expected) return true;
+  const a = Buffer.from(String(expected));
+  const b = Buffer.from(String(actual || ''));
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function startBackendServer({
+  host = '127.0.0.1',
+  port = 8737,
+  dataDir = '',
+  nativeDir = '',
+  uiDistDir = '',
+  projectRoot = '',
+  authToken = '',
+  onShutdownRequest = null,
+  onRestartRequest = null,
+} = {}) {
+  const effectiveAuthToken = String(authToken || process.env.MEO_API_TOKEN || '').trim();
+  const ROOT_DIR = projectRoot ? path.resolve(projectRoot) : path.resolve(__dirname, '../..');
+  const DATA_DIR = resolveDataDir(dataDir);
+  if (nativeDir) process.env.MEO_NATIVE_DIR = path.resolve(nativeDir);
+
+  const UI_DIST_DIR = uiDistDir ? path.resolve(uiDistDir) : path.join(ROOT_DIR, 'dist/ui');
+  const configStore = createConfigStore(DATA_DIR);
+  const projectStore = createProjectStore(DATA_DIR);
+  projectStore.list(); // ensure projects.json with builtins exists
+  const customNodeStore = createCustomNodeStore(DATA_DIR);
+  customNodeStore.loadAll();
+  const storage = createStorage(DATA_DIR, { projectStore });
+  await storage.seedIfNeeded();
+
+  const clients = new Set();
+  function broadcast(payload) {
+    const raw = JSON.stringify(payload);
+    for (const ws of clients) {
+      if (ws.readyState === 1) {
+        try { ws.send(raw); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  const sidecarStore = createSidecarStore({ dataDir: DATA_DIR, broadcast });
+  const notificationService = createNotificationService({ dataDir: DATA_DIR });
+  const childSession = createChildSessionManager({ dataDir: DATA_DIR, projectRoot: ROOT_DIR, broadcast });
+  const runner = createRunner({ storage, configStore, llm, broadcast, sidecarStore, notificationService, childSessionManager: childSession });
+  const scheduler = createScheduler({ dataDir: DATA_DIR, runner, storage, broadcast });
+  const autoTaskManager = createAutoTaskManager({
+    dataDir: DATA_DIR,
+    runner,
+    storage,
+    notificationService,
+    childSessionManager: childSession,
+    broadcast,
+    onCloseApp: onShutdownRequest,
+  });
+  runner.setScheduler(scheduler);
+  runner.setSidecarStore(sidecarStore);
+  void runner.syncHotkeys();
+  const collectionStore = createCollectionStore({ dataDir: DATA_DIR, storage, broadcast });
+  const collectorContext = {
+    collection_id: '',
+    source_kind: 'window_client',
+    window_title: '',
+    project: 'global',
+  };
+  const demoContext = {
+    window_title: '',
+    project: 'global',
+    fps: 12,
+    max_duration_sec: 120,
+    record_audio: true,
+  };
+  let demoRecorder = null;
+  runner.setCustomHotkeyHandler(async (action, combo) => {
+    if (action === 'toggle_demo_record') {
+      if (!demoRecorder) return { ok: false, detail: '示教录制服务未就绪' };
+      try {
+        const cur = demoRecorder.status();
+        if (cur.recording) {
+          const stopped = await demoRecorder.stop();
+          void runner.beep?.();
+          const d = stopped?.demo || {};
+          return {
+            ok: true,
+            detail: `示教录制已停止：${d.name || cur.demo_id}（${d.frame_count || cur.frames_count || 0} 帧 / ${d.event_count || cur.events_count || 0} 事件${d.audio_file ? ' + 音轨' : ''}）`,
+          };
+        }
+        const started = await demoRecorder.start({
+          window_title: demoContext.window_title || '',
+          project: demoContext.project || 'global',
+          fps: demoContext.fps || 12,
+          max_duration_sec: demoContext.max_duration_sec || 120,
+          record_audio: demoContext.record_audio !== false,
+        });
+        void runner.beep?.();
+        const st = started?.status || {};
+        return {
+          ok: true,
+          detail: `开始多模态示教录制「${st.window_title || '焦点窗口'}」（${st.fps || 12}FPS${st.audio_enabled ? ` + ${st.audio_mode}` : ''}，再按 ${combo || 'F8'} 停止）`,
+        };
+      } catch (e) {
+        return { ok: false, detail: `示教录制切换失败：${e.message || e}` };
+      }
+    }
+    if (!['capture_target', 'capture_focused', 'capture_focused_add'].includes(action)) return null;
+    try {
+      const sourceKind = action === 'capture_target'
+        ? (collectorContext.source_kind || 'window_client')
+        : 'focused_window';
+      const windowTitle = action === 'capture_target'
+        ? (collectorContext.window_title || '')
+        : '';
+      const capRes = await captureByMode({
+        runner,
+        storage,
+        configStore,
+        sourceKind,
+        windowTitle,
+        format: 'png',
+      });
+      void runner.beep?.();
+
+      if (action === 'capture_focused_add') {
+        let targetCol = collectorContext.collection_id ? collectionStore.get(collectorContext.collection_id) : null;
+        if (!targetCol || targetCol.archived) {
+          const activeList = collectionStore.list();
+          targetCol = activeList[0] ? collectionStore.get(activeList[0].id) : collectionStore.create({
+            name: `快捷收集 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`,
+            project: collectorContext.project || 'global',
+          });
+          collectorContext.collection_id = targetCol.id;
+        }
+        const winTitle = capRes.window?.title || '焦点窗口';
+        const added = await collectionStore.addItem(targetCol.id, {
+          title: `${winTitle.slice(0, 24)} #${targetCol.items.length + 1}`,
+          role: '',
+          note: '',
+          source_kind: 'focused_window',
+          window_title: winTitle,
+          window_size: { width: capRes.capture.width, height: capRes.capture.height },
+          width: capRes.capture.width,
+          height: capRes.capture.height,
+          raw_base64: capRes.base64,
+        });
+        broadcast({
+          type: 'collector_quick_added',
+          action,
+          combo,
+          collection_id: targetCol.id,
+          item: added.item,
+          capture: capRes.capture,
+          window: capRes.window,
+        });
+        return {
+          ok: true,
+          detail: `已截取「${winTitle}」并直接加入素材袋（共 ${added.collection.items.length} 项）`,
+        };
+      }
+
+      broadcast({
+        type: 'collector_captured',
+        action,
+        combo,
+        source_kind: capRes.source_kind,
+        capture: capRes.capture,
+        window: capRes.window,
+      });
+      return {
+        ok: true,
+        detail: `已快捷截取「${capRes.window?.title || '画面'}」(${capRes.capture.width}×${capRes.capture.height})`,
+      };
+    } catch (e) {
+      return { ok: false, detail: `快捷截取失败：${e.message || e}` };
+    }
+  });
+  const agentBridge = createAgentBridge({
+    dataDir: DATA_DIR,
+    rootDir: ROOT_DIR,
+    storage,
+    projectStore,
+    collectionStore,
+    configStore,
+    runner,
+    broadcast,
+  });
+  const liveDebug = createLiveDebugManager({
+    dataDir: DATA_DIR,
+    storage,
+    runner,
+    agentBridge,
+    broadcast,
+  });
+  demoRecorder = createDemoRecorder({
+    dataDir: DATA_DIR,
+    winhelper: runner.winhelper,
+    broadcast,
+  });
+  const benchmarkStore = createBenchmarkStore({ dataDir: DATA_DIR });
+  let supervisor = null;
+  const toolkit = createToolkit({
+    storage, projectStore, customNodeStore, collectionStore, agentBridge,
+    runner, configStore, llm, broadcast, childSession, autoTaskManager, liveDebug, demoRecorder, benchmarkStore,
+    rootDir: ROOT_DIR,
+    onRestartRequest,
+    getSupervisor: () => supervisor,
+  });
+  supervisor = createSupervisor({
+    storage, configStore, llm, runner, toolkit, broadcast, dataDir: DATA_DIR, agentBridge,
+  });
+  runner.setReviewHandler((payload) => supervisor.review(payload));
+  const routeRecorder = createRouteRecorder({
+    dataDir: DATA_DIR,
+    configStore,
+    broadcast,
+  });
+
+  const router = createRouter();
+  registerSystemRoutes(router);
+  registerLibraryRoutes(router);
+  registerFlowRoutes(router);
+  registerRunRoutes(router);
+  registerAssetRoutes(router);
+  registerConfigRoutes(router);
+  registerAiRoutes(router);
+  registerToolRoutes(router);
+  registerReviewRoutes(router);
+  registerCustomNodeRoutes(router);
+  registerScheduleRoutes(router);
+  registerAutoTaskRoutes(router);
+  registerCollectionRoutes(router);
+  registerAgentRoutes(router);
+  registerSidecarRoutes(router);
+  registerBundleRoutes(router);
+  registerUserDataRoutes(router);
+  registerRouteStudioRoutes(router);
+  registerDemoRecorderRoutes(router);
+  registerBenchmarkRoutes(router);
+  registerChildSessionRoutes(router);
+
+  let server = null;
+  let closed = false;
+  let wss = null;
+  const runtimeSessionFile = path.join(DATA_DIR, '.runtime-session.json');
+
+  const cleanupRuntimeSessionFile = () => {
+    try {
+      if (fs.existsSync(runtimeSessionFile)) {
+        const cur = JSON.parse(fs.readFileSync(runtimeSessionFile, 'utf8'));
+        if (cur && cur.pid === process.pid) fs.unlinkSync(runtimeSessionFile);
+      }
+    } catch { /* ignore */ }
+  };
+
+  async function shutdown() {
+    if (closed) return;
+    closed = true;
+    cleanupRuntimeSessionFile();
+    scheduler?.shutdown();
+    autoTaskManager?.shutdown();
+    supervisor?.shutdown();
+    agentBridge?.shutdown();
+    routeRecorder?.shutdown();
+    await demoRecorder?.shutdown();
+    await sidecarStore?.shutdown();
+    await childSession?.shutdown();
+    await runner.shutdown();
+    for (const ws of clients) {
+      try { ws.close(); } catch { /* ignore */ }
+    }
+    clients.clear();
+    if (wss) {
+      await new Promise((resolve) => {
+        try { wss.close(() => resolve()); } catch { resolve(); }
+      });
+    }
+    if (server) {
+      await new Promise((resolve) => {
+        try {
+          server.close(() => resolve());
+          server.closeAllConnections?.();
+        } catch { resolve(); }
+      });
+    }
+  }
+
+  const services = {
+    storage,
+    projectStore,
+    customNodeStore,
+    collectionStore,
+    collectorContext,
+    demoContext,
+    agentBridge,
+    configStore,
+    llm,
+    runner,
+    scheduler,
+    autoTaskManager,
+    sidecarStore,
+    toolkit,
+    supervisor,
+    liveDebug,
+    routeRecorder,
+    demoRecorder,
+    benchmarkStore,
+    notificationService,
+    childSession,
+    broadcast,
+    pkg,
+    dataDir: DATA_DIR,
+    rootDir: ROOT_DIR,
+    onShutdownRequest,
+    onRestartRequest,
+    shutdown,
+    getPort: () => {
+      const addr = server?.address();
+      return typeof addr === 'object' && addr ? addr.port : port;
+    },
+  };
+
+  server = http.createServer(async (req, res) => {
+    const reqHost = req.headers.host || '';
+    if (!isLoopbackHostHeader(reqHost)) {
+      sendError(res, 403, '禁止非本机 Host 访问（防 DNS 重绑定保护）');
+      return;
+    }
+
+    const reqOrigin = req.headers.origin || '';
+    if (reqOrigin) {
+      if (!isAllowedLoopbackOrigin(reqOrigin)) {
+        sendError(res, 403, '禁止跨站来源访问本地自动化引擎');
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Meo-Token');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url || '/', `http://${reqHost || '127.0.0.1'}`);
+    const pathname = url.pathname;
+    const method = req.method || 'GET';
+
+    if (effectiveAuthToken && pathname.startsWith('/api/')) {
+      const provided = req.headers['x-meo-token']
+        || (String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim())
+        || url.searchParams.get('token')
+        || '';
+      if (!timingSafeTokenMatch(effectiveAuthToken, provided)) {
+        sendError(res, 401, '缺少或无效的本地会话认证令牌 (X-Meo-Token)');
+        return;
+      }
+    }
+
+    try {
+      // Static media: /media/assets/* and /media/captures/*
+      if (method === 'GET' && pathname.startsWith('/media/assets/')) {
+        const fp = safeJoin(storage.ASSETS_DIR, pathname.slice('/media/assets/'.length));
+        if (fp && await serveFile(res, fp, mimeOf(fp))) return;
+        sendError(res, 404, '素材不存在');
+        return;
+      }
+      if (method === 'GET' && pathname.startsWith('/media/captures/')) {
+        const fp = safeJoin(storage.CAPTURES_DIR, pathname.slice('/media/captures/'.length));
+        if (fp && await serveFile(res, fp, mimeOf(fp))) return;
+        sendError(res, 404, '截图不存在');
+        return;
+      }
+      if (method === 'GET' && pathname.startsWith('/media/collections/')) {
+        const fp = safeJoin(collectionStore.COLLECTIONS_DIR, pathname.slice('/media/collections/'.length));
+        if (fp && await serveFile(res, fp, mimeOf(fp))) return;
+        sendError(res, 404, '收集素材不存在');
+        return;
+      }
+      if (method === 'GET' && pathname.startsWith('/media/handoffs/')) {
+        const fp = safeJoin(agentBridge.HANDOFFS_DIR, pathname.slice('/media/handoffs/'.length));
+        if (fp && await serveFile(res, fp, mimeOf(fp))) return;
+        sendError(res, 404, '协作任务文件不存在');
+        return;
+      }
+
+      if (await router.dispatch(req, res, url, services)) return;
+
+      if (pathname.startsWith('/api/')) {
+        sendError(res, 404, `接口不存在: ${method} ${pathname}`);
+        return;
+      }
+
+      // Frontend static files (production)
+      if (method === 'GET' && fs.existsSync(UI_DIST_DIR)) {
+        const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
+        const target = safeJoin(UI_DIST_DIR, rel);
+        if (target && await serveFile(res, target)) return;
+        const fallback = path.join(UI_DIST_DIR, 'index.html');
+        if (await serveFile(res, fallback, 'text/html; charset=utf-8')) return;
+      }
+
+      sendError(res, 404, 'Not Found');
+    } catch (e) {
+      const status = e && e.status ? e.status : 500;
+      sendError(res, status, e.message || String(e));
+    }
+  });
+
+  wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    verifyClient: (info, cb) => {
+      const req = info.req;
+      if (!isLoopbackHostHeader(req.headers.host || '')) {
+        cb(false, 403, 'Forbidden Host');
+        return;
+      }
+      if (req.headers.origin && !isAllowedLoopbackOrigin(req.headers.origin)) {
+        cb(false, 403, 'Forbidden Origin');
+        return;
+      }
+      if (effectiveAuthToken) {
+        try {
+          const wsUrl = new URL(req.url || '/ws', `http://${req.headers.host || '127.0.0.1'}`);
+          const provided = req.headers['x-meo-token'] || wsUrl.searchParams.get('token') || '';
+          if (!timingSafeTokenMatch(effectiveAuthToken, provided)) {
+            cb(false, 401, 'Unauthorized');
+            return;
+          }
+        } catch {
+          cb(false, 401, 'Unauthorized');
+          return;
+        }
+      }
+      cb(true);
+    },
+  });
+  wss.on('connection', (ws) => {
+    clients.add(ws);
+    ws.on('close', () => clients.delete(ws));
+    ws.on('error', () => clients.delete(ws));
+    try {
+      ws.send(JSON.stringify({
+        type: 'ready',
+        active_run: runner.activeSummary(),
+        active_runs: runner.activeRuns(),
+        schedules: scheduler.list(),
+        auto_tasks: autoTaskManager.getSnapshot(),
+        sidecars: sidecarStore.list(),
+      }));
+    } catch { /* ignore */ }
+  });
+
+  wss.on('error', () => {
+    // Server-level listen errors (e.g. EADDRINUSE) are handled cleanly by server.once('error', reject) below.
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, () => {
+        server.removeListener('error', reject);
+        resolve();
+      });
+    });
+  } catch (err) {
+    try { await shutdown(); } catch { /* ignore */ }
+    throw err;
+  }
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  const baseUrl = `http://${host}:${actualPort}`;
+
+  // Publish runtime session file so local stdio MCP clients auto-discover active port & X-Meo-Token.
+  // Never clobber an active live server's runtime-session file when starting an ephemeral (port=0) server on the same dataDir.
+  try {
+    let skipPublish = false;
+    if (Number(port) === 0 && fs.existsSync(runtimeSessionFile)) {
+      try {
+        const cur = JSON.parse(fs.readFileSync(runtimeSessionFile, 'utf8'));
+        if (cur && Number(cur.pid) > 0 && Number(cur.pid) !== process.pid) {
+          try {
+            process.kill(Number(cur.pid), 0);
+            skipPublish = true;
+          } catch (killErr) {
+            // On Windows, signaling an elevated live process from a standard process throws EPERM (process IS alive!).
+            if (killErr && killErr.code === 'EPERM') skipPublish = true;
+          }
+        }
+      } catch { /* unreadable -> safe to overwrite */ }
+    }
+    if (!skipPublish) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(runtimeSessionFile, JSON.stringify({
+        port: actualPort,
+        baseUrl,
+        token: effectiveAuthToken || '',
+        pid: process.pid,
+        updatedAt: new Date().toISOString(),
+      }, null, 2), { encoding: 'utf8', mode: 0o600 });
+    }
+  } catch { /* ignore */ }
+
+  return {
+    server,
+    wss,
+    port: actualPort,
+    baseUrl,
+    dataDir: DATA_DIR,
+    authToken: effectiveAuthToken,
+    services,
+    shutdown,
+  };
+}
+
+if (require.main === module) {
+  const port = Number(process.env.MEO_BACKEND_PORT || process.env.MEO_ASSISTANT_PORT || 8737);
+  startBackendServer({ port }).then((handle) => {
+    console.log(`[MeoAssistant] Backend listening on ${handle.baseUrl} (data: ${handle.dataDir})`);
+    const stop = async () => {
+      await handle.shutdown();
+      process.exit(0);
+    };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+  }).catch((e) => {
+    console.error('[MeoAssistant] Backend failed to start:', e);
+    process.exit(1);
+  });
+}
+
+module.exports = { startBackendServer };

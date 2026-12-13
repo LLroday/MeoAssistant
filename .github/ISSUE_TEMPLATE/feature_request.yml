@@ -1,0 +1,18 @@
+name: 功能建议 / 引擎需求
+description: 提出新节点、视觉/输入能力、MCP 生态或界面优化建议
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景与痛点
+      placeholder: 你在自动化什么通用场景时遇到了瓶颈？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      placeholder: 你希望引擎或界面提供怎样的通用能力？
+    validations:
+      required: true

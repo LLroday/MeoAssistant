@@ -1,0 +1,630 @@
+'use strict';
+
+const { NODE_TYPES } = require('./nodes');
+const { text } = require('./util');
+const { compile, isExpr, exprSource, referencedOptions, referencedParams } = require('./expr');
+const { hasFlowSpec } = require('./flow');
+const { validateUserCode } = require('../engine/sandbox');
+const {
+  VALID_MEO_ROOT_PROPS,
+  VALID_MEO_SUB_PROPS,
+  suggestSdkSymbol,
+  suggestClosest,
+} = require('./sdk-registry');
+
+const COMPATIBLE = new Set([
+  'any|any', 'any|number', 'any|string', 'any|boolean', 'any|json',
+  'number|number', 'string|string', 'boolean|boolean', 'json|json',
+  'number|any', 'string|any', 'boolean|any', 'json|any',
+  'number|string', 'string|number', 'boolean|number', 'number|boolean',
+  'boolean|string', 'string|boolean', 'json|string', 'string|json',
+]);
+
+function issue(level, message, nodeId = null, edgeId = null) {
+  return { level, message, node_id: nodeId, edge_id: edgeId };
+}
+
+function stripCommentsAndStrings(src) {
+  let out = '';
+  const s = String(src || '');
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    const next = s[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < s.length && s[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i += 1;
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      const q = ch;
+      i += 1;
+      out += q;
+      while (i < s.length) {
+        if (s[i] === '\\') { i += 2; continue; }
+        if (q === '`' && s[i] === '$' && s[i + 1] === '{') {
+          // Keep template expression content visible by emitting space
+          out += ' ';
+          i += 2;
+          let depth = 1;
+          while (i < s.length && depth > 0) {
+            if (s[i] === '{') depth += 1;
+            else if (s[i] === '}') depth -= 1;
+            if (depth > 0) out += s[i];
+            i += 1;
+          }
+          continue;
+        }
+        if (s[i] === q) { i += 1; break; }
+        i += 1;
+      }
+      out += q;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function lintMeoScript(rawCode, label, nodeId, issues, flow) {
+  const code = String(rawCode || '');
+  if (!code.trim()) return;
+  const cleaned = stripCommentsAndStrings(code);
+
+  // 1. Validate meo.<root> and meo.<namespace>.<method> symbols against live runtime SDK table
+  const seenErr = new Set();
+  const memberRe = /\bmeo\s*\.\s*([A-Za-z_$][\w$]*)(?:\s*\.\s*([A-Za-z_$][\w$]*))?/g;
+  for (const m of cleaned.matchAll(memberRe)) {
+    const rootProp = m[1];
+    const subProp = m[2] || '';
+    if (!VALID_MEO_ROOT_PROPS.has(rootProp)) {
+      const key = `root:${rootProp}`;
+      if (!seenErr.has(key)) {
+        seenErr.add(key);
+        const sug = suggestSdkSymbol(rootProp);
+        issues.push(issue(
+          'error',
+          `${label}调用了不存在的 SDK 成员「meo.${rootProp}」${sug ? `，建议使用：${sug}` : '（可调用 search_sdk 查询精确 API）'}`,
+          nodeId,
+        ));
+      }
+      continue;
+    }
+    if (subProp && VALID_MEO_SUB_PROPS[rootProp] && !VALID_MEO_SUB_PROPS[rootProp].has(subProp)) {
+      const key = `sub:${rootProp}.${subProp}`;
+      if (!seenErr.has(key)) {
+        seenErr.add(key);
+        const sug = suggestSdkSymbol(rootProp, subProp);
+        issues.push(issue(
+          'error',
+          `${label}调用了不存在的方法「meo.${rootProp}.${subProp}」${sug ? `，建议使用：${sug}` : ''}`,
+          nodeId,
+        ));
+      }
+    }
+  }
+
+  // 2. Classic millisecond vs second mistake: meo.sleep(500)
+  for (const m of cleaned.matchAll(/\bmeo\s*\.\s*sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)/g)) {
+    const secs = Number(m[1]);
+    if (secs >= 100) {
+      issues.push(issue(
+        'warn',
+        `${label}中检测到 meo.sleep(${secs})：meo.sleep 的单位是【秒】而非毫秒（若意为 ${secs}ms，请改为 meo.sleep(${secs / 1000})）`,
+        nodeId,
+      ));
+      break;
+    }
+  }
+
+  // 3. Infinite loop without checkStop or sleep
+  if (/\bwhile\s*\(\s*true\s*\)|\bfor\s*\(\s*;\s*;\s*\)/.test(cleaned)) {
+    if (!/\bmeo\s*\.\s*(checkStop|sleep|runLoop|rt)\b/.test(cleaned)) {
+      issues.push(issue(
+        'warn',
+        `${label}包含无限循环（while(true)），建议在循环体内加入 meo.checkStop() 与 await meo.sleep(...) 以确保可立即响应停止`,
+        nodeId,
+      ));
+    }
+  }
+
+  // 3b. Realtime controller without maxDurationSec safety bound
+  if (/\bmeo\s*\.\s*rt\s*\.\s*createController\s*\(/.test(cleaned) && !/\bmaxDurationSec\b/.test(cleaned) && !/\bstopWhen\b/.test(cleaned)) {
+    issues.push(issue(
+      'warn',
+      `${label}调用了 meo.rt.createController 但未配置 maxDurationSec 或 stopWhen，建议至少配置一项退出护栏以防无限运行`,
+      nodeId,
+    ));
+  }
+
+  // 3b2. Audio capture lifecycle hygiene: start() without stop() or audio sensors without start()
+  const hasAudioStart = /\bmeo\s*\.\s*audio\s*\.\s*start\s*\(/.test(cleaned);
+  const hasAudioStop = /\bmeo\s*\.\s*audio\s*\.\s*stop\s*\(/.test(cleaned);
+  const usesAudioSensor = /\b(?:audio_rms_spike|audio_band_energy|audio_template_match)\b/.test(code);
+  if (hasAudioStart && !hasAudioStop) {
+    issues.push(issue(
+      'warn',
+      `${label}调用了 meo.audio.start() 但未调用 meo.audio.stop()，建议在 try { ... } finally { await meo.audio.stop(); } 中确保释放 WASAPI 音频采集`,
+      nodeId,
+    ));
+  }
+  if (usesAudioSensor && !hasAudioStart) {
+    issues.push(issue(
+      'warn',
+      `${label}配置了音频传感器（audio_rms_spike / audio_band_energy / audio_template_match），但脚本中未见 meo.audio.start(...)，请先启动音频采集否则传感器不会产出信号`,
+      nodeId,
+    ));
+  }
+
+  // 3b3. Blocking camera moveRelative inside realtime controller onTick (advisory optimization hint)
+  if (/\bmeo\s*\.\s*rt\s*\.\s*createController\s*\(/.test(cleaned) && /\bonTick\b/.test(cleaned) && /\bmeo\s*\.\s*moveRelative\s*\(/.test(cleaned)) {
+    issues.push(issue(
+      'info',
+      `${label}在实时控制器脚本中调用了阻塞式 meo.moveRelative(...)，若位于 onTick 内会拖慢主感知循环频率；建议改用 track: "camera" 的非阻塞微步 move_relative 动作`,
+      nodeId,
+    ));
+  }
+
+  // 3b4. GAP-59 Fail-Loud static linting for common createController config schema typos
+  if (/\bmeo\s*\.\s*rt\s*\.\s*createController\s*\(/.test(cleaned)) {
+    const probesBlock = cleaned.match(/\bprobes\s*:\s*\[([\s\S]*?)\]/);
+    if (probesBlock && /\bfn\s*:/.test(probesBlock[1]) && !/\brun\s*:/.test(probesBlock[1])) {
+      issues.push(issue(
+        'error',
+        `${label}的 createController.probes 使用了无效属性「fn」（运行时会静默失效），请改为「run: async (state) => ...」`,
+        nodeId,
+      ));
+    }
+    const sensorsBlock = cleaned.match(/\bsensors\s*:\s*\[([\s\S]*?)\]/);
+    if (sensorsBlock && /\btype\s*:/.test(sensorsBlock[1]) && !/\bkind\s*:/.test(sensorsBlock[1])) {
+      issues.push(issue(
+        'warn',
+        `${label}的 createController.sensors 疑似将「kind」错写为「type」（如 kind: "hsv_ratio"），请核对改为 kind`,
+        nodeId,
+      ));
+    }
+  }
+
+  // 3b5. GAP-79 camera-led heading model & yaw sensitivity pitfalls for 3D navigators
+  if (/\bmeo\s*\.\s*nav\s*\.\s*(followBeacon|createHeadingEstimator)\s*\(/.test(cleaned)) {
+    const hm = code.match(/\bheadingModel\s*:\s*['"`]([^'"`]+)['"`]/);
+    if (hm && !['auto', 'camera_led', 'body_direct'].includes(hm[1])) {
+      issues.push(issue(
+        'error',
+        `${label}的 headingModel: "${hm[1]}" 无效，只能是 "auto" / "camera_led"（小地图箭头=身体朝向，静止转镜头箭头不动）/ "body_direct"（箭头=镜头朝向）`,
+        nodeId,
+      ));
+    }
+    if (/\bmeo\s*\.\s*nav\s*\.\s*followBeacon\s*\(/.test(cleaned) && !/\bpxPerDeg\s*:/.test(cleaned) && !/\bautoCalibrateYaw\s*:/.test(cleaned) && !/\bheadingEstimator\s*:/.test(cleaned)) {
+      issues.push(issue(
+        'warn',
+        `${label}调用 meo.nav.followBeacon 未配置 autoCalibrateYaw 或 pxPerDeg（默认 6.5 px/°），不同用户的鼠标灵敏度会导致 90°/180°/360° 转向失真；强烈建议开启 autoCalibrateYaw: true 实现零配置自动标定并持久化`,
+        nodeId,
+      ));
+    }
+    if (/\bmeo\s*\.\s*nav\s*\.\s*followBeacon\s*\(/.test(cleaned) && /\breadMinimapGuide\s*:/.test(cleaned) && !/\bworldBearing\b/.test(cleaned)) {
+      issues.push(issue(
+        'warn',
+        `${label}的 readMinimapGuide 未回传 worldBearing（导航线绝对航向，如 gps.stanleyBearingDeg），followBeacon 将只能用滞后的身体相对偏差转向，对准慢且易摇摆`,
+        nodeId,
+      ));
+    }
+  }
+  if (/\bmeo\s*\.\s*nav\s*\.\s*calibrateTurnSensitivity\s*\(/.test(cleaned) && /\bnudgeKey\s*:/.test(cleaned) && !/\bmode\s*:/.test(cleaned)) {
+    issues.push(issue(
+      'info',
+      `${label}用 nudgeKey 短促点动标定灵敏度：若小地图箭头是身体朝向（只在移动时滞后跟随镜头）会低估 15~40%，建议改用 mode: "walking"`,
+      nodeId,
+    ));
+  }
+
+  // 3c. Common footgun: calling boolean property meo.isChildSession() as a function
+  if (/\bmeo\s*\.\s*isChildSession\s*\(/.test(cleaned)) {
+    issues.push(issue(
+      'error',
+      `${label}将布尔属性 meo.isChildSession 当作函数调用，请改为布尔属性 meo.isChildSession 或函数 meo.session.isChildSession()`,
+      nodeId,
+    ));
+  }
+
+  // 4. Hardcoded coordinates without reference_width/height when child session is enabled
+  const hasCoordRef = (Number(flow?.target?.reference_width) > 0 && Number(flow?.target?.reference_height) > 0)
+    || /\bsetCoordReference\s*\(/.test(cleaned)
+    || /\bresizeWindow\s*\(/.test(cleaned);
+  const usesHardcodedClick = /\bmeo\s*\.\s*(click|drag|move)\s*\(\s*\d{3,4}\s*,\s*\d{2,4}/.test(cleaned);
+  if (flow?.supports_child_session !== false && !hasCoordRef && usesHardcodedClick) {
+    issues.push(issue(
+      'warn',
+      `${label}使用了固定像素坐标但未声明参考分辨率，建议配置 target.reference_width/reference_height（或调用 meo.window.setCoordReference(1920, 1080)）以兼容子会话低分辨率自动缩放`,
+      nodeId,
+    ));
+  }
+}
+
+/**
+ * 静态校验任务流。
+ * opts.assetExists(name) -> boolean
+ * opts.flowExists(flowId) -> boolean
+ */
+function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
+  const opts = (optsOrAssets instanceof Set)
+    ? {
+      assetExists: (n) => optsOrAssets.has(n),
+      flowExists: maybeFlowIds instanceof Set ? (id) => maybeFlowIds.has(id) : null,
+    }
+    : (optsOrAssets || {});
+  const issues = [];
+  const nodes = Array.isArray(flow.nodes) ? flow.nodes : [];
+  const edges = Array.isArray(flow.edges) ? flow.edges : [];
+  const optionKeys = new Set();
+  for (const opt of Array.isArray(flow.options) ? flow.options : []) {
+    const k = String(opt?.key || '').trim();
+    if (!k) {
+      issues.push(issue('error', '运行策略项缺少 key 标识'));
+      continue;
+    }
+    if (optionKeys.has(k)) {
+      issues.push(issue('error', `运行策略 key 重复：${k}`));
+    } else {
+      optionKeys.add(k);
+    }
+    if (opt.type === 'select') {
+      const choices = Array.isArray(opt.choices) ? opt.choices : [];
+      if (!choices.length) {
+        issues.push(issue('error', `下拉运行策略「${opt.label || k}」缺少可选项 choices`));
+      }
+    }
+  }
+
+  const paramKeys = new Set();
+  for (const prm of Array.isArray(flow.params) ? flow.params : []) {
+    const k = String(prm?.key || '').trim();
+    if (!k) {
+      issues.push(issue('error', '流程参数缺少 key 标识'));
+      continue;
+    }
+    if (paramKeys.has(k)) {
+      issues.push(issue('error', `流程参数 key 重复：${k}`));
+    } else {
+      paramKeys.add(k);
+    }
+    if (optionKeys.has(k)) {
+      issues.push(issue('warn', `键「${k}」同时存在于运行策略和流程参数中，建议保留在其中一处`));
+    }
+    if (prm.type === 'select') {
+      const choices = Array.isArray(prm.choices) ? prm.choices : [];
+      if (!choices.length) {
+        issues.push(issue('error', `下拉流程参数「${prm.label || k}」缺少可选项 choices`));
+      }
+    }
+  }
+
+  const checkConfigRefs = (exprSrc, label, nodeId = null) => {
+    for (const optKey of referencedOptions(exprSrc)) {
+      if (!optionKeys.has(optKey)) {
+        if (paramKeys.has(optKey)) {
+          issues.push(issue('warn', `${label}引用了 opt.${optKey}，但该项属于流程参数，建议改用 param.${optKey}`, nodeId));
+        } else {
+          issues.push(issue('warn', `${label}引用了未定义的运行策略 opt.${optKey}`, nodeId));
+        }
+      }
+    }
+    for (const paramKey of referencedParams(exprSrc)) {
+      if (!paramKeys.has(paramKey)) {
+        if (optionKeys.has(paramKey)) {
+          issues.push(issue('warn', `${label}引用了 param.${paramKey}，但该项属于运行策略，建议改用 opt.${paramKey}`, nodeId));
+        } else {
+          issues.push(issue('warn', `${label}引用了未定义的流程参数 param.${paramKey}`, nodeId));
+        }
+      }
+    }
+  };
+
+  const checkTemplateRefs = (rawVal, label, nodeId = null) => {
+    if (typeof rawVal !== 'string' || !rawVal.includes('{')) return;
+    for (const m of rawVal.matchAll(/\{=\s*([^}]+?)\s*\}/g)) {
+      try {
+        compile(m[1]);
+        checkConfigRefs(m[1], `${label}的模板表达式`, nodeId);
+      } catch (e) {
+        issues.push(issue('error', `${label}的模板表达式语法错误：${e.message}`, nodeId));
+      }
+    }
+    for (const m of rawVal.matchAll(/\{opt\.([^\W\d][\w\u4e00-\u9fa5]*)\}/gu)) {
+      if (!optionKeys.has(m[1])) {
+        if (paramKeys.has(m[1])) {
+          issues.push(issue('warn', `${label}引用了 {opt.${m[1]}}，该项属于流程参数，建议改用 {param.${m[1]}}`, nodeId));
+        } else {
+          issues.push(issue('warn', `${label}引用了未定义的运行策略 opt.${m[1]}`, nodeId));
+        }
+      }
+    }
+    for (const m of rawVal.matchAll(/\{param\.([^\W\d][\w\u4e00-\u9fa5]*)\}/gu)) {
+      if (!paramKeys.has(m[1])) {
+        if (optionKeys.has(m[1])) {
+          issues.push(issue('warn', `${label}引用了 {param.${m[1]}}，该项属于运行策略，建议改用 {opt.${m[1]}}`, nodeId));
+        } else {
+          issues.push(issue('warn', `${label}引用了未定义的流程参数 param.${m[1]}`, nodeId));
+        }
+      }
+    }
+  };
+
+  const validateTargetTitle = () => {
+    const target = flow.target || {};
+    const rawTitle = text(target.window_title).trim();
+    if (!rawTitle) {
+      issues.push(issue('warn', '未指定目标窗口，运行时将使用当前前台窗口'));
+      return;
+    }
+    if (isExpr(rawTitle)) {
+      try {
+        compile(exprSource(rawTitle));
+        checkConfigRefs(rawTitle, '目标窗口标题表达式');
+      } catch (e) {
+        issues.push(issue('error', `目标窗口标题表达式语法错误：${e.message}`));
+      }
+    } else if (rawTitle.includes('{')) {
+      checkTemplateRefs(rawTitle, '目标窗口标题');
+    }
+  };
+
+  const validateFlowSpec = () => {
+    const spec = flow.spec;
+    if (spec && typeof spec === 'object') {
+      if (spec.target_cycle_sec !== undefined && spec.target_cycle_sec !== null && spec.target_cycle_sec !== '') {
+        const sec = Number(spec.target_cycle_sec);
+        if (!Number.isFinite(sec) || sec < 0) {
+          issues.push(issue('error', '需求契约 flow.spec.target_cycle_sec 必须为非负数字'));
+        }
+      }
+    }
+    if (flow.kind === 'main' && !hasFlowSpec(spec)) {
+      issues.push(issue('info', '主任务流尚未填写需求契约（flow.spec.user_goal / acceptance_criteria），跨 Agent 审查时可能难以判断策略是否偏离或是否满足速度要求；建议用 set_flow_spec 补全'));
+    }
+  };
+
+  // Script-mode flow validation
+  if (flow.mode === 'script') {
+    const code = String(flow.script || '');
+    if (!code.trim()) {
+      issues.push(issue('error', '脚本任务流代码不能为空'));
+    } else {
+      const syn = validateUserCode(code, 'async');
+      if (!syn.ok) {
+        issues.push(issue('error', `脚本语法错误${syn.line ? ` (第 ${syn.line} 行)` : ''}：${syn.error}`));
+      } else {
+        lintMeoScript(code, '脚本任务流', null, issues, flow);
+      }
+    }
+    validateTargetTitle();
+    validateFlowSpec();
+    const errors = issues.filter((i) => i.level === 'error');
+    const warnings = issues.filter((i) => i.level === 'warn');
+    return {
+      ok: errors.length === 0,
+      errors: errors.map((i) => i.message),
+      warnings: warnings.map((i) => i.message),
+      issues,
+    };
+  }
+  const nodeMap = Object.fromEntries(nodes.map((n) => [n.id, n]));
+  const metas = {};
+  for (const n of nodes) {
+    const meta = NODE_TYPES[n.type];
+    if (!meta) issues.push(issue('error', `未知节点类型: ${n.type}`, n.id));
+    else metas[n.id] = meta;
+  }
+
+  const starts = nodes.filter((n) => n.type === 'control.start');
+  if (!starts.length) issues.push(issue('error', '任务流缺少「开始」节点'));
+  if (starts.length > 1) issues.push(issue('error', '任务流只能有一个「开始」节点'));
+
+  const outPorts = new Map();
+  const inPorts = new Map();
+  for (const e of edges) {
+    const s = nodeMap[e.source];
+    const t = nodeMap[e.target];
+    if (!s || !t) {
+      issues.push(issue('error', '连线指向了不存在的节点', e.source, e.id));
+      continue;
+    }
+    const sm = metas[s.id];
+    const tm = metas[t.id];
+    if (!sm || !tm) continue;
+    const sh = e.sourceHandle || '';
+    const th = e.targetHandle || '';
+    const execPorts = new Set(sm.execOutputs.map((p) => p.id));
+    const dataPorts = new Set(sm.dataOutputs.map((p) => p.id));
+    const dataInPorts = new Set(tm.dataInputs.map((p) => p.id));
+    const okKey = `${s.id}\u0000${sh}`;
+    const inKey = `${t.id}\u0000${th}`;
+    if (!outPorts.has(okKey)) outPorts.set(okKey, []);
+    outPorts.get(okKey).push(e);
+    if (!inPorts.has(inKey)) inPorts.set(inKey, []);
+    inPorts.get(inKey).push(e);
+
+    if (execPorts.has(sh)) {
+      if (!tm.execInput || th !== 'in') {
+        issues.push(issue('error', `执行连线必须连接到执行输入：${sm.title} → ${tm.title}`, t.id, e.id));
+      }
+      if (outPorts.get(okKey).length > 1) {
+        issues.push(issue('warn', `「${sm.title}」的「${sh}」出口连接了多个节点，只有第一条会执行`, s.id, e.id));
+      }
+    } else if (dataPorts.has(sh)) {
+      const srcPin = sm.dataOutputs.find((p) => p.id === sh);
+      const dstPin = tm.dataInputs.find((p) => p.id === th);
+      if (!dstPin) {
+        issues.push(issue('error', `「${tm.title}」没有数据输入「${th}」`, t.id, e.id));
+      } else if (srcPin && !COMPATIBLE.has(`${srcPin.type}|${dstPin.type}`)) {
+        issues.push(issue('warn', `数据类型可能不兼容：${srcPin.type} → ${dstPin.type}`, t.id, e.id));
+      }
+      if (inPorts.get(inKey).length > 1) {
+        issues.push(issue('warn', `「${tm.title}」的输入「${th}」有多条连线，只会使用第一条`, t.id, e.id));
+      }
+    } else {
+      issues.push(issue('error', `「${sm.title}」没有输出端口「${sh}」`, s.id, e.id));
+    }
+
+  }
+
+  if (starts.length) {
+    const start = starts[0];
+    if (!edges.some((e) => e.source === start.id)) {
+      issues.push(issue('error', '「开始」节点没有连接任何节点', start.id));
+    }
+    const reachable = new Set([start.id]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const e of edges) {
+        if (reachable.has(e.source) && !reachable.has(e.target)) {
+          const sm = metas[e.source];
+          if (sm && sm.execOutputs.some((p) => p.id === e.sourceHandle)) {
+            reachable.add(e.target);
+            changed = true;
+          }
+        }
+      }
+    }
+    for (const n of nodes) {
+      const meta = metas[n.id];
+      if (!meta || !meta.execInput || n.id === start.id) continue;
+      if (!reachable.has(n.id)) {
+        issues.push(issue('warn', `「${meta.title}」没有从开始节点可达的执行路径`, n.id));
+      }
+    }
+  }
+
+  for (const n of nodes) {
+    const meta = metas[n.id];
+    if (!meta) continue;
+    const values = n.values || {};
+    const allowedKeys = [...meta.props.map((p) => p.id), ...meta.dataInputs.map((p) => p.id)];
+    const allowedSet = new Set(allowedKeys);
+    for (const k of Object.keys(values)) {
+      if (!allowedSet.has(k)) {
+        const sug = suggestClosest(k, allowedKeys, 4);
+        issues.push(issue(
+          'warn',
+          `「${n.title || meta.title}」包含未识别属性「${k}」${sug ? `，猜你想填「${sug}」` : `（可用属性：${allowedKeys.join(', ')}）`}`,
+          n.id,
+        ));
+      }
+    }
+    for (const p of meta.props) {
+      const rawVal = values[p.id] !== undefined ? values[p.id] : p.default;
+      if (p.type === 'code') {
+        const syn = validateUserCode(String(rawVal || ''), 'async');
+        if (!syn.ok) {
+          issues.push(issue('error', `「${n.title || meta.title}」代码语法错误${syn.line ? ` (第 ${syn.line} 行)` : ''}：${syn.error}`, n.id));
+        } else {
+          lintMeoScript(String(rawVal || ''), `「${n.title || meta.title}」`, n.id, issues, flow);
+        }
+        continue;
+      }
+      if (isExpr(rawVal)) {
+        try {
+          compile(exprSource(rawVal));
+          checkConfigRefs(rawVal, `「${n.title || meta.title}」的表达式`, n.id);
+        } catch (e) {
+          issues.push(issue('error', `「${n.title || meta.title}」的「${p.label}」表达式语法错误：${e.message}`, n.id));
+        }
+        continue;
+      }
+      if (typeof rawVal === 'string' && rawVal.includes('{')) {
+        checkTemplateRefs(rawVal, `「${n.title || meta.title}」`, n.id);
+      }
+      if (p.type === 'asset') {
+        const name = String(rawVal ?? '').trim();
+        if (!name) issues.push(issue('warn', `「${meta.title}」未选择素材图片`, n.id));
+        else if (opts.assetExists && !opts.assetExists(name)) {
+          issues.push(issue('error', `素材图片不存在：${name}`, n.id));
+        }
+      }
+      if (p.type === 'flow') {
+        const fid = String(rawVal ?? '').trim();
+        if (meta.type === 'control.subflow' && !fid) {
+          issues.push(issue('error', '调用任务流节点未选择任务流', n.id));
+        } else if (fid && opts.flowExists && !opts.flowExists(fid)) {
+          issues.push(issue('error', `引用的任务流不存在：${fid}`, n.id));
+        }
+      }
+      if (p.type === 'subflow_options' && rawVal && typeof rawVal === 'object') {
+        for (const [k, v] of Object.entries(rawVal)) {
+          if (isExpr(v)) {
+            try {
+              compile(exprSource(v));
+              checkConfigRefs(v, `子流程参数「${k}」`, n.id);
+            } catch (e) {
+              issues.push(issue('error', `子流程参数「${k}」表达式语法错误：${e.message}`, n.id));
+            }
+          } else if (typeof v === 'string' && v.includes('{')) {
+            checkTemplateRefs(v, `子流程参数「${k}」`, n.id);
+          }
+        }
+      }
+    }
+    for (const pin of meta.dataInputs) {
+      const inKey = `${n.id}\u0000${pin.id}`;
+      if (inPorts.has(inKey)) continue;
+      const rawVal = values[pin.id] !== undefined ? values[pin.id] : pin.default;
+      if (isExpr(rawVal)) {
+        try {
+          compile(exprSource(rawVal));
+          checkConfigRefs(rawVal, `「${n.title || meta.title}」的输入「${pin.label}」`, n.id);
+        } catch (e) {
+          issues.push(issue('error', `「${n.title || meta.title}」的输入「${pin.label}」表达式语法错误：${e.message}`, n.id));
+        }
+      } else if (typeof rawVal === 'string' && rawVal.includes('{')) {
+        checkTemplateRefs(rawVal, `「${n.title || meta.title}」的输入「${pin.label}」`, n.id);
+      }
+    }
+    if (meta.type === 'var.option') {
+      const k = String(values.key ?? '').trim();
+      if (!k) issues.push(issue('warn', '「读取运行策略」未指定策略项 key', n.id));
+      else if (!optionKeys.has(k)) {
+        if (paramKeys.has(k)) issues.push(issue('warn', `「读取运行策略」引用的「${k}」属于流程参数，建议改用「读取流程参数」节点`, n.id));
+        else issues.push(issue('warn', `「读取运行策略」引用的策略项未定义：${k}`, n.id));
+      }
+    }
+    if (meta.type === 'var.param') {
+      const k = String(values.key ?? '').trim();
+      if (!k) issues.push(issue('warn', '「读取流程参数」未指定参数 key', n.id));
+      else if (!paramKeys.has(k)) {
+        if (optionKeys.has(k)) issues.push(issue('warn', `「读取流程参数」引用的「${k}」属于运行策略，建议改用「读取运行策略」节点`, n.id));
+        else issues.push(issue('warn', `「读取流程参数」引用的流程参数未定义：${k}`, n.id));
+      }
+    }
+    if (meta.type === 'control.loop') {
+      const hasBody = edges.some((e) => e.source === n.id && e.sourceHandle === 'body');
+      if (!hasBody) issues.push(issue('warn', '循环节点的「循环体」没有连接任何节点', n.id));
+    }
+    if (meta.execInput && meta.execOutputs.length) {
+      if (!edges.some((e) => e.source === n.id)) {
+        issues.push(issue('warn', `「${meta.title}」没有接出任何出口，执行会在此结束`, n.id));
+      }
+    }
+  }
+
+  validateTargetTitle();
+  validateFlowSpec();
+
+  const errors = issues.filter((i) => i.level === 'error');
+  const warnings = issues.filter((i) => i.level === 'warn');
+  return {
+    ok: errors.length === 0,
+    errors: errors.map((i) => i.message),
+    warnings: warnings.map((i) => i.message),
+    issues,
+  };
+}
+
+module.exports = { validate, COMPATIBLE };

@@ -1,0 +1,1324 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { execFile } = require('node:child_process');
+
+const FORMAT_STORE = 'meo-auto-task-store';
+const FORMAT_SINGLE = 'meo-auto-task';
+const SCHEMA_VERSION = 1;
+const MAX_HISTORY = 30;
+const MAX_CALL_DEPTH = 8;
+
+const TRIGGER_TYPES = new Set([
+  'manual',
+  'on_startup',
+  'after_startup',
+  'delay_once',
+  'interval',
+  'daily',
+  'once_at',
+]);
+
+const STEP_TYPES = new Set(['flow', 'auto_task', 'delay']);
+const TASK_EXECUTION_MODES = new Set(['local', 'child_session', 'follow_flow']);
+const STEP_EXECUTION_MODES = new Set(['inherit', 'flow', 'local', 'child_session']);
+const ERROR_POLICIES = new Set(['continue', 'stop', 'retry']);
+const POST_ACTION_TYPES = new Set([
+  'none',
+  'notify',
+  'lock',
+  'sleep',
+  'hibernate',
+  'shutdown',
+  'close_app',
+  'run_auto_task',
+]);
+
+function uid(prefix = 'at') {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function clampNum(v, min, max, fallback) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function normalizeWeekdays(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return [0, 1, 2, 3, 4, 5, 6];
+  const uniq = [...new Set(raw.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6))];
+  uniq.sort((a, b) => a - b);
+  return uniq.length ? uniq : [0, 1, 2, 3, 4, 5, 6];
+}
+
+function normalizeTimeHHMM(raw) {
+  const s = String(raw || '').trim();
+  const m = s.match(/^(\d{1,2}):(\d{1,2})$/);
+  if (!m) return '08:00';
+  const hh = clampNum(Number(m[1]), 0, 23, 8);
+  const mm = clampNum(Number(m[2]), 0, 59, 0);
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function normalizeTrigger(raw = {}) {
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  const type = TRIGGER_TYPES.has(src.type) ? src.type : 'manual';
+  return {
+    type,
+    delay_minutes: clampNum(src.delay_minutes, 0.1, 43200, 10),
+    interval_minutes: clampNum(src.interval_minutes, 0.1, 43200, 60),
+    max_runs: Math.floor(clampNum(src.max_runs, 0, 9999, 0)),
+    time: normalizeTimeHHMM(src.time),
+    weekdays: normalizeWeekdays(src.weekdays),
+    run_at_iso: String(src.run_at_iso || '').trim(),
+  };
+}
+
+function normalizeStep(raw = {}) {
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  const type = STEP_TYPES.has(src.type) ? src.type : 'flow';
+  const onError = ERROR_POLICIES.has(src.on_error) ? src.on_error : 'continue';
+  const options = (src.options && typeof src.options === 'object' && !Array.isArray(src.options))
+    ? { ...src.options }
+    : {};
+  const inputMode = ['foreground', 'background_msg', 'cdp'].includes(src.input_mode) ? src.input_mode : '';
+  const stepExecMode = STEP_EXECUTION_MODES.has(src.execution_mode) ? src.execution_mode : 'inherit';
+  return {
+    id: String(src.id || '').trim() || uid('step'),
+    type,
+    enabled: src.enabled !== false,
+    label: String(src.label || '').trim(),
+    execution_mode: type === 'delay' ? 'inherit' : (type === 'auto_task' && stepExecMode === 'flow' ? 'inherit' : stepExecMode),
+    flow_id: type === 'flow' ? String(src.flow_id || '').trim() : '',
+    flow_name: type === 'flow' ? String(src.flow_name || '').trim() : '',
+    project: type === 'flow' ? String(src.project || '').trim() : '',
+    input_mode: type === 'flow' ? inputMode : '',
+    use_custom_options: type === 'flow' ? (src.use_custom_options !== false) : false,
+    options: type === 'flow' ? options : {},
+    auto_task_id: type === 'auto_task' ? String(src.auto_task_id || '').trim() : '',
+    auto_task_name: type === 'auto_task' ? String(src.auto_task_name || '').trim() : '',
+    delay_seconds: type === 'delay' ? clampNum(src.delay_seconds, 1, 86400, 30) : 0,
+    repeat_count: Math.floor(clampNum(src.repeat_count, 1, 99, 1)),
+    delay_before_sec: clampNum(src.delay_before_sec, 0, 86400, 0),
+    delay_after_sec: clampNum(src.delay_after_sec, 0, 86400, 0),
+    on_error: onError,
+    retry_count: Math.floor(clampNum(src.retry_count, 1, 5, 1)),
+  };
+}
+
+function normalizePostAction(raw = {}) {
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  const type = POST_ACTION_TYPES.has(src.type) ? src.type : 'none';
+  return {
+    type,
+    only_on_success: Boolean(src.only_on_success),
+    countdown_sec: Math.floor(clampNum(src.countdown_sec, 10, 600, 60)),
+    notify_message: String(src.notify_message || '').trim(),
+    next_auto_task_id: type === 'run_auto_task' ? String(src.next_auto_task_id || '').trim() : '',
+  };
+}
+
+function normalizeState(raw = {}) {
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  return {
+    run_count: Math.max(0, Math.floor(Number(src.run_count) || 0)),
+    next_run_at: (Number.isFinite(Number(src.next_run_at)) && Number(src.next_run_at) > 0) ? Number(src.next_run_at) : null,
+    last_run_at: (Number.isFinite(Number(src.last_run_at)) && Number(src.last_run_at) > 0) ? Number(src.last_run_at) : null,
+    last_finished_at: (Number.isFinite(Number(src.last_finished_at)) && Number(src.last_finished_at) > 0) ? Number(src.last_finished_at) : null,
+    last_status: String(src.last_status || ''),
+    last_error: String(src.last_error || ''),
+  };
+}
+
+function normalizeTask(raw = {}, now = Date.now()) {
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  const kind = src.kind === 'sub' ? 'sub' : 'main';
+  const steps = Array.isArray(src.steps) ? src.steps.map(normalizeStep) : [];
+  const history = Array.isArray(src.history) ? src.history.slice(0, MAX_HISTORY) : [];
+  return {
+    id: String(src.id || '').trim() || uid('autotask'),
+    name: String(src.name || '未命名自动任务').trim() || '未命名自动任务',
+    description: String(src.description || '').trim(),
+    kind,
+    parent_id: String(src.parent_id || '').trim(),
+    color: String(src.color || '#6d4aff').trim() || '#6d4aff',
+    enabled: Boolean(src.enabled),
+    execution_mode: TASK_EXECUTION_MODES.has(src.execution_mode) ? src.execution_mode : 'local',
+    trigger: normalizeTrigger(src.trigger),
+    steps,
+    post_action: normalizePostAction(src.post_action),
+    state: normalizeState(src.state),
+    history,
+    created_at: Number(src.created_at) || now,
+    updated_at: Number(src.updated_at) || now,
+  };
+}
+
+/**
+ * Pure schedule calculator for Auto Tasks.
+ * Computes the next trigger timestamp (epoch ms) strictly after `now`, or null if none.
+ */
+function computeNextRunAt(task, now = Date.now(), { appStartedAt = now, isBoot = false } = {}) {
+  if (!task || !task.enabled) return null;
+  const tr = normalizeTrigger(task.trigger);
+  const runCount = Math.max(0, Math.floor(Number(task.state?.run_count) || 0));
+
+  if (tr.type === 'manual') return null;
+
+  if (tr.type === 'on_startup') {
+    return isBoot ? now + 1500 : null;
+  }
+
+  if (tr.type === 'after_startup') {
+    if (!isBoot) {
+      const target = appStartedAt + Math.round(tr.delay_minutes * 60_000);
+      return target > now ? target : null;
+    }
+    return appStartedAt + Math.round(tr.delay_minutes * 60_000);
+  }
+
+  if (tr.type === 'delay_once') {
+    return now + Math.round(tr.delay_minutes * 60_000);
+  }
+
+  if (tr.type === 'interval') {
+    if (tr.max_runs > 0 && runCount >= tr.max_runs) return null;
+    return now + Math.round(tr.interval_minutes * 60_000);
+  }
+
+  if (tr.type === 'daily') {
+    if (tr.max_runs > 0 && runCount >= tr.max_runs) return null;
+    const [hh, mm] = tr.time.split(':').map((n) => Number(n));
+    const allowed = new Set(tr.weekdays);
+    const base = new Date(now);
+    for (let dayOffset = 0; dayOffset <= 8; dayOffset += 1) {
+      const cand = new Date(
+        base.getFullYear(),
+        base.getMonth(),
+        base.getDate() + dayOffset,
+        hh,
+        mm,
+        0,
+        0,
+      );
+      if (cand.getTime() <= now) continue;
+      if (allowed.has(cand.getDay())) {
+        return cand.getTime();
+      }
+    }
+    return null;
+  }
+
+  if (tr.type === 'once_at') {
+    if (!tr.run_at_iso) return null;
+    const parsed = Date.parse(tr.run_at_iso);
+    if (!Number.isFinite(parsed) || parsed <= now) return null;
+    return parsed;
+  }
+
+  return null;
+}
+
+function createAbortSignal() {
+  const listeners = new Set();
+  const sig = {
+    aborted: false,
+    abort() {
+      if (sig.aborted) return;
+      sig.aborted = true;
+      for (const fn of listeners) {
+        try { fn(); } catch { /* ignore */ }
+      }
+      listeners.clear();
+    },
+    onAbort(fn) {
+      if (sig.aborted) {
+        try { fn(); } catch { /* ignore */ }
+        return () => {};
+      }
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  };
+  return sig;
+}
+
+function cancellableSleep(ms, signal) {
+  const dur = Math.max(0, Math.round(Number(ms) || 0));
+  if (dur <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    let off = null;
+    const timer = setTimeout(() => {
+      if (off) off();
+      resolve();
+    }, dur);
+    timer.unref?.();
+    if (signal?.onAbort) {
+      off = signal.onAbort(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    }
+  });
+}
+
+function defaultSystemAction(action, params = {}) {
+  if (process.platform !== 'win32') {
+    return Promise.resolve({ ok: false, skipped: true, reason: '非 Windows 平台暂不支持此系统电源操作' });
+  }
+  return new Promise((resolve) => {
+    let cmd = '';
+    let args = [];
+    if (action === 'shutdown') {
+      const sec = Math.floor(clampNum(params.countdown_sec, 10, 600, 60));
+      cmd = 'shutdown.exe';
+      args = ['/s', '/t', String(sec), '/c', '妙妙助手自动任务已完成，即将关机（可在应用内点击取消）'];
+    } else if (action === 'cancel_shutdown') {
+      cmd = 'shutdown.exe';
+      args = ['/a'];
+    } else if (action === 'hibernate') {
+      cmd = 'shutdown.exe';
+      args = ['/h'];
+    } else if (action === 'sleep') {
+      cmd = 'rundll32.exe';
+      args = ['powrprof.dll,SetSuspendState', '0,1,0'];
+    } else if (action === 'lock') {
+      cmd = 'rundll32.exe';
+      args = ['user32.dll,LockWorkStation'];
+    } else {
+      resolve({ ok: true });
+      return;
+    }
+    execFile(cmd, args, { windowsHide: true }, (err) => {
+      if (err) resolve({ ok: false, error: err.message || String(err) });
+      else resolve({ ok: true, action });
+    });
+  });
+}
+
+function createAutoTaskManager({
+  dataDir,
+  runner,
+  storage,
+  notificationService = null,
+  childSessionManager = null,
+  broadcast = () => {},
+  onCloseApp = null,
+  systemActionImpl = defaultSystemAction,
+  tickMs = 1000,
+  autoStartTick = true,
+  nowFn = () => Date.now(),
+} = {}) {
+  const filePath = path.join(dataDir, 'auto-tasks.json');
+  const appStartedAt = nowFn();
+  const tasks = new Map();
+  const activeExecutions = new Map(); // taskId -> execution context
+  let pendingShutdown = null; // { scheduled_at, execute_at, task_id, task_name }
+  let tickTimer = null;
+  let startupTimer = null;
+  let closed = false;
+
+  function load() {
+    try {
+      if (!fs.existsSync(filePath)) return;
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.tasks) ? parsed.tasks : []);
+      const now = nowFn();
+      for (const raw of list) {
+        const task = normalizeTask(raw, now);
+        if (task.state.last_status === 'running') {
+          task.state.last_status = 'stopped';
+        }
+        // Recalculate next_run_at for enabled recurring/boot schedules on load
+        if (task.enabled) {
+          const tType = task.trigger.type;
+          if (tType === 'on_startup' || tType === 'after_startup') {
+            task.state.next_run_at = computeNextRunAt(task, now, { appStartedAt, isBoot: true });
+          } else if (tType === 'daily' || tType === 'once_at') {
+            task.state.next_run_at = computeNextRunAt(task, now, { appStartedAt });
+          } else if (tType === 'interval' || tType === 'delay_once') {
+            if (!task.state.next_run_at || task.state.next_run_at <= now) {
+              task.state.next_run_at = computeNextRunAt(task, now, { appStartedAt });
+            }
+          } else {
+            task.state.next_run_at = null;
+          }
+        } else {
+          task.state.next_run_at = null;
+        }
+        tasks.set(task.id, task);
+      }
+    } catch { /* ignore corrupted file */ }
+  }
+
+  function save() {
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const doc = {
+        format: FORMAT_STORE,
+        version: SCHEMA_VERSION,
+        updated_at: nowFn(),
+        tasks: [...tasks.values()],
+      };
+      const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(doc, null, 2), 'utf8');
+      fs.renameSync(tmp, filePath);
+    } catch { /* ignore */ }
+  }
+
+  function readFlowMetaSync(flowId) {
+    if (!flowId || !storage?.FLOWS_DIR) {
+      return { exists: false, supports: true, flowExecMode: 'local', name: '' };
+    }
+    const clean = String(flowId).replace(/[^A-Za-z0-9_.-]/g, '');
+    if (!clean) return { exists: false, supports: true, flowExecMode: 'local', name: '' };
+    const fp = path.join(storage.FLOWS_DIR, `${clean}.json`);
+    try {
+      if (!fs.existsSync(fp)) return { exists: false, supports: true, flowExecMode: 'local', name: '' };
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      const supports = parsed.supports_child_session !== false;
+      const flowExecMode = (supports && parsed.settings?.execution_mode === 'child_session') ? 'child_session' : 'local';
+      return {
+        exists: true,
+        supports,
+        flowExecMode,
+        name: String(parsed.name || clean),
+      };
+    } catch {
+      return { exists: false, supports: true, flowExecMode: 'local', name: '' };
+    }
+  }
+
+  function resolveStepModeFromMeta(step, taskDefaultMode, flowMeta) {
+    const rawStepMode = STEP_EXECUTION_MODES.has(step?.execution_mode) ? step.execution_mode : 'inherit';
+    if (rawStepMode === 'local') return 'local';
+    if (rawStepMode === 'child_session') return 'child_session';
+    if (rawStepMode === 'flow' || taskDefaultMode === 'follow_flow') {
+      return flowMeta?.flowExecMode === 'child_session' ? 'child_session' : 'local';
+    }
+    return taskDefaultMode === 'child_session' ? 'child_session' : 'local';
+  }
+
+  function inspectExecutionPlanSync(task, overrideMode = '', visited = new Set()) {
+    const baseTaskMode = TASK_EXECUTION_MODES.has(overrideMode)
+      ? overrideMode
+      : (TASK_EXECUTION_MODES.has(task?.execution_mode) ? task.execution_mode : 'local');
+    if (!task || visited.has(task.id)) {
+      return {
+        supports_child_session: true,
+        child_session_unsupported_flows: [],
+        invalid_child_session_steps: [],
+        effective_execution_mode: baseTaskMode === 'child_session' ? 'child_session' : 'local',
+        uses_local: baseTaskMode !== 'child_session',
+        uses_child_session: baseTaskMode === 'child_session',
+        step_modes: [],
+      };
+    }
+    const nextVisited = new Set(visited);
+    nextVisited.add(task.id);
+    const unsupportedAll = [];
+    const invalidResolved = [];
+    let usesLocal = false;
+    let usesChild = false;
+    const stepModes = [];
+
+    for (const s of task.steps || []) {
+      if (s.enabled === false) {
+        stepModes.push('skipped');
+        continue;
+      }
+      if (s.type === 'flow' && s.flow_id) {
+        const info = readFlowMetaSync(s.flow_id);
+        const eff = resolveStepModeFromMeta(s, baseTaskMode, info);
+        stepModes.push(eff);
+        if (eff === 'child_session') usesChild = true;
+        else usesLocal = true;
+        if (info.exists && !info.supports) {
+          const fname = info.name || s.flow_name || s.flow_id;
+          unsupportedAll.push(fname);
+          if (eff === 'child_session') invalidResolved.push(fname);
+        }
+      } else if (s.type === 'auto_task' && s.auto_task_id) {
+        const sub = tasks.get(s.auto_task_id);
+        const subOverride = s.execution_mode === 'local'
+          ? 'local'
+          : (s.execution_mode === 'child_session' ? 'child_session' : (overrideMode || (task.execution_mode === 'follow_flow' ? '' : baseTaskMode)));
+        if (sub) {
+          const subPlan = inspectExecutionPlanSync(sub, subOverride, nextVisited);
+          stepModes.push(subPlan.effective_execution_mode);
+          if (subPlan.uses_local) usesLocal = true;
+          if (subPlan.uses_child_session) usesChild = true;
+          for (const n of subPlan.child_session_unsupported_flows) unsupportedAll.push(n);
+          for (const n of subPlan.invalid_child_session_steps) invalidResolved.push(n);
+        } else {
+          const fallback = subOverride === 'child_session' ? 'child_session' : 'local';
+          stepModes.push(fallback);
+          if (fallback === 'child_session') usesChild = true;
+          else usesLocal = true;
+        }
+      } else {
+        stepModes.push('delay');
+      }
+    }
+
+    let effectiveMode = baseTaskMode === 'child_session' ? 'child_session' : 'local';
+    if (usesLocal && usesChild) effectiveMode = 'mixed';
+    else if (usesChild) effectiveMode = 'child_session';
+    else if (usesLocal) effectiveMode = 'local';
+
+    const uniqUnsupported = [...new Set(unsupportedAll)];
+    const uniqInvalid = [...new Set(invalidResolved)];
+    return {
+      supports_child_session: uniqUnsupported.length === 0,
+      child_session_unsupported_flows: uniqUnsupported,
+      invalid_child_session_steps: uniqInvalid,
+      effective_execution_mode: effectiveMode,
+      uses_local: usesLocal,
+      uses_child_session: usesChild,
+      step_modes: stepModes,
+    };
+  }
+
+  async function validateExecutionPlanAsync(task, overrideMode = '', visited = new Set()) {
+    const baseTaskMode = TASK_EXECUTION_MODES.has(overrideMode)
+      ? overrideMode
+      : (TASK_EXECUTION_MODES.has(task?.execution_mode) ? task.execution_mode : 'local');
+    if (!task || visited.has(task.id)) return { invalid: [], usesChild: false, usesLocal: false };
+    const nextVisited = new Set(visited);
+    nextVisited.add(task.id);
+    const invalid = [];
+    let usesChild = false;
+    let usesLocal = false;
+
+    for (const s of task.steps || []) {
+      if (s.enabled === false) continue;
+      if (s.type === 'flow' && s.flow_id) {
+        let meta = readFlowMetaSync(s.flow_id);
+        if (typeof storage?.loadFlow === 'function') {
+          try {
+            const f = await storage.loadFlow(s.flow_id);
+            if (f) {
+              const supports = f.supports_child_session !== false;
+              meta = {
+                exists: true,
+                supports,
+                flowExecMode: (supports && f.settings?.execution_mode === 'child_session') ? 'child_session' : 'local',
+                name: f.name || s.flow_name || s.flow_id,
+              };
+            }
+          } catch { /* ignore */ }
+        }
+        const eff = resolveStepModeFromMeta(s, baseTaskMode, meta);
+        if (eff === 'child_session') usesChild = true;
+        else usesLocal = true;
+        if (eff === 'child_session' && meta.exists && !meta.supports) {
+          invalid.push(meta.name || s.flow_name || s.flow_id);
+        }
+      } else if (s.type === 'auto_task' && s.auto_task_id) {
+        const sub = tasks.get(s.auto_task_id);
+        const subOverride = s.execution_mode === 'local'
+          ? 'local'
+          : (s.execution_mode === 'child_session' ? 'child_session' : (overrideMode || (task.execution_mode === 'follow_flow' ? '' : baseTaskMode)));
+        if (sub) {
+          const subRes = await validateExecutionPlanAsync(sub, subOverride, nextVisited);
+          if (subRes.usesChild) usesChild = true;
+          if (subRes.usesLocal) usesLocal = true;
+          for (const n of subRes.invalid) invalid.push(n);
+        }
+      }
+    }
+    return { invalid: [...new Set(invalid)], usesChild, usesLocal };
+  }
+
+  function inspectChildSessionSupportSync(task, visited = new Set()) {
+    return inspectExecutionPlanSync(task, '', visited);
+  }
+
+  function publicExecution(exec) {
+    if (!exec) return null;
+    return {
+      exec_id: exec.exec_id,
+      task_id: exec.task_id,
+      task_name: exec.task_name,
+      trigger_source: exec.trigger_source,
+      execution_mode: exec.execution_mode || 'local',
+      status: exec.status,
+      started_at: exec.started_at,
+      current_step_index: exec.current_step_index,
+      total_steps: exec.total_steps,
+      current_step_label: exec.current_step_label,
+      current_run_id: exec.current_run_id,
+      step_results: exec.step_results.map((s) => ({ ...s })),
+    };
+  }
+
+  function list() {
+    return [...tasks.values()]
+      .sort((a, b) => {
+        if (a.kind !== b.kind) return a.kind === 'main' ? -1 : 1;
+        return (a.created_at || 0) - (b.created_at || 0);
+      })
+      .map((t) => ({
+        ...t,
+        ...inspectChildSessionSupportSync(t),
+        active_execution: publicExecution(activeExecutions.get(t.id)),
+      }));
+  }
+
+  function getActiveExecutions() {
+    return [...activeExecutions.values()].map(publicExecution);
+  }
+
+  function getPendingShutdown() {
+    if (pendingShutdown && pendingShutdown.execute_at <= nowFn()) {
+      pendingShutdown = null;
+    }
+    return pendingShutdown ? { ...pendingShutdown } : null;
+  }
+
+  function getSnapshot() {
+    return {
+      tasks: list(),
+      active_executions: getActiveExecutions(),
+      pending_shutdown: getPendingShutdown(),
+    };
+  }
+
+  function emitUpdate() {
+    broadcast({
+      type: 'auto_tasks_updated',
+      ...getSnapshot(),
+    });
+  }
+
+  function get(id) {
+    const t = tasks.get(id);
+    if (!t) return null;
+    return {
+      ...t,
+      ...inspectChildSessionSupportSync(t),
+      active_execution: publicExecution(activeExecutions.get(t.id)),
+    };
+  }
+
+  function hasParentCycle(taskId, candidateParentId) {
+    if (!candidateParentId) return false;
+    if (candidateParentId === taskId) return true;
+    const seen = new Set([taskId]);
+    let cur = candidateParentId;
+    while (cur) {
+      if (seen.has(cur)) return true;
+      seen.add(cur);
+      cur = tasks.get(cur)?.parent_id || '';
+    }
+    return false;
+  }
+
+  function create(payload = {}) {
+    const now = nowFn();
+    const task = normalizeTask({ ...payload, id: payload.id || uid('autotask') }, now);
+    if (task.parent_id && (!tasks.has(task.parent_id) || hasParentCycle(task.id, task.parent_id))) {
+      task.parent_id = '';
+    }
+    task.state.run_count = 0;
+    task.state.next_run_at = task.enabled ? computeNextRunAt(task, now, { appStartedAt }) : null;
+    tasks.set(task.id, task);
+    save();
+    emitUpdate();
+    return get(task.id);
+  }
+
+  function update(id, patch = {}) {
+    const existing = tasks.get(id);
+    if (!existing) throw new Error(`自动任务不存在: ${id}`);
+    const now = nowFn();
+    const wasEnabled = existing.enabled;
+    const prevTriggerJson = JSON.stringify(existing.trigger);
+
+    const merged = normalizeTask({
+      ...existing,
+      ...patch,
+      id: existing.id,
+      trigger: patch.trigger !== undefined ? { ...existing.trigger, ...patch.trigger } : existing.trigger,
+      post_action: patch.post_action !== undefined ? { ...existing.post_action, ...patch.post_action } : existing.post_action,
+      steps: patch.steps !== undefined ? patch.steps : existing.steps,
+      state: existing.state,
+      history: existing.history,
+      created_at: existing.created_at,
+      updated_at: now,
+    }, now);
+
+    if (merged.parent_id && (!tasks.has(merged.parent_id) || hasParentCycle(merged.id, merged.parent_id))) {
+      merged.parent_id = '';
+    }
+
+    const triggerChanged = JSON.stringify(merged.trigger) !== prevTriggerJson;
+    if (merged.enabled) {
+      if (!wasEnabled || triggerChanged) {
+        if (!wasEnabled) merged.state.run_count = 0;
+        merged.state.next_run_at = computeNextRunAt(merged, now, { appStartedAt });
+      }
+    } else {
+      merged.state.next_run_at = null;
+    }
+
+    tasks.set(id, merged);
+    save();
+    emitUpdate();
+    return get(id);
+  }
+
+  function remove(id) {
+    if (!tasks.has(id)) return false;
+    if (activeExecutions.has(id)) {
+      void stop(id);
+    }
+    tasks.delete(id);
+    // Detach children whose parent was deleted
+    for (const t of tasks.values()) {
+      if (t.parent_id === id) t.parent_id = '';
+    }
+    save();
+    emitUpdate();
+    return true;
+  }
+
+  function duplicate(id, customName = '') {
+    const src = tasks.get(id);
+    if (!src) throw new Error(`自动任务不存在: ${id}`);
+    const now = nowFn();
+    const cloned = normalizeTask({
+      ...src,
+      id: uid('autotask'),
+      name: String(customName || '').trim() || `${src.name} (副本)`,
+      enabled: false,
+      steps: src.steps.map((s) => ({ ...s, id: uid('step'), options: { ...(s.options || {}) } })),
+      state: { run_count: 0, next_run_at: null, last_run_at: null, last_finished_at: null, last_status: '', last_error: '' },
+      history: [],
+      created_at: now,
+      updated_at: now,
+    }, now);
+    tasks.set(cloned.id, cloned);
+    save();
+    emitUpdate();
+    return get(cloned.id);
+  }
+
+  function exportTask(id) {
+    const src = tasks.get(id);
+    if (!src) throw new Error(`自动任务不存在: ${id}`);
+    // Strip runtime history/state for a clean portable definition
+    const { history: _h, state: _s, ...def } = src;
+    return {
+      format: FORMAT_SINGLE,
+      version: SCHEMA_VERSION,
+      exported_at: nowFn(),
+      task: {
+        ...def,
+        steps: src.steps.map((s) => ({ ...s, options: { ...(s.options || {}) } })),
+      },
+    };
+  }
+
+  function importTask(doc = {}) {
+    if (!doc || typeof doc !== 'object') throw new Error('无效的自动任务导入文件');
+    const raw = doc.task && typeof doc.task === 'object' ? doc.task : doc;
+    if (!raw.name && !Array.isArray(raw.steps)) {
+      throw new Error('导入文件缺少有效的自动任务定义（name / steps）');
+    }
+    const now = nowFn();
+    const id = (raw.id && !tasks.has(raw.id)) ? String(raw.id) : uid('autotask');
+    const imported = normalizeTask({
+      ...raw,
+      id,
+      steps: (Array.isArray(raw.steps) ? raw.steps : []).map((s) => ({
+        ...s,
+        id: uid('step'),
+        options: { ...(s.options || {}) },
+      })),
+      state: { run_count: 0, next_run_at: null, last_run_at: null, last_finished_at: null, last_status: '', last_error: '' },
+      history: [],
+      created_at: now,
+      updated_at: now,
+    }, now);
+    if (imported.parent_id && !tasks.has(imported.parent_id)) {
+      imported.parent_id = '';
+    }
+    imported.state.next_run_at = imported.enabled ? computeNextRunAt(imported, now, { appStartedAt }) : null;
+    tasks.set(imported.id, imported);
+    save();
+    emitUpdate();
+    return get(imported.id);
+  }
+
+  async function runSingleFlowOnce(step, exec, signal, { dryRun = false, executionMode = 'local' } = {}) {
+    const startOpts = { dryRun, executionMode };
+    if (step.input_mode) startOpts.inputMode = step.input_mode;
+    if (step.use_custom_options !== false && step.options && typeof step.options === 'object' && Object.keys(step.options).length > 0) {
+      startOpts.options = { ...step.options };
+    }
+    const started = await runner.start(step.flow_id, startOpts);
+    const runId = started?.run_id || '';
+    exec.current_run_id = runId;
+    emitUpdate();
+
+    let offAbort = null;
+    if (runId && signal?.onAbort) {
+      offAbort = signal.onAbort(() => {
+        void runner.stop(runId).catch(() => {});
+      });
+    }
+    try {
+      const finished = runId && typeof runner.waitRun === 'function'
+        ? await runner.waitRun(runId)
+        : null;
+      return {
+        run_id: runId,
+        status: finished?.status || (signal?.aborted ? 'stopped' : 'success'),
+        error: finished?.error || '',
+      };
+    } finally {
+      if (offAbort) offAbort();
+      if (exec.current_run_id === runId) exec.current_run_id = '';
+    }
+  }
+
+  async function executePostAction(task, execSummary, visited, depth, signal) {
+    const pa = normalizePostAction(task.post_action);
+    if (pa.type === 'none') return '';
+    if (execSummary.status === 'stopped') return '';
+    if (pa.only_on_success && execSummary.status !== 'success') {
+      return `skipped(${pa.type}:not_all_success)`;
+    }
+
+    if (pa.type === 'notify') {
+      const title = `自动任务完成：${task.name}`;
+      const msg = pa.notify_message || `状态 ${execSummary.status} · 成功 ${execSummary.succeeded_steps}/${execSummary.total_steps} 步 · 耗时 ${Math.round(execSummary.duration_ms / 1000)}s`;
+      const level = execSummary.status === 'success' ? 'success' : 'warn';
+      broadcast({ type: 'notify', title, message: msg, level });
+      if (notificationService) {
+        try { await notificationService.send(title, msg, { level }); } catch { /* ignore */ }
+      }
+      return 'notify';
+    }
+
+    if (pa.type === 'run_auto_task') {
+      if (!pa.next_auto_task_id || !tasks.has(pa.next_auto_task_id)) {
+        return 'error:next_task_not_found';
+      }
+      if (visited.has(pa.next_auto_task_id) || depth >= MAX_CALL_DEPTH) {
+        return 'error:cycle_detected';
+      }
+      // Kick off chained task asynchronously so current execution cleanly finishes
+      setTimeout(() => {
+        if (!closed && !signal?.aborted) {
+          void runNow(pa.next_auto_task_id, { source: 'post_action', _visited: visited, _depth: depth + 1 }).catch(() => {});
+        }
+      }, 50);
+      return `run_auto_task:${pa.next_auto_task_id}`;
+    }
+
+    if (pa.type === 'close_app') {
+      broadcast({ type: 'notify', title: '自动任务完成', message: `「${task.name}」执行完毕，即将退出应用`, level: 'info' });
+      if (typeof onCloseApp === 'function') {
+        setTimeout(() => { void onCloseApp(); }, 300);
+      } else {
+        await systemActionImpl('close_app', { task_id: task.id, task_name: task.name });
+      }
+      return 'close_app';
+    }
+
+    if (pa.type === 'shutdown') {
+      const sec = pa.countdown_sec || 60;
+      const now = nowFn();
+      const res = await systemActionImpl('shutdown', { countdown_sec: sec, task_id: task.id, task_name: task.name });
+      if (res?.ok !== false) {
+        pendingShutdown = {
+          scheduled_at: now,
+          execute_at: now + sec * 1000,
+          countdown_sec: sec,
+          task_id: task.id,
+          task_name: task.name,
+        };
+        broadcast({
+          type: 'notify',
+          title: '系统即将自动关机',
+          message: `自动任务「${task.name}」已完成，系统将在 ${sec} 秒后关机，可在自动任务页面点击「取消关机」`,
+          level: 'warn',
+        });
+        emitUpdate();
+      }
+      return res?.ok === false ? `error:${res.error || 'shutdown_failed'}` : `shutdown(${sec}s)`;
+    }
+
+    if (pa.type === 'sleep' || pa.type === 'hibernate' || pa.type === 'lock') {
+      const res = await systemActionImpl(pa.type, { task_id: task.id, task_name: task.name });
+      return res?.ok === false ? `error:${res.error || pa.type}` : pa.type;
+    }
+
+    return '';
+  }
+
+  async function executeTaskInternal(taskId, {
+    source = 'manual',
+    dryRun = false,
+    executionMode = '',
+    visited = new Set(),
+    depth = 0,
+    parentSignal = null,
+  } = {}) {
+    const task = tasks.get(taskId);
+    if (!task) throw new Error(`自动任务不存在: ${taskId}`);
+    if (visited.has(taskId)) {
+      throw new Error(`检测到自动任务循环调用：${task.name} (${taskId})`);
+    }
+    if (depth > MAX_CALL_DEPTH) {
+      throw new Error(`自动任务嵌套深度超过上限 (${MAX_CALL_DEPTH})`);
+    }
+    if (activeExecutions.has(taskId)) {
+      throw new Error(`自动任务「${task.name}」已在运行中`);
+    }
+
+    const overrideTaskMode = TASK_EXECUTION_MODES.has(executionMode) ? executionMode : '';
+    const baseTaskMode = overrideTaskMode || (TASK_EXECUTION_MODES.has(task.execution_mode) ? task.execution_mode : 'local');
+    const syncPlan = inspectExecutionPlanSync(task, overrideTaskMode);
+    const asyncPlan = await validateExecutionPlanAsync(task, overrideTaskMode);
+    if (asyncPlan.invalid.length > 0) {
+      throw new Error(`自动任务「${task.name}」中有配置为子会话运行的步骤不支持子会话（${asyncPlan.invalid.join('、')}），请将这些步骤改为「本机运行」或关闭子会话模式`);
+    }
+    const effExecutionMode = (asyncPlan.usesLocal && asyncPlan.usesChild)
+      ? 'mixed'
+      : (asyncPlan.usesChild ? 'child_session' : (asyncPlan.usesLocal ? 'local' : syncPlan.effective_execution_mode));
+
+    const nextVisited = new Set(visited);
+    nextVisited.add(taskId);
+    const signal = createAbortSignal();
+    let offParent = null;
+    if (parentSignal?.onAbort) {
+      offParent = parentSignal.onAbort(() => signal.abort());
+    }
+
+    const startedAt = nowFn();
+    const exec = {
+      exec_id: uid('atexec'),
+      task_id: task.id,
+      task_name: task.name,
+      trigger_source: source,
+      execution_mode: effExecutionMode,
+      status: 'running',
+      started_at: startedAt,
+      current_step_index: 0,
+      total_steps: task.steps.length,
+      current_step_label: '',
+      current_run_id: '',
+      signal,
+      step_results: task.steps.map((s, idx) => ({
+        step_id: s.id,
+        type: s.type,
+        label: s.label || s.flow_name || s.auto_task_name || (s.type === 'delay' ? `等待 ${s.delay_seconds} 秒` : s.flow_id || s.auto_task_id || '步骤'),
+        execution_mode: syncPlan.step_modes[idx] || (s.type === 'delay' ? 'delay' : 'local'),
+        status: s.enabled === false ? 'skipped' : 'pending',
+        duration_ms: 0,
+        run_id: '',
+        error: '',
+      })),
+    };
+
+    activeExecutions.set(taskId, exec);
+    task.state.last_run_at = startedAt;
+    task.state.last_status = 'running';
+    task.state.last_error = '';
+    save();
+    emitUpdate();
+
+    let succeeded = 0;
+    let failed = 0;
+    let skipped = 0;
+    let fatalError = '';
+
+    try {
+      for (let i = 0; i < task.steps.length; i += 1) {
+        const step = task.steps[i];
+        const resRec = exec.step_results[i];
+        if (signal.aborted) {
+          resRec.status = 'skipped';
+          skipped += 1;
+          continue;
+        }
+        if (step.enabled === false) {
+          resRec.status = 'skipped';
+          skipped += 1;
+          continue;
+        }
+
+        exec.current_step_index = i;
+        exec.current_step_label = resRec.label;
+        resRec.status = 'running';
+        emitUpdate();
+
+        const stepStart = nowFn();
+        if (step.delay_before_sec > 0) {
+          await cancellableSleep(step.delay_before_sec * 1000, signal);
+          if (signal.aborted) {
+            resRec.status = 'stopped';
+            resRec.duration_ms = nowFn() - stepStart;
+            break;
+          }
+        }
+
+        let stepOk = true;
+        let stepErr = '';
+        let lastRunId = '';
+        const repeats = Math.max(1, step.repeat_count || 1);
+
+        for (let rep = 0; rep < repeats; rep += 1) {
+          if (signal.aborted) {
+            stepOk = false;
+            stepErr = '任务队列已手动停止';
+            break;
+          }
+
+          const maxAttempts = step.on_error === 'retry' ? (1 + Math.max(1, step.retry_count || 1)) : 1;
+          let attemptOk = false;
+          let attemptErr = '';
+
+          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            if (signal.aborted) {
+              attemptErr = '任务队列已手动停止';
+              break;
+            }
+            try {
+              if (step.type === 'delay') {
+                await cancellableSleep((step.delay_seconds || 1) * 1000, signal);
+                if (signal.aborted) {
+                  attemptErr = '等待已取消';
+                  break;
+                }
+                attemptOk = true;
+              } else if (step.type === 'flow') {
+                if (!step.flow_id) throw new Error('步骤未选择目标任务流');
+                let flowMeta = readFlowMetaSync(step.flow_id);
+                if (typeof storage?.loadFlow === 'function') {
+                  try {
+                    const loaded = await storage.loadFlow(step.flow_id);
+                    if (loaded) {
+                      const supports = loaded.supports_child_session !== false;
+                      flowMeta = {
+                        exists: true,
+                        supports,
+                        flowExecMode: (supports && loaded.settings?.execution_mode === 'child_session') ? 'child_session' : 'local',
+                        name: loaded.name || step.flow_name || step.flow_id,
+                      };
+                    }
+                  } catch { /* ignore */ }
+                }
+                const stepExecMode = resolveStepModeFromMeta(step, baseTaskMode, flowMeta);
+                resRec.execution_mode = stepExecMode;
+                if (stepExecMode === 'child_session' && !dryRun && childSessionManager) {
+                  const pingRes = await childSessionManager.ping().catch(() => ({ connected: false }));
+                  if (!pingRes?.connected) {
+                    const csCfg = childSessionManager.getConfig?.() || {};
+                    if (csCfg.autoConnectOnRun !== false && typeof childSessionManager.ensureConnected === 'function') {
+                      exec.current_step_label = `${resRec.label}（正在自动连接子会话…）`;
+                      emitUpdate();
+                      await childSessionManager.ensureConnected({ timeoutMs: 32000 });
+                      exec.current_step_label = resRec.label;
+                      emitUpdate();
+                    }
+                  }
+                }
+                const out = await runSingleFlowOnce(step, exec, signal, { dryRun, executionMode: stepExecMode });
+                lastRunId = out.run_id || lastRunId;
+                if (out.status === 'success') {
+                  attemptOk = true;
+                } else if (out.status === 'stopped' || signal.aborted) {
+                  attemptErr = out.error || '子任务流已停止';
+                  break;
+                } else {
+                  attemptErr = out.error || `任务流执行失败 (${out.status})`;
+                }
+              } else if (step.type === 'auto_task') {
+                if (!step.auto_task_id) throw new Error('步骤未选择目标子自动任务');
+                const subExecOverride = step.execution_mode === 'local'
+                  ? 'local'
+                  : (step.execution_mode === 'child_session'
+                    ? 'child_session'
+                    : (overrideTaskMode || (baseTaskMode === 'follow_flow' ? '' : baseTaskMode)));
+                const subOut = await executeTaskInternal(step.auto_task_id, {
+                  source: 'parent_task',
+                  dryRun,
+                  executionMode: subExecOverride,
+                  visited: nextVisited,
+                  depth: depth + 1,
+                  parentSignal: signal,
+                });
+                if (subOut.status === 'success') {
+                  attemptOk = true;
+                } else if (subOut.status === 'stopped' || signal.aborted) {
+                  attemptErr = subOut.error || '子自动任务已停止';
+                  break;
+                } else {
+                  attemptErr = subOut.error || `子自动任务执行异常 (${subOut.status})`;
+                }
+              }
+            } catch (e) {
+              attemptErr = e?.message || String(e);
+            }
+            if (attemptOk) break;
+            if (attempt < maxAttempts && !signal.aborted) {
+              await cancellableSleep(1000, signal);
+            }
+          }
+
+          if (!attemptOk) {
+            stepOk = false;
+            stepErr = attemptErr || '步骤执行失败';
+            break;
+          }
+        }
+
+        resRec.duration_ms = nowFn() - stepStart;
+        resRec.run_id = lastRunId;
+
+        if (signal.aborted) {
+          resRec.status = 'stopped';
+          resRec.error = stepErr || '已手动停止';
+          emitUpdate();
+          break;
+        }
+
+        if (stepOk) {
+          resRec.status = 'success';
+          succeeded += 1;
+          if (step.delay_after_sec > 0) {
+            await cancellableSleep(step.delay_after_sec * 1000, signal);
+          }
+        } else {
+          resRec.status = 'error';
+          resRec.error = stepErr;
+          failed += 1;
+          if (step.on_error === 'stop') {
+            fatalError = stepErr;
+            // Mark remaining steps as skipped
+            for (let j = i + 1; j < exec.step_results.length; j += 1) {
+              if (exec.step_results[j].status === 'pending') {
+                exec.step_results[j].status = 'skipped';
+                skipped += 1;
+              }
+            }
+            emitUpdate();
+            break;
+          }
+        }
+        emitUpdate();
+      }
+    } finally {
+      if (offParent) offParent();
+      activeExecutions.delete(taskId);
+    }
+
+    const finishedAt = nowFn();
+    const finalStatus = signal.aborted
+      ? 'stopped'
+      : (failed === 0 ? 'success' : (succeeded > 0 ? 'partial' : 'error'));
+    const finalError = signal.aborted
+      ? '用户手动停止了自动任务'
+      : (fatalError || (failed > 0 ? `${failed} 个步骤执行失败` : ''));
+
+    const record = {
+      exec_id: exec.exec_id,
+      trigger_source: source,
+      execution_mode: effExecutionMode,
+      started_at: startedAt,
+      finished_at: finishedAt,
+      duration_ms: Math.max(0, finishedAt - startedAt),
+      status: finalStatus,
+      total_steps: task.steps.length,
+      succeeded_steps: succeeded,
+      failed_steps: failed,
+      skipped_steps: skipped,
+      post_action_executed: '',
+      error: finalError,
+      steps: exec.step_results.map((s) => ({ ...s })),
+    };
+
+    // Execute post-action only for top-level invocation (or if explicitly run)
+    if (depth === 0) {
+      record.post_action_executed = await executePostAction(task, record, nextVisited, depth, signal);
+    }
+
+    task.state.last_finished_at = finishedAt;
+    task.state.last_status = finalStatus;
+    task.state.last_error = finalError;
+    task.history = [record, ...(task.history || [])].slice(0, MAX_HISTORY);
+
+    // Re-arm next schedule after scheduled trigger completes
+    if (source === 'schedule' || source === 'startup') {
+      const tr = task.trigger;
+      if (tr.type === 'on_startup' || tr.type === 'after_startup') {
+        task.state.next_run_at = null;
+      } else if (tr.type === 'delay_once' || tr.type === 'once_at') {
+        task.enabled = false;
+        task.state.next_run_at = null;
+      } else if (tr.type === 'interval' || tr.type === 'daily') {
+        if (tr.max_runs > 0 && task.state.run_count >= tr.max_runs) {
+          task.enabled = false;
+          task.state.next_run_at = null;
+        } else if (task.enabled) {
+          task.state.next_run_at = computeNextRunAt(task, finishedAt, { appStartedAt });
+        }
+      }
+    }
+
+    save();
+    emitUpdate();
+    return record;
+  }
+
+  function runNow(id, opts = {}) {
+    const task = tasks.get(id);
+    if (!task) throw new Error(`自动任务不存在: ${id}`);
+    if (activeExecutions.has(id)) throw new Error(`自动任务「${task.name}」已在运行中`);
+    const rawOverride = String(opts.executionMode || opts.execution_mode || '').trim();
+    const overrideMode = TASK_EXECUTION_MODES.has(rawOverride) ? rawOverride : '';
+    const plan = inspectExecutionPlanSync(task, overrideMode);
+    if (plan.invalid_child_session_steps.length > 0) {
+      throw new Error(`自动任务「${task.name}」包含不支持子会话的任务流（${plan.invalid_child_session_steps.join('、')}），请将对应步骤设为「本机运行」或使用本机运行模式`);
+    }
+    const p = executeTaskInternal(id, {
+      source: opts.source || 'manual',
+      dryRun: Boolean(opts.dryRun),
+      executionMode: overrideMode,
+      visited: opts._visited || new Set(),
+      depth: opts._depth || 0,
+    });
+    return p;
+  }
+
+  async function stop(id) {
+    const exec = activeExecutions.get(id);
+    if (!exec) return false;
+    exec.status = 'stopping';
+    exec.signal.abort();
+    if (exec.current_run_id && runner?.stop) {
+      await runner.stop(exec.current_run_id).catch(() => {});
+    }
+    emitUpdate();
+    return true;
+  }
+
+  async function stopAll() {
+    const ids = [...activeExecutions.keys()];
+    await Promise.all(ids.map((id) => stop(id)));
+    return ids.length;
+  }
+
+  async function cancelSystemShutdown() {
+    const res = await systemActionImpl('cancel_shutdown', {});
+    pendingShutdown = null;
+    broadcast({ type: 'notify', title: '已取消自动关机', message: '系统关机倒计时已取消', level: 'info' });
+    emitUpdate();
+    return { ok: res?.ok !== false, ...res };
+  }
+
+  function tick() {
+    if (closed) return;
+    const now = nowFn();
+    for (const task of tasks.values()) {
+      if (!task.enabled) continue;
+      if (activeExecutions.has(task.id)) continue;
+      const nextAt = task.state.next_run_at;
+      if (!nextAt || nextAt > now) continue;
+
+      // Consume this trigger slot immediately to prevent double-firing
+      task.state.next_run_at = null;
+      task.state.run_count = (task.state.run_count || 0) + 1;
+      const source = (task.trigger.type === 'on_startup' || task.trigger.type === 'after_startup')
+        ? 'startup'
+        : 'schedule';
+      save();
+      void executeTaskInternal(task.id, { source }).catch((e) => {
+        task.state.last_status = 'error';
+        task.state.last_error = e?.message || String(e);
+        save();
+        emitUpdate();
+      });
+    }
+  }
+
+  function fireStartupTriggers() {
+    if (closed) return;
+    const now = nowFn();
+    let changed = false;
+    for (const task of tasks.values()) {
+      if (!task.enabled) continue;
+      if (task.trigger.type === 'on_startup' || task.trigger.type === 'after_startup') {
+        task.state.next_run_at = computeNextRunAt(task, now, { appStartedAt, isBoot: true });
+        changed = true;
+      }
+    }
+    if (changed) {
+      save();
+      emitUpdate();
+    }
+  }
+
+  function shutdown() {
+    closed = true;
+    if (tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+    if (startupTimer) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
+    for (const exec of activeExecutions.values()) {
+      exec.signal.abort();
+    }
+    activeExecutions.clear();
+  }
+
+  load();
+  if (autoStartTick) {
+    tickTimer = setInterval(() => tick(), Math.max(200, tickMs));
+    tickTimer.unref?.();
+    startupTimer = setTimeout(() => fireStartupTriggers(), 500);
+    startupTimer.unref?.();
+  }
+
+  return {
+    list,
+    get,
+    getSnapshot,
+    getActiveExecutions,
+    getPendingShutdown,
+    create,
+    update,
+    remove,
+    duplicate,
+    exportTask,
+    importTask,
+    runNow,
+    stop,
+    stopAll,
+    cancelSystemShutdown,
+    tick,
+    fireStartupTriggers,
+    shutdown,
+  };
+}
+
+module.exports = {
+  FORMAT_STORE,
+  FORMAT_SINGLE,
+  SCHEMA_VERSION,
+  normalizeTask,
+  normalizeStep,
+  normalizeTrigger,
+  normalizePostAction,
+  computeNextRunAt,
+  createAutoTaskManager,
+};
