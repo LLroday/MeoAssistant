@@ -254,7 +254,6 @@ function cancellableSleep(ms, signal) {
       if (off) off();
       resolve();
     }, dur);
-    timer.unref?.();
     if (signal?.onAbort) {
       off = signal.onAbort(() => {
         clearTimeout(timer);
