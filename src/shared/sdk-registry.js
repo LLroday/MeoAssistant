@@ -194,6 +194,29 @@ const ENGINE_GUIDE_SECTIONS = [
       '   - 用 save_baseline_benchmark / compare_run_with_baseline 把人类手操或目标自带自动模式存为基准，每次迭代客观量化对比而非只看帧率。',
     ].join('\n'),
   },
+  {
+    id: 'openworld_primitives',
+    title: '开放世界与批处理原语速查（扫购 / 界面有向图 / 阶段管线 / 配额循环 / 地形覆盖 / 坐标传送 / 多目标轮转）',
+    summary: '一次看完 GAP-96 ~ GAP-101 七个通用原语的选型表、组合范式与护栏，不看源码即可正确拼出一条龙。',
+    content: [
+      '【选型速查表（按「我要做什么」直接对号入座）】',
+      '1. 逐页扫商店/货架/商城网格（判可购买 / 已售罄 / 锁定 / 空，去重、预算上限、购买次数上限、翻页前后帧差分触底）→ `meo.ui.sweepGridShop`（GAP-96）。必填 `grid`（规则网格 cols/rows/originX/originY/cellW/cellH，或 cells[]）+ `inspectCell(cellCtx)`（返回 { status, key?, label?, price? }）+ `purchaseCell`（函数或声明式 { maxButton, confirmButton, dismissPoint }）。配方：list_recipes({ query: "扫购" }) → grid_shop_and_cooldown_farm。',
+      '2. 多态界面跳转（点击被吞、2~4s 过场黑屏/渐变、意外弹窗、任意起始页都要能收敛）→ `meo.ui.navigateTo`（GAP-99）。声明 `screens` 有向图 + 顶层 `detectCurrent(ctx)` 单帧分类器 + `isLoading(ctx)` 过场静候；`dryRun: true` 可零输入校验图连通性并打印最短路径。',
+      '3. 一条龙 / 多阶段日常（阶段开关、断点续跑、每日 4 点刷新周期、单阶段失败不拖垮全局）→ `meo.pipeline.run`（GAP-98，`stages: [{ id, run, enabled, retries, timeoutSec, onError, verifyDone }]`，`checkpointPath` + `resetHour` + `resume`）。配方：resumable_daily_pipeline。',
+      '4. 重复消耗直到配额清零（体力清零、每日活跃刷满、次数用尽、批量清空）→ `meo.pipeline.runUntilQuota`（GAP-98，`readState` + `isDone` + `step` 三回调，`maxIterations` / `stuckLimit` 双护栏，连续无进展自动 reason:"stuck" 熔断）。',
+      '5. 地形平坦的全覆盖扫图路线（不用人工手绘、不跨陡崖、按地形代价把覆盖盘归属最平坦可达的传送点）→ `meo.nav.buildTerrainGrid` + `meo.nav.planFlatCoverageRoute` + `meo.nav.evaluateRouteTerrain`（GAP-97）。参数名必须用 `cellPx` / `anchors`（复数数组）/ `scanRadiusPx` / `maxStrokeLengthPx`（写错会被 validate_flow 直接点名）。配方：flat_coverage_sweep_teleport。',
+      '6. 大地图坐标传送闭环（开图→切区→聚焦→确认→落地校验，含重试与 Fail-Loud）→ `meo.nav.teleportToCoord`（GAP-100，必填回调 openMap / confirmTeleport / waitArrival；传了 region 就必须给 switchRegion）。配合 `meo.nav.followRoute(points, { onHopelessStuck })` 实现「不可恢复卡死 → 传回起点续跑」的接管。',
+      '7. 多个目标各有独立配额（如 5 次）与刷新冷却（如 60~180s）的批量刷取，绝不在单个目标原地死等 → `meo.pipeline.runTargetFarm`（GAP-101，必填 `targets`（id 唯一）+ `executeTarget`；强烈建议同时给 `readQuota` 真实剩余次数探针、`maxWaitCooldownSec`、`maxTotalRuns`、`maxCooldownDeferrals`）。配方：grid_shop_and_cooldown_farm。',
+      '',
+      '【一条龙组合范式（这几条原语天生互补）】',
+      '`meo.pipeline.run`（总控 + 断点） → 每个 stage 里 `meo.ui.navigateTo`（稳定切到功能页） → `meo.ui.sweepGridShop`（商店扫空）/ `meo.pipeline.runUntilQuota`（清体力、刷活跃） → `meo.nav.teleportToCoord` + `planFlatCoverageRoute` + `followRoute`（大地图扫图） → `meo.pipeline.runTargetFarm`（多目标轮转刷取）。',
+      '',
+      '【三条通用护栏（务必写进脚本）】',
+      'a. 目标「没刷新 / 暂时忙碌」不是故障：让 executeTarget 返回 `{ ok: false, consumed: 0, retryAfterCooldown: true, cooldownSec: 45, reason: "not_ready" }`——调度器只把它重新排进冷却队列，**不扣配额、不计 failures、不计 totalRuns**，并由 `maxCooldownDeferrals`（默认 6）单独封顶；只有真正故障才返回 `ok: false`（计入 `maxTargetFailures` 熔断标记 abandoned，其余目标继续刷）。',
+      'b. 干跑优先：sweepGridShop / navigateTo / teleportToCoord / runTargetFarm 全部支持零输入 dryRun（脚本任务流里沙箱还会把 dry_run 运行自动强制成干跑，绝不会真的点下去），`pipeline.run` 在干跑时请传 `persist: false` 避免写脏断点。先 validate_flow 清零 error，再 run_flow({ dry_run: true }) 走一遍。',
+      'c. 三个零源码直查入口：`search_sdk({ query: "轮转" | "扫购" | "过场" | "全覆盖" | "传送" })` 查精确签名与示例；`list_recipes({ query: "" })` 列全部可直接 create_flow(recipe_id) 的配方；`get_recipe("resumable_daily_pipeline")` 拿完整可运行样板。',
+    ].join('\n'),
+  },
 ];
 
 const SDK_CATEGORIES = [
@@ -908,21 +931,21 @@ const SDK_CATALOG = [
   {
     name: 'meo.pipeline.runTargetFarm',
     category: 'timing_control',
-    signature: 'await meo.pipeline.runTargetFarm({ name, targets, executeTarget, readQuota?, checkpointPath?, resetHour?, resume?, preferSameRegion?, maxTargetFailures?, maxWaitCooldownSec?, maxTotalRuns?, onProgress?, dryRun? })',
-    summary: '通用多目标冷却/刷新轮转刷取调度器（GAP-101）：多个目标各有独立配额（如 5 次）与刷新冷却（如 60~180s）时，绝不在单个目标原地死等冷却——始终优先调度「同区域 + 距当前位置最近 + 高优先级」的就绪目标，仅在全部未完目标都冷却时才精确休眠 min(readyAt)-now（超 maxWaitCooldownSec 直接安全终止）；支持 readQuota 前置真实剩余次数探针与 executeTarget 返回 remaining 实时校准配额、单目标连续失败 maxTargetFailures 熔断（标记 abandoned 继续刷其余目标）、按每日 cycleKeyFor 周期（resetHour 默认 4 点）断点续刷剩余目标与剩余次数，以及零副作用 dryRun 规划校验。',
+    signature: 'await meo.pipeline.runTargetFarm({ name, targets, executeTarget, readQuota?, checkpointPath?, resetHour?, resume?, preferSameRegion?, maxTargetFailures?, maxCooldownDeferrals?, maxWaitCooldownSec?, maxTotalRuns?, onProgress?, dryRun? })',
+    summary: '通用多目标冷却/刷新轮转刷取调度器（GAP-101）：多个目标各有独立配额（如 5 次）与刷新冷却（如 60~180s）时，绝不在单个目标原地死等冷却——始终优先调度「同区域 + 距当前位置最近 + 高优先级」的就绪目标，仅在全部未完目标都冷却时才精确休眠 min(readyAt)-now（超 maxWaitCooldownSec 直接安全终止）；支持 readQuota 前置真实剩余次数探针与 executeTarget 返回 remaining 实时校准配额；executeTarget 返回 retryAfterCooldown:true 表示「目标本身没坏，只是暂未就绪（尚未刷新/正在冷却）」——调度器按 cooldownSec 重新排队但不累计 failures、不消耗配额与 maxTotalRuns，且有独立上限 maxCooldownDeferrals（默认 6）防无限延后；单目标连续失败 maxTargetFailures 熔断（标记 abandoned 继续刷其余目标）、按每日 cycleKeyFor 周期（resetHour 默认 4 点）断点续刷剩余目标与剩余次数，以及零副作用 dryRun 规划校验。',
     params: [
       { name: 'name / targets', type: 'string, Array<{ id, name?, region?, x?, y?, quota?, cooldownSec?, priority?, enabled?, meta? }>', desc: '必填：任务名 + 非空目标表（id 必须唯一，重复直接 Fail-Loud；quota 默认 1、cooldownSec 默认 0、priority 默认 0、enabled 默认 true）' },
-      { name: 'executeTarget', type: 'async (target, ctx) => { ok, consumed?, remaining?, cooldownSec?, reason?, meta? }', desc: '必填：执行单次目标任务；返回显式 remaining（如从界面实测读出 0/5）时调度器立即以真实剩余次数覆盖本地配额；ok !== true 计入连续失败' },
+      { name: 'executeTarget', type: 'async (target, ctx) => { ok, consumed?, remaining?, cooldownSec?, retryAfterCooldown?, reason?, meta? }', desc: '必填：执行单次目标任务；返回显式 remaining（如从界面实测读出 0/5）时调度器立即以真实剩余次数覆盖本地配额；ok !== true 计入连续失败；但只要返回 retryAfterCooldown: true（目标尚未刷新/暂时忙碌，通常写作 { ok: false, consumed: 0, retryAfterCooldown: true, cooldownSec, reason: "not_ready" }）就优先按「延后重试」处理：设置 readyAt = now + cooldownSec*1000、不累计 failures、不消耗配额与 totalRuns，只由 maxCooldownDeferrals 单独封顶' },
       { name: 'readQuota', type: 'async (target, ctx) => { remaining, total? }', desc: '可选：开关任务前的一次性真实剩余次数探针；remaining <= 0 直接标记 completed 且完全不执行该目标（探针抛错/返回无效值只告警并按本地配额继续）' },
       { name: 'checkpointPath / resetHour / resume', type: 'string, number(默认 4), boolean(默认 true)', desc: '每日周期断点：复用 pipeline.js 的 cycleKeyFor（04:00 起点周期），同周期续刷剩余目标与剩余次数，跨周期自动重置；中断或损坏的断点永远不会让任务崩掉' },
       { name: 'preferSameRegion', type: 'boolean（默认 true）', desc: '调度序 = priority desc → 同区域优先 → 距当前位置最近 → 最早就绪 → 声明序；同区域优先能大幅减少跨图读条与长途奔波' },
-      { name: 'maxTargetFailures / maxWaitCooldownSec / maxTotalRuns', type: 'number（默认 3 / 600 / 500）', desc: '单目标连续失败熔断（标记 abandoned 并继续刷其余目标）/ 全部目标冷却时的最大等待秒数（超过即 reason:"cooldown_exceeded" 安全终止）/ 全局执行次数硬上限' },
+      { name: 'maxTargetFailures / maxCooldownDeferrals / maxWaitCooldownSec / maxTotalRuns', type: 'number（默认 3 / 6 / 600 / 500）', desc: '单目标连续失败熔断（标记 abandoned 并继续刷其余目标）/ 单目标「冷却延后（retryAfterCooldown）」独立上限（超过即标记 abandoned，与失败熔断互不干扰，防止目标永远未就绪把整批无限拖住）/ 全部目标冷却时的最大等待秒数（超过即 reason:"cooldown_exceeded" 安全终止）/ 全局执行次数硬上限（只统计真实消耗的执行次数，延后不计入）' },
       { name: 'onProgress / dryRun', type: 'async (summary) => void, boolean', desc: '每次目标执行后的进度回调 / 零副作用干跑：校验目标表、区域分组、同区最近邻调度序与断点格式并返回规划摘要（沙箱在 dry_run 运行时自动强制开启）' },
       { name: 'clock / sleep / origin / startRegion', type: 'clock?: () => epochMs, sleep?: async (ms) => void, origin?: { x, y }, startRegion?: string', desc: '可选注入：自定义时钟与休眠（离线与单元测试用，避免真实等待冷却）以及起始所在区域/坐标（用于同区最近邻排序）' },
     ],
-    returns: 'Promise<{ ok, dryRun, name, cycleKey, reason, totalTargets, completedTargets, abandonedTargets, pendingTargets, totalRuns, totalConsumed, totalCooldownWaitSec, targets: Array<{ id, status, quota, consumed, remaining, failures, runs, readyAt, lastReason }>, plan?, checkpoint, elapsedMs, checkpointPath, checkpointError }>（reason: completed | partial | cooldown_exceeded | max_total_runs | dry_run；ok 表示是否跑到了合法终态，单个目标被熔断时 ok 仍为 true 且 abandonedTargets > 0）',
+    returns: 'Promise<{ ok, dryRun, name, cycleKey, reason, totalTargets, completedTargets, abandonedTargets, pendingTargets, totalRuns, totalConsumed, totalDeferrals, totalCooldownWaitSec, targets: Array<{ id, status, quota, consumed, remaining, failures, deferrals, runs, readyAt, lastReason }>, plan?, checkpoint, elapsedMs, checkpointPath, checkpointError }>（reason: completed | partial | cooldown_exceeded | max_total_runs | dry_run；ok 表示是否跑到了合法终态，单个目标被熔断时 ok 仍为 true 且 abandonedTargets > 0）',
     example: 'const farm = await meo.pipeline.runTargetFarm({\n  name: "world_nodes", resetHour: 4, checkpointPath: "pipeline/world_nodes.json",\n  targets: nodes.map((n) => ({ id: n.id, name: n.name, region: n.region, x: n.x, y: n.y, quota: 5, cooldownSec: 90, priority: n.priority || 0 })),\n  readQuota: async (t) => ({ remaining: await readPanelRemaining(t) }),\n  executeTarget: async (t, ctx) => {\n    const done = await runOneNode(t);\n    return { ok: done, consumed: 1, remaining: done.realRemaining, cooldownSec: 90, reason: done.reason };\n  },\n  maxTargetFailures: 3, maxWaitCooldownSec: 600, maxTotalRuns: 80,\n  onProgress: (s) => meo.log(`已完成 ${s.completedTargets}/${s.totalTargets} · 执行 ${s.totalRuns} 次`),\n});\nif (!farm.ok) throw new Error("多目标刷取失败: " + farm.reason);',
-    tags: ['targetFarm', 'farm', 'cooldown', 'respawn', 'rotation', 'quota', 'checkpoint', '多目标', '轮转', '冷却', '刷新', '断点续跑', '熔断'],
+    tags: ['targetFarm', 'farm', 'cooldown', 'respawn', 'rotation', 'quota', 'checkpoint', 'retryAfterCooldown', 'defer', 'not_ready', '多目标', '轮转', '冷却', '刷新', '延后', '未刷新', '暂未就绪', '断点续跑', '熔断'],
   },
   {
     name: 'meo.ui.clickUntilChanged / reachState',
@@ -2116,6 +2139,321 @@ try {
 } finally {
   await meo.hudHide();
 }
+`,
+    },
+  },
+  {
+    id: 'resumable_daily_pipeline',
+    title: '多阶段断点续跑日常一条龙（pipeline.run + navigateTo · GAP-98/99）',
+    mode: 'script',
+    category: 'MeoScript 进阶',
+    tags: ['pipeline', 'run', '断点续跑', '一条龙', 'daily', '每日', 'navigateTo', '阶段', 'checkpoint', 'GAP-98'],
+    summary: '用 meo.pipeline.run 把 N 个子流程编排成「每日刷新周期 + 断点续跑 + 单阶段失败策略 + 统一摘要」的总控一条龙，并用干跑零输入校验编排与阶段开关。',
+    when_to_use: '日常/周常一条龙（登录 → 商店 → 家园 → 副本 → 扫图 → 首领）：中途断了第二天只补跑剩的阶段，任一阶段失败不拖垮全局。',
+    template: {
+      name: '示例：多阶段断点续跑一条龙',
+      description: 'meo.pipeline.run 总控 4 个阶段子流程，支持阶段开关、失败策略与每日 4 点周期断点续跑',
+      kind: 'main',
+      mode: 'script',
+      supports_child_session: true,
+      target: { window_title: '=param.window_title', reference_width: 1920, reference_height: 1080 },
+      options: [
+        { key: 'resume_checkpoint', label: '断点续跑（已完成阶段自动跳过）', type: 'boolean', default: true },
+        { key: 'on_stage_error', label: '阶段失败处理策略', type: 'select', default: 'continue', choices: [{ value: 'continue', label: 'continue（记录失败并继续后续阶段）' }, { value: 'abort', label: 'abort（立即中止整条一条龙）' }] },
+        { key: 'reset_hour', label: '每日刷新周期起点(小时)', type: 'number', default: 4, min: 0, max: 23 },
+        { key: 'enable_stage_sweep', label: '启用「阶段4 扫图」', type: 'boolean', default: true },
+      ],
+      params: [
+        { key: 'window_title', label: '目标窗口标题', type: 'string', default: '' },
+      ],
+      variables: [],
+      script: `meo.window.setCoordReference(1920, 1080);
+
+const dryRun = Boolean(meo.dryRun);
+const resume = meo.opt.resume_checkpoint !== false;
+const onStageError = String(meo.opt.on_stage_error || 'continue');
+
+// 1) 阶段表：每个阶段就是一个 run 回调（用 runSubflow 调子流程，也可直接写 meo.* 动作）
+const stages = [
+  { id: 'login', name: '阶段1 启动登录', run: async () => meo.runSubflow('flow_login') },
+  { id: 'shop', name: '阶段2 商店扫空', run: async () => meo.runSubflow('flow_shop_sweep') },
+  { id: 'daily', name: '阶段3 日常清体', retries: 1, run: async () => meo.runSubflow('flow_daily_clear') },
+  { id: 'sweep', name: '阶段4 扫图', enabled: meo.opt.enable_stage_sweep !== false, onError: onStageError, run: async () => meo.runSubflow('flow_world_sweep') },
+];
+
+// 2) 干跑：只校验编排与阶段开关，绝不写脏断点（persist: false）
+if (dryRun) {
+  const dryRep = await meo.pipeline.run({
+    name: 'daily_all_in_one', checkpointPath: 'pipeline/daily_all_in_one.json',
+    resetHour: Number(meo.opt.reset_hour || 4), resume: false, persist: false, stopOnError: false,
+    stages: stages,
+  });
+  meo.log('干跑编排：计划阶段 ' + dryRep.stages.length + ' 个，启用 ' + dryRep.stages.filter((s) => s.status !== 'skipped').length + ' 个', dryRep.ok ? 'success' : 'error');
+  return dryRep;
+}
+
+// 3) 实跑：每日刷新周期 + 断点续跑（已完成阶段自动跳过，失败阶段按 onError 决策）
+const rep = await meo.pipeline.run({
+  name: 'daily_all_in_one', checkpointPath: 'pipeline/daily_all_in_one.json',
+  resetHour: Number(meo.opt.reset_hour || 4), resume: resume, stopOnError: onStageError === 'abort',
+  stages: stages,
+  onStageStart: async (rec) => { meo.log('▶ ' + rec.name, 'info'); },
+  onStageEnd: async (rec) => { meo.log('■ ' + rec.name + ' → ' + rec.status + '（' + rec.elapsedMs + 'ms）', rec.status === 'failed' ? 'error' : 'success'); },
+});
+
+// 4) 统一摘要输出
+meo.emitArtifact({
+  kind: 'summary',
+  title: '一条龙：完成 ' + rep.completed.length + ' · 跳过 ' + rep.skipped.length + ' · 失败 ' + rep.failed.length,
+  summary: '周期 ' + rep.cycleKey + ' · 总耗时 ' + Math.round(rep.durationMs / 1000) + 's · 断点 ' + (rep.checkpointPath || '-'),
+  data: { stages: rep.stages.map((s) => ({ id: s.id, status: s.status, elapsedMs: s.elapsedMs, error: s.error })) },
+});
+await meo.notify(rep.ok ? '一条龙全部完成' : ('一条龙存在失败阶段：' + rep.failed.join(',')), { title: '日常一条龙', level: rep.ok ? 'success' : 'warn' });
+return rep;
+`,
+    },
+  },
+  {
+    id: 'flat_coverage_sweep_teleport',
+    title: '地形平坦全覆盖扫图 + 坐标传送闭环 + 卡死接管（GAP-97/100）',
+    mode: 'script',
+    category: '3D 导航',
+    tags: ['planFlatCoverageRoute', 'buildTerrainGrid', 'teleportToCoord', 'onHopelessStuck', '全覆盖', '平坦', '传送', 'GAP-97', 'GAP-100', '扫图'],
+    summary: '从高程点云 + 边界多边形构建地形代价栅格，规划地形平坦全覆盖分段路线，逐段用 teleportToCoord 传送并在 followRoute 不可恢复卡死时由 onHopelessStuck 传回起点续跑。',
+    when_to_use: '开放世界扫图/采集/巡逻：人工手绘路线容易横跨陡崖，需要客观的覆盖率与陡崖穿越量化，并且卡死后能自动续跑。',
+    template: {
+      name: '示例：地形平坦全覆盖扫图与坐标传送',
+      description: 'buildTerrainGrid + planFlatCoverageRoute 规划路线，teleportToCoord 逐段落点，followRoute(onHopelessStuck) 自动续跑',
+      kind: 'main',
+      mode: 'script',
+      supports_child_session: true,
+      target: { window_title: '=param.window_title', reference_width: 1920, reference_height: 1080 },
+      options: [
+        { key: 'scan_only_plan', label: '只规划路线不实跑（等价干跑）', type: 'boolean', default: false },
+      ],
+      params: [
+        { key: 'window_title', label: '目标窗口标题', type: 'string', default: '' },
+        { key: 'world_size', label: '世界尺寸(世界像素/米)', type: 'number', default: 8192, group: '地形' },
+        { key: 'scan_radius_px', label: '单航点覆盖半径', type: 'number', default: 360, group: '地形' },
+        { key: 'elevation_file', label: '高程点云数据文件', type: 'string', default: 'world/elevation_grid.json', group: '数据' },
+        { key: 'boundary_file', label: '可通行边界多边形文件', type: 'string', default: 'world/boundary.json', group: '数据' },
+        { key: 'anchors_file', label: '传送点锚点文件', type: 'string', default: 'world/teleports.json', group: '数据' },
+        { key: 'coarse_map', label: '离线大地图粗图（d8）', type: 'string', default: 'world/world_d8.png', group: '地图' },
+        { key: 'fine_map', label: '离线大地图精图（d2）', type: 'string', default: 'world/world_d2.png', group: '地图' },
+        { key: 'minimap_region', label: '小地图区域 x,y,w,h', type: 'string', default: '24,20,240,240', group: '地图' },
+        { key: 'region', label: '区域 id（切区用）', type: 'string', default: 'main', group: '地图' },
+      ],
+      variables: [],
+      script: `meo.window.setCoordReference(1920, 1080);
+
+const dryRun = Boolean(meo.dryRun) || meo.opt.scan_only_plan === true;
+
+// 1) 载入地形 / 锚点数据（换成你自己 user-data 里的文件）
+const elev = JSON.parse(meo.readDataFile(meo.param.elevation_file) || '{"cells":[]}');
+const boundary = JSON.parse(meo.readDataFile(meo.param.boundary_file) || '[]');
+const teleports = JSON.parse(meo.readDataFile(meo.param.anchors_file) || '[]');
+if (!Array.isArray(teleports) || teleports.length === 0) {
+  throw new Error('锚点文件为空：' + meo.param.anchors_file + '（planFlatCoverageRoute 必须有至少一个可通行锚点）');
+}
+
+// 2) 地形栅格（GAP-97）：可通行 + 坡度 + 陡崖 + 综合通行代价
+const grid = meo.nav.buildTerrainGrid({
+  worldSize: Number(meo.param.world_size || 8192),
+  cellPx: 64,
+  boundaryPolygon: boundary,
+  elevationSamples: elev.cells,
+  cliffThresholdZ: 22,
+});
+
+// 3) 地形平坦全覆盖路线（GAP-97）：按地形代价加权归属锚点，绝不用欧氏距离盲选
+const route = meo.nav.planFlatCoverageRoute({
+  terrainGrid: grid,
+  anchors: teleports,
+  scanRadiusPx: Number(meo.param.scan_radius_px || 360),
+  maxStrokeLengthPx: 4200,
+  name: '平坦全覆盖扫图路线',
+});
+const metrics = route.metrics || {};
+meo.log('扫图路线 ' + route.strokes.length + ' 段 · 覆盖率 ' + Math.round(Number(metrics.coverageRatio || 0) * 100)
+  + '% · 陡崖穿越 ' + Number(metrics.steepSegmentCount || 0) + ' 次 · 平坦分 ' + Number(metrics.flatnessScore || 0), 'success');
+meo.writeDataFile('routes/planned_flat_route.meoroute.json', JSON.stringify(route, null, 2));
+
+// 4) 定位器 + 传送闭环配置工厂（干跑与实跑共用同一份接线）
+const tracker = await meo.vision.createMapTracker({
+  maps: { main: { coarseDataPath: meo.param.coarse_map, fineDataPath: meo.param.fine_map, coarseFactor: 8, fineFactor: 2 } },
+  minimapRegion: String(meo.param.minimap_region || '24,20,240,240'),
+  worldScales: [1.0, 1.05, 1.1],
+});
+function teleportOpts(anchor) {
+  return {
+    target: { x: anchor.x, y: anchor.y, name: anchor.name || anchor.id },
+    region: String(meo.param.region || 'main'),
+    openMap: async () => { await meo.key('m', 'tap', 60); await meo.sleep(0.8); },
+    switchRegion: async () => { await meo.click(120, 80, { after: 0.4 }); return true; },
+    confirmTeleport: async () => { await meo.click(1680, 960, { after: 0.5 }); return true; },
+    waitArrival: async () => { await meo.sleep(3.0); return true; },
+    mapTracker: tracker,
+    arrivalTolerancePx: 300,
+    maxAttempts: 2,
+    dryRun: dryRun,
+  };
+}
+
+// 5) 干跑：零输入校验传送闭环接线 + 路线已落盘
+if (dryRun) {
+  const first = route.strokes[0] && route.strokes[0].anchor ? route.strokes[0].anchor : teleports[0];
+  const dry = await meo.nav.teleportToCoord(teleportOpts(first));
+  meo.log('干跑：传送闭环计划 ' + JSON.stringify(dry.plan || []), dry.ok ? 'success' : 'error');
+  return { ok: Boolean(dry.ok), strokes: route.strokes.length, metrics: metrics };
+}
+
+// 6) 实跑：逐段「传送落点 → 沿平坦路线 3D 逼近」，不可恢复卡死自动传回起点续跑
+const actuator = meo.nav.createActuator({
+  preset: 'flight_3d', moveKey: 'w', sprintKey: 'shift', ascendKey: 'space', descendKey: 'ctrl', pxPerDeg: 4.0,
+});
+let completed = 0;
+for (const stroke of route.strokes) {
+  meo.checkStop();
+  const anchor = stroke.anchor || teleports[0];
+  await meo.nav.teleportToCoord(teleportOpts(anchor));
+  const nav = await meo.nav.followRoute(stroke.points, {
+    actuator: actuator,
+    pxPerDeg: 4.0,
+    getPose: async () => tracker.locate({ fresh: true }),
+    hopelessStuckCycles: 3,
+    onHopelessStuck: async () => {
+      // GAP-100 接管：引擎已抬起全部按键 → 传回该分段起始锚点并从第一个路点续跑
+      await meo.releaseAllKeys();
+      await meo.nav.teleportToCoord(teleportOpts(anchor));
+      return { action: 'skip_to', nextIndex: 0 };
+    },
+  });
+  if (nav.ok) completed += 1;
+  meo.log('分段 ' + stroke.id + ' 结束：' + nav.reason + '（' + nav.elapsedSec + 's）', nav.ok ? 'success' : 'warn');
+}
+return { ok: completed === route.strokes.length, completed: completed, total: route.strokes.length };
+`,
+    },
+  },
+  {
+    id: 'grid_shop_and_cooldown_farm',
+    title: '滚动网格商店扫购 + 多目标冷却轮转刷取（GAP-96/101）',
+    mode: 'script',
+    category: 'MeoScript 进阶',
+    tags: ['sweepGridShop', 'runTargetFarm', '扫购', '商店', '多目标', '轮转', '冷却', '延后', 'GAP-96', 'GAP-101'],
+    summary: '组合 meo.ui.sweepGridShop（逐页网格扫购，预算/次数/翻页差分护栏）与 meo.pipeline.runTargetFarm（多目标独立配额 + 刷新冷却轮转 + 断点续跑），并示范「目标未就绪」用 retryAfterCooldown 延后而不虚扣配额。',
+    when_to_use: '「先把商店能买的买空，再去把 N 个各有每日次数与刷新冷却的目标全部刷满」这类批量日常。',
+    template: {
+      name: '示例：网格商店扫购 + 多目标轮转刷取',
+      description: 'sweepGridShop 扫空商店，runTargetFarm 轮转刷取多个带冷却的目标（未就绪返回 retryAfterCooldown 延后）',
+      kind: 'main',
+      mode: 'script',
+      supports_child_session: true,
+      target: { window_title: '=param.window_title', reference_width: 1920, reference_height: 1080 },
+      options: [
+        { key: 'budget_limit', label: '商店预算上限（0=不限）', type: 'number', default: 0, min: 0, max: 99999999 },
+        { key: 'max_purchases', label: '商店最多购买件数（0=不限）', type: 'number', default: 0, min: 0, max: 999 },
+        { key: 'runs_per_target', label: '每个目标的配额次数', type: 'number', default: 5, min: 1, max: 20 },
+        { key: 'respawn_cooldown_sec', label: '目标刷新冷却(秒)', type: 'number', default: 90, min: 0, max: 3600 },
+      ],
+      params: [
+        { key: 'window_title', label: '目标窗口标题', type: 'string', default: '' },
+        { key: 'targets_file', label: '目标表数据文件（含 id/name/region/x/y）', type: 'string', default: 'world/targets.json', group: '数据' },
+        { key: 'grid_cols', label: '网格列数', type: 'number', default: 4, group: '商店网格' },
+        { key: 'grid_rows', label: '网格行数', type: 'number', default: 3, group: '商店网格' },
+        { key: 'grid_origin_x', label: '首格左上角 X', type: 'number', default: 99, group: '商店网格' },
+        { key: 'grid_origin_y', label: '首格左上角 Y', type: 'number', default: 259, group: '商店网格' },
+        { key: 'grid_cell_w', label: '单元宽', type: 'number', default: 155, group: '商店网格' },
+        { key: 'grid_cell_h', label: '单元高', type: 'number', default: 214, group: '商店网格' },
+        { key: 'quota_panel_region', label: '剩余次数面板 OCR 区域', type: 'string', default: '1460,450,470,70', group: '识别' },
+      ],
+      variables: [],
+      script: `meo.window.setCoordReference(1920, 1080);
+
+const dryRun = Boolean(meo.dryRun);
+const cooldownSec = Number(meo.opt.respawn_cooldown_sec || 90);
+
+// ── 0) 换成你自己的「读真实剩余次数 / 执行一次目标」实现 ────────────────────
+async function readPanelRemaining(target) {
+  const n = await meo.vision.readNumber(meo.param.quota_panel_region, { scale: 2, profile: 'accurate', min: 0, max: 20, integer: true, defaultValue: 0 });
+  return Number.isFinite(Number(n)) ? Number(n) : 0;
+}
+async function runOneTarget(target) {
+  meo.log('执行目标：' + target.name, 'info');
+  await meo.sleep(0.2);
+  return { engaged: true, remaining: 0 };   // engaged:false 表示目标尚未刷新/暂时忙碌
+}
+
+// ── 1) 逐页扫空滚动网格商店（GAP-96）───────────────────────────────────────
+const shop = await meo.ui.sweepGridShop({
+  grid: {
+    cols: Number(meo.param.grid_cols || 4),
+    rows: Number(meo.param.grid_rows || 3),
+    originX: Number(meo.param.grid_origin_x || 99),
+    originY: Number(meo.param.grid_origin_y || 259),
+    cellW: Number(meo.param.grid_cell_w || 155),
+    cellH: Number(meo.param.grid_cell_h || 214),
+    gapX: 24,
+    gapY: 21,
+  },
+  inspectCell: async (cell) => {
+    const lines = await meo.ocr(cell.region, { scale: 2 });
+    const text = (Array.isArray(lines) ? lines : []).map((l) => String(l.text || '')).join(' ').trim();
+    if (/售罄|已购买|已售出/.test(text)) return { status: 'sold_out', key: text };
+    if (!text) return { status: 'empty' };
+    return { status: 'available', key: text, label: text };
+  },
+  purchaseCell: {
+    maxButton: { x: 1500, y: 700 },
+    confirmButton: { x: 1150, y: 830 },
+    dismissPoint: { x: 960, y: 300 },
+  },
+  advance: { type: 'drag', x1: 266, y1: 900, x2: 266, y2: 420, duration: 0.45 },
+  pageDiffRegion: '90,255,710,720',
+  minAdvanceDiff: 2.0,
+  verifyAfterPurchase: true,
+  budgetLimit: Number(meo.opt.budget_limit || 0),
+  maxPurchases: Number(meo.opt.max_purchases || 0),
+  maxPages: 6,
+});
+meo.log('商店扫购结束：买 ' + shop.purchased + ' 件 · 跳过 ' + shop.skipped + ' · 触底原因 ' + shop.endReason, 'success');
+
+// ── 2) 多目标冷却轮转刷取（GAP-101）────────────────────────────────────────
+const rawTargets = JSON.parse(meo.readDataFile(meo.param.targets_file) || '[]');
+const targets = rawTargets.map((n) => ({
+  id: String(n.id),
+  name: String(n.name || n.id),
+  region: String(n.region || ''),
+  x: Number(n.x),
+  y: Number(n.y),
+  quota: Number(meo.opt.runs_per_target || 5),
+  cooldownSec: cooldownSec,
+}));
+
+const farm = await meo.pipeline.runTargetFarm({
+  name: 'multi_target_farm',
+  checkpointPath: 'pipeline/multi_target_farm.json',
+  resetHour: 4,
+  preferSameRegion: true,
+  targets: targets,
+  readQuota: async (t) => ({ remaining: await readPanelRemaining(t) }),
+  executeTarget: async (t, ctx) => {
+    const res = await runOneTarget(t);
+    if (!res.engaged) {
+      // 目标尚未刷新 / 暂时忙碌：延后重试，绝不虚扣配额、也不计入失败熔断
+      return { ok: false, consumed: 0, retryAfterCooldown: true, cooldownSec: cooldownSec, reason: 'not_ready' };
+    }
+    return { ok: true, consumed: 1, remaining: res.remaining, cooldownSec: cooldownSec, reason: 'cleared' };
+  },
+  maxTargetFailures: 3,
+  maxCooldownDeferrals: 6,
+  maxWaitCooldownSec: 600,
+  maxTotalRuns: Math.max(1, targets.length) * Number(meo.opt.runs_per_target || 5),
+  dryRun: dryRun,
+  onProgress: (s) => meo.log('进度 完成 ' + s.completedTargets + '/' + s.totalTargets + ' · 执行 ' + s.totalRuns + ' 次 · 延后 ' + s.totalDeferrals + ' 次', 'info'),
+});
+if (!farm.ok) meo.log('多目标刷取未达合法终态：' + farm.reason, 'warn');
+return { shopPurchased: shop.purchased, farmReason: farm.reason, farmConsumed: farm.totalConsumed, deferrals: farm.totalDeferrals };
 `,
     },
   },

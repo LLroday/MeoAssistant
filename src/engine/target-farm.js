@@ -21,6 +21,12 @@
  *     `remaining` returned by `executeTarget`,
  *   - circuit-breaks a single target after `maxTargetFailures` consecutive failures
  *     (status `abandoned`) and keeps farming the rest,
+ *   - understands the generic "not ready yet" answer: when `executeTarget` returns
+ *     `{ ok: false, retryAfterCooldown: true, cooldownSec, reason }` the target is NOT broken —
+ *     it is merely busy/respawning (e.g. a boss that has not spawned back). Such a deferral is
+ *     re-queued with `readyAt = now + cooldownSec * 1000` WITHOUT touching the failure counter,
+ *     and is bounded by its own ceiling `maxCooldownDeferrals` (default 6) so a permanently
+ *     busy target can never delay the batch forever,
  *   - persists a resumable checkpoint through `sdk.readDataFile` / `sdk.writeDataFile` keyed by
  *     the daily cycle from `pipeline.js`'s `cycleKeyFor` (`resetHour`, default 4 => a "day" runs
  *     04:00 → next 03:59), so an interrupted run resumes exactly the remaining targets/quota and a
@@ -157,7 +163,7 @@ async function runTargetFarm(sdk, opts = {}) {
   const options = (opts && typeof opts === 'object') ? opts : {};
   const targets = normalizeTargets(options.targets);
   if (typeof options.executeTarget !== 'function') {
-    throw new Error('meo.pipeline.runTargetFarm 需要 executeTarget(target, ctx) 回调：执行单次目标任务并返回 { ok, consumed?, remaining?, cooldownSec?, reason? }');
+    throw new Error('meo.pipeline.runTargetFarm 需要 executeTarget(target, ctx) 回调：执行单次目标任务并返回 { ok, consumed?, remaining?, cooldownSec?, retryAfterCooldown?, reason? }');
   }
   if (options.readQuota !== undefined && typeof options.readQuota !== 'function') {
     throw new Error('meo.pipeline.runTargetFarm 的 readQuota 必须是函数 (async (target, ctx) => { remaining, total? })');
@@ -178,6 +184,9 @@ async function runTargetFarm(sdk, opts = {}) {
   const dryRun = options.dryRun === true;
   const preferSameRegion = options.preferSameRegion !== false;
   const maxTargetFailures = Math.max(1, Math.min(100, Math.round(finiteOr(options.maxTargetFailures, 3))));
+  // Deferrals (`retryAfterCooldown: true`) are "not ready yet", never failures — but a target that
+  // keeps answering "not ready" forever must still be released, so it gets its own independent cap.
+  const maxCooldownDeferrals = Math.max(1, Math.min(1000, Math.round(finiteOr(options.maxCooldownDeferrals, 6))));
   const maxWaitCooldownSec = Math.max(0, finiteOr(options.maxWaitCooldownSec, 600));
   const maxTotalRunsRaw = finiteOr(options.maxTotalRuns, 500);
   const maxTotalRuns = maxTotalRunsRaw === Infinity ? Infinity : Math.max(1, Math.round(maxTotalRunsRaw));
@@ -228,6 +237,7 @@ async function runTargetFarm(sdk, opts = {}) {
       consumed: consumedPrev,
       remaining: remainingPrev,
       failures: prev ? Math.max(0, Math.round(finiteOr(prev.failures, 0))) : 0,
+      deferrals: prev ? Math.max(0, Math.round(finiteOr(prev.deferrals, 0))) : 0,
       readyAt: prev ? finiteOr(prev.readyAt, startedAt) : startedAt,
       lastRunAt: prev ? finiteOr(prev.lastRunAt, 0) : 0,
       lastReason: prev ? String(prev.lastReason || '') : '',
@@ -254,6 +264,7 @@ async function runTargetFarm(sdk, opts = {}) {
         remaining: row.remaining,
         status: row.status,
         failures: row.failures,
+        deferrals: row.deferrals,
         readyAt: row.readyAt,
         lastRunAt: row.lastRunAt,
         lastReason: row.lastReason,
@@ -276,6 +287,7 @@ async function runTargetFarm(sdk, opts = {}) {
     consumed: row.consumed,
     remaining: row.remaining,
     failures: row.failures,
+    deferrals: row.deferrals,
     runs: row.got,
     priority: row.target.priority,
     cooldownSec: row.target.cooldownSec,
@@ -314,6 +326,7 @@ async function runTargetFarm(sdk, opts = {}) {
       ordering: 'priority desc → same region → distance → readyAt → declaration order',
       regions,
       maxTargetFailures,
+      maxCooldownDeferrals,
       maxWaitCooldownSec,
       maxTotalRuns,
     };
@@ -329,6 +342,7 @@ async function runTargetFarm(sdk, opts = {}) {
       abandonedTargets: countByStatus('abandoned'),
       totalRuns: 0,
       totalConsumed: 0,
+      totalDeferrals: 0,
       totalCooldownWaitSec: 0,
       estimatedExecutions: targets.filter((t) => t.enabled).reduce((s, t) => s + t.quota, 0),
       targets: snapshotTargets(),
@@ -389,6 +403,7 @@ async function runTargetFarm(sdk, opts = {}) {
   // ── 4. Main rotation loop ──
   let totalRuns = 0;
   let totalConsumed = 0;
+  let totalDeferrals = 0;
   let totalCooldownWaitMs = 0;
   let currentRegion = options.startRegion !== undefined && options.startRegion !== null
     ? String(options.startRegion)
@@ -525,13 +540,34 @@ async function runTargetFarm(sdk, opts = {}) {
     } else if (!res || typeof res !== 'object') {
       row.failures += 1;
       row.lastReason = 'invalid_result';
-      row.lastError = 'executeTarget 未返回对象结果（应返回 { ok, consumed?, remaining?, cooldownSec?, reason? }）';
+      row.lastError = 'executeTarget 未返回对象结果（应返回 { ok, consumed?, remaining?, cooldownSec?, retryAfterCooldown?, reason? }）';
       if (row.failures >= maxTargetFailures) {
         row.status = 'abandoned';
         log(`⛔ 目标「${t.name}」连续失败 ${row.failures} 次（无效返回值），熔断标记 abandoned`, 'error');
       } else {
         row.readyAt = attemptNow + Math.round(t.cooldownSec * 1000);
         log(`⚠️ 目标「${t.name}」${row.lastError}`, 'warn');
+      }
+    } else if (res.retryAfterCooldown === true) {
+      // GAP-101 cooldown deferral: the target is alive but NOT READY yet (respawning / busy /
+      // temporarily unavailable). That is neither a success nor a failure: re-queue it after its
+      // own cooldown, keep `failures` untouched, and only give up after `maxCooldownDeferrals`
+      // deferrals so a permanently busy target cannot delay the batch forever.
+      const deferCooldown = Math.max(0, finiteOr(res.cooldownSec, t.cooldownSec));
+      row.deferrals += 1;
+      row.lastReason = String(res.reason || 'not_ready');
+      row.lastError = '';
+      // A deferral consumed no quota, so it must not eat into `maxTotalRuns` or the run tally.
+      totalRuns = Math.max(0, totalRuns - 1);
+      row.got = Math.max(0, row.got - 1);
+      totalDeferrals += 1;
+      if (row.deferrals > maxCooldownDeferrals) {
+        row.status = 'abandoned';
+        log(`⛔ 目标「${t.name}」冷却延后达上限 ${maxCooldownDeferrals} 次（最后原因 ${row.lastReason}），标记 abandoned 并继续刷其余目标`, 'error');
+      } else {
+        row.readyAt = attemptNow + Math.round(deferCooldown * 1000);
+        log(`🕒 目标「${t.name}」暂未就绪（${row.lastReason}），延后 ${deferCooldown}s 重试`
+          + `（延后 ${row.deferrals}/${maxCooldownDeferrals}，不计入失败熔断）`, 'info');
       }
     } else if (res.ok !== true) {
       row.failures += 1;
@@ -583,6 +619,7 @@ async function runTargetFarm(sdk, opts = {}) {
         cycleKey,
         totalRuns,
         totalConsumed,
+        totalDeferrals,
         totalTargets: targets.length,
         completedTargets: countByStatus('completed'),
         abandonedTargets: countByStatus('abandoned'),
@@ -596,6 +633,7 @@ async function runTargetFarm(sdk, opts = {}) {
           remaining: row.remaining,
           consumed: row.consumed,
           failures: row.failures,
+          deferrals: row.deferrals,
           lastReason: row.lastReason,
         },
       });
@@ -616,6 +654,7 @@ async function runTargetFarm(sdk, opts = {}) {
     pendingTargets: countByStatus('pending'),
     totalRuns,
     totalConsumed,
+    totalDeferrals,
     totalCooldownWaitSec: Math.round(totalCooldownWaitMs / 100) / 10,
     targets: snapshotTargets(),
     checkpoint: {
@@ -631,7 +670,8 @@ async function runTargetFarm(sdk, opts = {}) {
   };
 
   log(`${report.ok ? '🏁' : '⛔'} 多目标轮转刷取结束：reason=${reason}，完成 ${report.completedTargets}/${report.totalTargets}`
-    + `（熔断 ${report.abandonedTargets}），执行 ${totalRuns} 次，消耗 ${totalConsumed}，冷却等待 ${report.totalCooldownWaitSec}s`, report.ok ? 'success' : 'warn');
+    + `（熔断 ${report.abandonedTargets}），执行 ${totalRuns} 次，消耗 ${totalConsumed}，`
+    + `冷却延后 ${totalDeferrals} 次，冷却等待 ${report.totalCooldownWaitSec}s`, report.ok ? 'success' : 'warn');
 
   return report;
 }

@@ -333,6 +333,110 @@ test('GAP-101 runTargetFarm: maxTargetFailures circuit-breaks one target and kee
   assert.equal(thrower.abandonedTargets, 2);
 });
 
+// ─────────────────────────── 4b. cooldown deferral (retryAfterCooldown) ───────────────────────────
+
+test('GAP-101 runTargetFarm: retryAfterCooldown defers a NOT-READY target without counting failures or consuming quota', async () => {
+  const sdk = makeMemorySdk();
+  const clk = makeClock(T0);
+  const events = [];
+  let ADeferrals = 0;
+  const report = await runTargetFarm(sdk, {
+    name: 'defer_ready',
+    persist: false,
+    maxTargetFailures: 2,        // a deferral must NEVER trip this
+    maxWaitCooldownSec: 1800,    // A's own 900s cooldown must be waited out (not aborted)
+    targets: [
+      { id: 'A', name: 'boss_respawning', quota: 2, cooldownSec: 900 },
+      { id: 'B', name: 'boss_ready', quota: 2, cooldownSec: 30 },
+    ],
+    clock: clk.clock,
+    sleep: clk.sleep,
+    executeTarget: async (t) => {
+      events.push(`run:${t.id}`);
+      if (t.id === 'A' && ADeferrals < 1) {
+        ADeferrals += 1;
+        // "not spawned yet" — a deferral, not a failure.
+        return { ok: false, consumed: 0, retryAfterCooldown: true, cooldownSec: 45, reason: 'not_ready' };
+      }
+      return { ok: true, consumed: 1 };
+    },
+  });
+
+  // A defers (45s later), the scheduler IMMEDIATELY rotates to B instead of waiting on A.
+  assert.deepEqual(events.slice(0, 2), ['run:A', 'run:B']);
+  const a = report.targets.find((t) => t.id === 'A');
+  const b = report.targets.find((t) => t.id === 'B');
+  assert.equal(a.status, 'completed', 'the deferred target is still farmed to completion afterwards');
+  assert.equal(a.failures, 0, 'a deferral must never be counted as a failure');
+  assert.equal(a.deferrals, 1);
+  assert.equal(a.consumed, 2, 'the deferral consumed no quota; both kills still have to happen');
+  assert.equal(a.runs, 2, 'a deferral is not a real run attempt');
+  assert.equal(a.lastReason, 'ok');
+  assert.equal(b.status, 'completed');
+  assert.equal(b.consumed, 2);
+  assert.equal(report.totalDeferrals, 1);
+  assert.equal(report.totalConsumed, 4);
+  // 2 real A kills + 2 real B kills = 4 executions; the deferral is excluded from the run tally.
+  assert.equal(report.totalRuns, 4);
+  assert.equal(report.completedTargets, 2);
+  assert.equal(report.abandonedTargets, 0);
+  assert.equal(report.reason, TARGET_FARM_REASONS.COMPLETED);
+  assert.ok(sdk.logs.some((l) => /暂未就绪（not_ready），延后 45s 重试/.test(l.msg)), 'must log the deferral loudly');
+  assert.ok(sdk.logs.some((l) => /不计入失败熔断/.test(l.msg)));
+});
+
+test('GAP-101 runTargetFarm: maxCooldownDeferrals caps an eternally NOT-READY target instead of looping forever', async () => {
+  const sdk = makeMemorySdk();
+  const clk = makeClock(T0);
+  const calls = [];
+  const report = await runTargetFarm(sdk, {
+    name: 'defer_cap',
+    persist: false,
+    maxTargetFailures: 5,
+    maxCooldownDeferrals: 2,      // default is 6; a per-target independent ceiling
+    maxWaitCooldownSec: 3600,
+    targets: [
+      { id: 'S', name: 'never_respawns', quota: 3, cooldownSec: 45 },
+      { id: 'OK', name: 'healthy', quota: 1, cooldownSec: 0 },
+    ],
+    clock: clk.clock,
+    sleep: clk.sleep,
+    executeTarget: async (t) => {
+      calls.push(t.id);
+      if (t.id === 'S') return { ok: false, consumed: 0, retryAfterCooldown: true, cooldownSec: 45, reason: 'not_ready' };
+      return { ok: true, consumed: 1 };
+    },
+  });
+
+  const s = report.targets.find((t) => t.id === 'S');
+  // 3 deferrals (1 allowed + 1 allowed + the 1 that trips the ceiling) then abandoned.
+  assert.equal(s.deferrals, 3);
+  assert.equal(s.failures, 0, 'the deferral ceiling is independent from the failure circuit breaker');
+  assert.equal(s.status, 'abandoned');
+  assert.equal(s.consumed, 0);
+  assert.equal(s.lastReason, 'not_ready');
+  assert.equal(report.targets.find((t) => t.id === 'OK').status, 'completed');
+  assert.equal(report.completedTargets, 1);
+  assert.equal(report.abandonedTargets, 1);
+  assert.equal(report.reason, TARGET_FARM_REASONS.PARTIAL);
+  assert.equal(report.ok, true, 'releasing an eternally busy target is a legitimate terminal state');
+  assert.equal(report.totalDeferrals, 3);
+  assert.equal(report.totalRuns, 1, 'only the healthy target really executed');
+  assert.equal(calls.filter((x) => x === 'S').length, 3);
+  assert.ok(sdk.logs.some((l) => l.level === 'error' && /冷却延后达上限 2 次/.test(l.msg)));
+  // The plan/report surfaces the ceiling so a weak Agent can tune it without reading source.
+  const dry = await runTargetFarm(makeMemorySdk(), {
+    name: 'defer_plan',
+    targets: [{ id: 'S', quota: 1, cooldownSec: 45 }],
+    dryRun: true,
+    clock: clk.clock,
+    executeTarget: async () => ({ ok: true, consumed: 1 }),
+  });
+  assert.equal(dry.plan.maxCooldownDeferrals, 6, 'default maxCooldownDeferrals must be 6');
+  assert.equal(dry.totalDeferrals, 0);
+  assert.ok(dry.targets.every((t) => typeof t.deferrals === 'number'));
+});
+
 // ─────────────────────────── 5. checkpoint / resume / cycle ───────────────────────────
 
 test('GAP-101 runTargetFarm: checkpoint resumes the remaining targets/quota in the same cycle and resets across resetHour', async () => {
@@ -625,10 +729,17 @@ test('GAP-101 No Dark Features: sdk-registry discovery, sandbox exposure, VALID_
   const doc = getSdkDoc('meo.pipeline.runTargetFarm');
   assert.equal(doc.ok, true);
   assert.match(doc.item.summary, /GAP-101/);
-  for (const key of ['targets', 'executeTarget', 'readQuota', 'maxTargetFailures', 'maxWaitCooldownSec', 'maxTotalRuns']) {
+  for (const key of ['targets', 'executeTarget', 'readQuota', 'maxTargetFailures', 'maxCooldownDeferrals', 'maxWaitCooldownSec', 'maxTotalRuns']) {
     assert.ok(doc.item.params.some((p) => p.name.includes(key)), `runTargetFarm doc must document ${key}`);
   }
+  // The cooldown deferral contract is documented where a weak Agent reads it: the executeTarget param.
+  const execParam = doc.item.params.find((p) => p.name.includes('executeTarget'));
+  assert.ok(execParam && execParam.type.includes('retryAfterCooldown') && execParam.desc.includes('retryAfterCooldown'),
+    'executeTarget doc must document the retryAfterCooldown deferral return contract');
   assert.ok(doc.item.returns.includes('totalCooldownWaitSec'));
+  assert.ok(doc.item.returns.includes('totalDeferrals'), 'the deferral counter must be documented in the returns contract');
+  assert.ok(searchSdk('retryAfterCooldown').items.some((x) => x.name === 'meo.pipeline.runTargetFarm'),
+    'retryAfterCooldown must be discoverable through search_sdk');
   assert.ok(VALID_MEO_SUB_PROPS.pipeline.has('runTargetFarm'));
   assert.ok(searchSdk('runTargetFarm').items.some((x) => x.name === 'meo.pipeline.runTargetFarm'));
 
@@ -692,6 +803,61 @@ test('GAP-101 No Dark Features: sdk-registry discovery, sandbox exposure, VALID_
     'await meo.pipeline.runTargetFarm({ name: "farm", targets: [{ id: "a" }], executeTarget: async () => ({ ok: true }) });',
   ));
   assert.ok(noGuards.warnings.some((w) => /maxWaitCooldownSec \/ maxTotalRuns/.test(w)));
+});
+
+// ─────────────────────────── 8b. weak-Agent discoverability (GAP-96 ~ GAP-101) ───────────────────────────
+
+test('Sprint 5 weak-Agent discovery: GAP-96~GAP-101 are reachable from get_engine_guide / list_recipes / search_sdk in one step', async () => {
+  const { getEngineGuide, listRecipes, getRecipe } = require('../src/shared/sdk-registry.js');
+
+  // 1) Guide: one dedicated section maps every new primitive to its "when to use" + guardrails
+  const guide = getEngineGuide('openworld_primitives');
+  assert.equal(guide.ok, true);
+  assert.ok(guide.section, 'get_engine_guide must resolve the openworld_primitives topic directly');
+  const content = guide.section.content;
+  for (const api of [
+    'meo.ui.sweepGridShop', 'meo.ui.navigateTo', 'meo.pipeline.run', 'meo.pipeline.runUntilQuota',
+    'meo.nav.buildTerrainGrid', 'meo.nav.planFlatCoverageRoute', 'meo.nav.teleportToCoord',
+    'meo.pipeline.runTargetFarm',
+  ]) {
+    assert.ok(content.includes(api), `openworld_primitives guide must mention ${api}`);
+  }
+  assert.match(content, /retryAfterCooldown/, 'the guide must teach the cooldown deferral contract');
+  assert.match(content, /resumable_daily_pipeline/);
+  assert.match(content, /flat_coverage_sweep_teleport/);
+  assert.match(content, /grid_shop_and_cooldown_farm/);
+  // A weak Agent can also reach the section by plain keyword search (no id knowledge needed)
+  assert.ok(getEngineGuide('扫购').sections.some((s) => s.id === 'openworld_primitives'));
+  assert.ok(getEngineGuide('冷却').sections.some((s) => s.id === 'openworld_primitives'));
+
+  // 2) Recipes: 3 runnable, generic, keyword-discoverable starter templates
+  for (const id of ['resumable_daily_pipeline', 'flat_coverage_sweep_teleport', 'grid_shop_and_cooldown_farm']) {
+    const rec = getRecipe(id);
+    assert.equal(rec.ok, true, `recipe ${id} must exist`);
+    assert.equal(rec.recipe.mode, 'script');
+    const t = rec.recipe.template;
+    assert.ok(t.script && t.script.length > 200);
+    assert.ok(Array.isArray(t.params) && t.params.length > 0);
+    // Every shipped recipe must be validator-clean (a weak Agent copies it verbatim).
+    const res = validate({
+      id: 'f_recipe', name: t.name, mode: t.mode, description: t.description,
+      supports_child_session: t.supports_child_session, target: t.target,
+      options: t.options || [], params: t.params || [], variables: t.variables || [],
+      nodes: [], edges: [], script: t.script,
+    });
+    assert.equal(res.errors.length, 0, `recipe ${id} must not produce validation errors: ${res.errors.join(' | ')}`);
+    assert.equal(res.warnings.length, 0, `recipe ${id} must not produce validation warnings: ${res.warnings.join(' | ')}`);
+  }
+  assert.ok(listRecipes('扫购').recipes.some((r) => r.id === 'grid_shop_and_cooldown_farm'));
+  assert.ok(listRecipes('全覆盖').recipes.some((r) => r.id === 'flat_coverage_sweep_teleport'));
+  assert.ok(listRecipes('一条龙').recipes.some((r) => r.id === 'resumable_daily_pipeline'));
+
+  // 3) ZERO game-specific leaks in the shipped (generic) recipes
+  const leaks = /星原|旅谣|新芽山谷|弗利斯|AzurPromilia|家园中枢|栗栗花|奇波|世界BOSS/;
+  for (const id of ['resumable_daily_pipeline', 'flat_coverage_sweep_teleport', 'grid_shop_and_cooldown_farm']) {
+    const rec = getRecipe(id).recipe;
+    assert.equal(leaks.test(JSON.stringify(rec.template)), false, `recipe ${id} must stay 100% generic`);
+  }
 });
 
 // ─────────────────────────── 9. real-frame OCR gate ───────────────────────────
