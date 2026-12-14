@@ -284,6 +284,96 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
     ));
   }
 
+  // 3f. GAP-96 grid shop sweeper Fail-Loud static linting (missing inspectCell / malformed grid)
+  const sweepCallRe = /\bmeo\s*\.\s*ui\s*\.\s*sweepGridShop\s*\(/;
+  if (sweepCallRe.test(cleaned)) {
+    const inline = /\bmeo\s*\.\s*ui\s*\.\s*sweepGridShop\s*\(\s*\{/.test(cleaned);
+    const lvl = inline ? 'error' : 'warn';
+    const hasKey = (name) => new RegExp(`\\b${name}\\s*[:,}(\\]]`).test(code);
+    if (!hasKey('inspectCell')) {
+      issues.push(issue(
+        lvl,
+        `${label}调用 meo.ui.sweepGridShop 必须提供 inspectCell(cellCtx) 回调（返回 { status: "available"|"sold_out"|"locked"|"empty"|"skip", key?, label?, price? }），否则无法判定每个网格单元状态`,
+        nodeId,
+      ));
+    }
+    if (!hasKey('grid')) {
+      issues.push(issue(
+        lvl,
+        `${label}调用 meo.ui.sweepGridShop 必须提供 grid 几何：{ cols, rows, originX, originY, cellW, cellH, gapX?, gapY? }（originX/originY 为第一个单元左上角）或 { cells: [{ x, y, w, h }] }`,
+        nodeId,
+      ));
+    } else if (inline) {
+      const hasLattice = /\b(cols|rows|cellW|cellH)\s*:/.test(code);
+      const hasCells = /\bcells\s*:/.test(code);
+      if (!hasLattice && !hasCells) {
+        issues.push(issue(
+          'error',
+          `${label}调用 meo.ui.sweepGridShop 的 grid 既缺少 cols/rows/cellW/cellH 也缺少 cells，网格几何无法成立`,
+          nodeId,
+        ));
+      }
+      if (hasLattice && !/\b(originX|originY)\s*:/.test(code) && !/\bcells\s*:/.test(code)) {
+        issues.push(issue(
+          'error',
+          `${label}调用 meo.ui.sweepGridShop 的规则网格缺少 originX/originY（第一个网格单元左上角像素坐标）`,
+          nodeId,
+        ));
+      }
+    }
+    if (!hasKey('purchaseCell')) {
+      issues.push(issue(
+        'warn',
+        `${label}调用 meo.ui.sweepGridShop 未提供 purchaseCell（函数或声明式 { clickOffset?, maxButton?, confirmButton?, dismissPoint? }），只有在 meo.dryRun 为真时才能运行，否则会 Fail-Loud 报错`,
+        nodeId,
+      ));
+    }
+    if (/\bverifyAfterPurchase\s*:/.test(code) && !/\b(status|sold_out)\b/.test(code)) {
+      issues.push(issue(
+        'warn',
+        `${label}启用了 verifyAfterPurchase 但 inspectCell 未见返回 status/sold_out 差异，购买后复检可能永远判定为未生效`,
+        nodeId,
+      ));
+    }
+  }
+
+  // 3g. GAP-98 pipeline Fail-Loud static linting
+  if (/\bmeo\s*\.\s*pipeline\s*\.\s*run\s*\(/.test(cleaned)) {
+    const inline = /\bmeo\s*\.\s*pipeline\s*\.\s*run\s*\(\s*\{/.test(cleaned);
+    if (!/\bstages\s*[:,}([\]]/.test(code)) {
+      issues.push(issue(
+        inline ? 'error' : 'warn',
+        `${label}调用 meo.pipeline.run 必须提供 stages 数组（每项 { id?, run: async (ctx) => any, enabled?, retries?, timeoutSec?, onError?: "continue"|"abort", verifyDone? }）`,
+        nodeId,
+      ));
+    } else if (/\bstages\s*:\s*\[/.test(cleaned) && !/\brun\s*:/.test(cleaned)) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.pipeline.run 的 stages 中没有任何 run 回调（每个阶段必须声明 run: async (ctx) => ...）`,
+        nodeId,
+      ));
+    }
+  }
+  if (/\bmeo\s*\.\s*pipeline\s*\.\s*runUntilQuota\s*\(/.test(cleaned)) {
+    const inline = /\bmeo\s*\.\s*pipeline\s*\.\s*runUntilQuota\s*\(\s*\{/.test(cleaned);
+    const lvl = inline ? 'error' : 'warn';
+    const missing = ['readState', 'isDone', 'step'].filter((k) => !new RegExp(`\\b${k}\\b`).test(code));
+    if (missing.length) {
+      issues.push(issue(
+        lvl,
+        `${label}调用 meo.pipeline.runUntilQuota 缺少必填回调：${missing.join(' / ')}（分别是读真实状态、达标判定与单轮消耗动作）`,
+        nodeId,
+      ));
+    }
+    if (!/\b(stuckLimit|maxIterations)\b/.test(code)) {
+      issues.push(issue(
+        'warn',
+        `${label}调用 meo.pipeline.runUntilQuota 未显式配置 maxIterations / stuckLimit，建议两者都给定以防资源被无限消耗`,
+        nodeId,
+      ));
+    }
+  }
+
   // 4. Hardcoded coordinates without reference_width/height when child session is enabled
   const hasCoordRef = (Number(flow?.target?.reference_width) > 0 && Number(flow?.target?.reference_height) > 0)
     || /\bsetCoordReference\s*\(/.test(cleaned)

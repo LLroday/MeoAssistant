@@ -35,8 +35,10 @@ const { createGridBoard } = require('./ui-grid-board');
 const { scanPaginatedList } = require('./ui-paginated-list');
 const { selectNearestMapPin } = require('./ui-map-pin');
 const { inspectSelectableCards } = require('./ui-card-shelf');
+const { sweepGridShop } = require('./ui-grid-sweeper');
 const { beamSearch, anneal, optimizePolyomino, rankCandidates } = require('./solver');
 const { createCheckpoint } = require('./checkpoint');
+const { runPipeline, runUntilQuota } = require('./pipeline');
 const { createActuator } = require('./locomotion');
 const { projectTarget, createSpatialDeduplicator } = require('./nav/spatial-targets');
 const { createCoverageLedger } = require('./nav/coverage-ledger');
@@ -1840,6 +1842,11 @@ function createMeoSdk(ctx, nodeId = null) {
     scanPaginatedList: (opts = {}) => scanPaginatedList(sdk, opts),
     selectNearestMapPin: (opts = {}) => selectNearestMapPin(sdk, opts),
     inspectSelectableCards: (opts = {}) => inspectSelectableCards(sdk, opts),
+    sweepGridShop: (opts = {}) => sweepGridShop(sdk, opts),
+  };
+  sdk.pipeline = {
+    run: (opts = {}) => runPipeline(sdk, opts),
+    runUntilQuota: (opts = {}) => runUntilQuota(sdk, opts),
   };
   sdk.solver = {
     beamSearch: (opts = {}) => beamSearch(opts),
