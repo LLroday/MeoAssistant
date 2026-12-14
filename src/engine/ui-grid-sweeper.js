@@ -22,6 +22,12 @@
  * unverifiable budgets all throw explicit errors instead of silently skipping work.
  */
 
+const { StopRun } = require('./primitives');
+
+function isStopError(err) {
+  return Boolean(err && (err instanceof StopRun || err.name === 'StopRun'));
+}
+
 const DEFAULT_SKIP_STATUSES = ['sold_out', 'locked', 'empty', 'skip'];
 const VALID_STATUSES = new Set(['available', 'sold_out', 'locked', 'empty', 'skip']);
 
@@ -383,6 +389,7 @@ async function sweepGridShop(sdk, opts = {}) {
         try {
           keep = Boolean(await filterFn(item, cellCtx));
         } catch (e) {
+          if (isStopError(e)) throw e;
           item.action = 'filtered';
           item.reason = `filter_error:${e?.message || e}`;
           skipped += 1;
@@ -433,7 +440,10 @@ async function sweepGridShop(sdk, opts = {}) {
       while (attempt <= purchaseRetries) {
         attempt += 1;
         checkStop();
-        const res = await runPurchase(cell, item).catch((e) => ({ ok: false, reason: `exception:${e?.message || e}` }));
+        const res = await runPurchase(cell, item).catch((e) => {
+          if (isStopError(e)) throw e;
+          return { ok: false, reason: `exception:${e?.message || e}` };
+        });
         ok = Boolean(res?.ok);
         if (ok) {
           spend = Number(res?.spend);

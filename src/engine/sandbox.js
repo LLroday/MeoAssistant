@@ -1846,8 +1846,14 @@ function createMeoSdk(ctx, nodeId = null) {
     scanPaginatedList: (opts = {}) => scanPaginatedList(sdk, opts),
     selectNearestMapPin: (opts = {}) => selectNearestMapPin(sdk, opts),
     inspectSelectableCards: (opts = {}) => inspectSelectableCards(sdk, opts),
-    sweepGridShop: (opts = {}) => sweepGridShop(sdk, opts),
-    navigateTo: (opts = {}) => navigateTo(sdk, opts),
+    sweepGridShop: (opts = {}) => {
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      return sweepGridShop(sdk, (ctx.dryRun === true) ? { ...o, dryRun: true } : o);
+    },
+    navigateTo: (opts = {}) => {
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      return navigateTo(sdk, (ctx.dryRun === true) ? { ...o, dryRun: true } : o);
+    },
   };
   sdk.pipeline = {
     run: (opts = {}) => runPipeline(sdk, opts),

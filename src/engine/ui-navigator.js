@@ -24,6 +24,12 @@
  *         (`reason: 'unknown_stuck'`) instead of blindly hammering ESC.
  */
 
+const { StopRun } = require('./primitives');
+
+function isStopError(err) {
+  return Boolean(err && (err instanceof StopRun || err.name === 'StopRun'));
+}
+
 const PSEUDO_UNKNOWN = 'unknown';
 const PSEUDO_LOADING = 'loading';
 
@@ -32,8 +38,14 @@ function finiteOr(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+async function sleepMs(sdk, ms) {
+  const wait = Math.max(0, Number(ms) || 0);
+  if (!(wait > 0)) return;
+  if (typeof sdk?.sleep === 'function') {
+    await sdk.sleep(wait / 1000);
+    return;
+  }
+  await new Promise((resolve) => setTimeout(resolve, wait));
 }
 
 function normalizeTargets(target) {
@@ -306,6 +318,7 @@ async function navigateTo(sdk, opts = {}) {
       try {
         startScreen = await classifyOnce('classify');
       } catch (e) {
+        if (isStopError(e)) throw e;
         log(`dryRun 分类失败（按 unknown 处理）：${String(e?.message || e)}`, 'warn');
         startScreen = PSEUDO_UNKNOWN;
       }
@@ -356,13 +369,13 @@ async function navigateTo(sdk, opts = {}) {
         if (loadingWaits > loadingBudget) return { state: 'loading_timeout', seen };
         log(`检测到过场/加载态（第 ${loadingWaits} 次静候），继续等待而不消耗重试、不重发点击`, 'info');
         deadline = Date.now() + transitionTimeoutSec * 1000;
-        await sleep(pollIntervalMs);
+        await sleepMs(sdk, pollIntervalMs);
         continue;
       }
       if (seen === expect) return { state: 'arrived', seen };
       if (seen !== prev) return { state: 'diverted', seen };
       if (Date.now() >= deadline) return { state: 'stuck', seen };
-      await sleep(pollIntervalMs);
+      await sleepMs(sdk, pollIntervalMs);
     }
   };
 
@@ -393,7 +406,7 @@ async function navigateTo(sdk, opts = {}) {
         log(`过场/加载态等待超过预算 ${loadingBudget} 次，Fail-Loud 中止`, 'error');
         break;
       }
-      await sleep(pollIntervalMs);
+      await sleepMs(sdk, pollIntervalMs);
       const next = await classifyOnce('classify');
       if (next !== current) {
         current = next;
@@ -420,7 +433,7 @@ async function navigateTo(sdk, opts = {}) {
           ctx.phase = 'unknown';
           await onUnknown(ctx);
         }
-        await sleep(pollIntervalMs);
+        await sleepMs(sdk, pollIntervalMs);
         const next = await classifyOnce('classify');
         if (next !== current) {
           current = next;
@@ -463,7 +476,7 @@ async function navigateTo(sdk, opts = {}) {
       ctx.phase = 'transition';
       await edge.run(ctx);
       const settleSec = screens[expect].settleSec;
-      if (settleSec > 0) await sleep(settleSec * 1000);
+      if (settleSec > 0) await sleepMs(sdk, settleSec * 1000);
       const settled = await waitSettled(expect, current);
       if (settled.state === 'loading_timeout') {
         reason = 'loading_timeout';

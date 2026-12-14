@@ -15,6 +15,11 @@
  */
 
 const { selectNearestMapPin } = require('../ui-map-pin');
+const { StopRun } = require('../primitives');
+
+function isStopError(err) {
+  return Boolean(err && (err instanceof StopRun || err.name === 'StopRun'));
+}
 
 function num(value, fallback) {
   const n = Number(value);
@@ -260,6 +265,7 @@ async function teleportToCoord(sdk, opts = {}) {
         logs,
       };
     } catch (e) {
+      if (isStopError(e)) throw e;
       lastResult = {
         ok: false,
         reason: 'exception',

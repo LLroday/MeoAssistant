@@ -36,6 +36,11 @@
  */
 
 const { cycleKeyFor } = require('./pipeline');
+const { StopRun } = require('./primitives');
+
+function isStopError(err) {
+  return Boolean(err && (err instanceof StopRun || err.name === 'StopRun'));
+}
 
 const REASON = {
   COMPLETED: 'completed',
@@ -373,6 +378,7 @@ async function runTargetFarm(sdk, opts = {}) {
       try {
         probe = await readQuota(row.target, { ...ctxBase, remaining: row.remaining, index: row.target.index });
       } catch (e) {
+        if (isStopError(e)) throw e;
         row.lastReason = 'quota_probe_error';
         row.lastError = String(e?.message || e);
         log(`⚠️ 目标「${row.target.name}」剩余次数探针失败：${row.lastError}（按本地配额继续）`, 'warn');
@@ -460,7 +466,7 @@ async function runTargetFarm(sdk, opts = {}) {
         reason = countByStatus('abandoned') > 0 ? REASON.PARTIAL : REASON.COMPLETED;
         break;
       }
-      const nextReadyAt = isReady(leftCap, nowCap) ? null : Math.min(...leftCap.map((r) => r.readyAt));
+      const nextReadyAt = leftCap.some((r) => isReady(r, nowCap)) ? null : Math.min(...leftCap.map((r) => r.readyAt));
       reason = REASON.MAX_TOTAL_RUNS;
       log(`⛔ 已达全局执行次数硬上限 maxTotalRuns=${maxTotalRuns}，安全终止`
         + `（剩余 ${leftCap.length} 个未完目标${nextReadyAt === null ? '' : `，最早冷却完成还需 ${Math.round((nextReadyAt - nowCap) / 1000)}s`}）`, 'warn');
@@ -523,6 +529,7 @@ async function runTargetFarm(sdk, opts = {}) {
     try {
       res = await options.executeTarget(t, ctx);
     } catch (e) {
+      if (isStopError(e)) throw e;
       threw = e;
     }
 

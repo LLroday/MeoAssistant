@@ -1,5 +1,11 @@
 'use strict';
 
+const { StopRun } = require('./primitives');
+
+function isStopError(err) {
+  return Boolean(err && (err instanceof StopRun || err.name === 'StopRun'));
+}
+
 /**
  * GAP-98: Universal Resumable Multi-Stage Pipeline & Quota Loop (`meo.pipeline.run` /
  * `meo.pipeline.runUntilQuota`).
@@ -243,6 +249,7 @@ async function runPipeline(sdk, opts = {}) {
       try {
         done = Boolean(await stage.verifyDone({ id: stage.id, name: stage.name, cycleKey, sdk, log }));
       } catch (e) {
+        if (isStopError(e)) throw e;
         log(`stage「${stage.id}」verifyDone 抛出异常，按未完成处理：${e?.message || e}`, 'warn');
       }
       if (done) {
@@ -289,6 +296,7 @@ async function runPipeline(sdk, opts = {}) {
         stageError = '';
         break;
       } catch (e) {
+        if (isStopError(e)) throw e;
         stageError = String(e?.message || e);
         if (attempt <= stage.retries) log(`stage「${stage.id}」第 ${attempt} 次失败：${stageError}，重试中…`, 'warn');
       }

@@ -1,6 +1,7 @@
 'use strict';
 
 const { createActuator } = require('./locomotion');
+const { StopRun } = require('./primitives');
 const { createHorizonController } = require('./nav/horizon-controller');
 const { createAltitudeController } = require('./nav/altitude-controller');
 const { createStuckDetector } = require('./nav/stuck-detector');
@@ -685,6 +686,7 @@ async function followRoute(sdk, rawPoints, opts = {}) {
         probe,
       });
     } catch (e) {
+      if (e instanceof StopRun || e?.name === 'StopRun') throw e;
       sdk.log?.(`[RouteFollower] onHopelessStuck 钩子抛错（按未处理继续）：${e?.message || e}`, 'warn');
       return false;
     }
