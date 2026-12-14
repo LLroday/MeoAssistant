@@ -374,6 +374,92 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
     }
   }
 
+  // 3h. GAP-99 directed-graph UI navigator Fail-Loud static linting
+  if (/\bmeo\s*\.\s*ui\s*\.\s*navigateTo\s*\(/.test(cleaned)) {
+    const inline = /\bmeo\s*\.\s*ui\s*\.\s*navigateTo\s*\(\s*\{/.test(cleaned);
+    const lvl = inline ? 'error' : 'warn';
+    const hasKey = (name) => new RegExp(`\\b${name}\\s*[:,}(\\]]`).test(code);
+    if (!hasKey('target')) {
+      issues.push(issue(
+        lvl,
+        `${label}调用 meo.ui.navigateTo 必须提供 target（目标界面 id 字符串，或合法目标态 id 数组）`,
+        nodeId,
+      ));
+    }
+    if (!hasKey('screens')) {
+      issues.push(issue(
+        lvl,
+        `${label}调用 meo.ui.navigateTo 必须提供 screens 有向图：{ [screenId]: { detect(ctx), transitions?: { [nextId]: async (ctx) => void }, back?, backTo?, settleSec? } }`,
+        nodeId,
+      ));
+    } else if (inline && !hasKey('detect') && !hasKey('detectCurrent')) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.ui.navigateTo 的 screens 里没有任何 detect(ctx) 判定回调，也没有顶层统一单帧分类器 detectCurrent(ctx)，无法识别当前界面`,
+        nodeId,
+      ));
+    }
+    // transitions: { nextScreen: async (ctx) => void } —— 值必须是函数（async/function/箭头函数/函数引用），
+    // 写成字符串、数字、字面量对象或数组一律 Fail-Loud（顶层键扫描带引号/括号深度感知，避免误伤回调体内字段）
+    const illegalTransitionKeys = [];
+    const transScanRe = /\btransitions\s*:\s*\{/g;
+    let scanMatch;
+    while ((scanMatch = transScanRe.exec(cleaned)) !== null) {
+      let i = scanMatch.index + scanMatch[0].length;
+      let depth = 1;
+      let quote = '';
+      let token = '';
+      let pendingKey = null;
+      while (i < cleaned.length && depth > 0) {
+        const ch = cleaned[i];
+        if (pendingKey && !/\s/.test(ch)) {
+          const literalStart = ch === '"' || ch === "'" || ch === '`' || ch === '{' || ch === '[' || (ch >= '0' && ch <= '9');
+          if (literalStart) illegalTransitionKeys.push(pendingKey);
+          pendingKey = null;
+        }
+        if (quote) {
+          if (ch === '\\') { i += 2; continue; }
+          if (ch === quote) quote = '';
+          i += 1;
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') { quote = ch; i += 1; continue; }
+        if (ch === '{' || ch === '[' || ch === '(') { depth += 1; token = ''; i += 1; continue; }
+        if (ch === '}' || ch === ']' || ch === ')') { depth -= 1; token = ''; i += 1; continue; }
+        if (depth === 1) {
+          if (ch === ':') { pendingKey = token.trim() || '?'; token = ''; i += 1; continue; }
+          if (ch === ',') { pendingKey = null; token = ''; i += 1; continue; }
+          token += ch;
+        }
+        i += 1;
+      }
+    }
+    if (illegalTransitionKeys.length > 0) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.ui.navigateTo 的 transitions["${illegalTransitionKeys[0]}"] 必须是 async (ctx) => void 转移动作函数（形如 { nextScreenId: async () => meo.click(x, y) }），不能写成字符串/数字/对象字面量`,
+        nodeId,
+      ));
+    }
+    // NOTE: `\s*` MUST stay inside the lookahead — placing it outside lets the regex backtrack to
+    // zero spaces and then flag the legitimate `back: async () => {}` form as a bare literal.
+    // A bare identifier (`back: myBackFn`, `back: null`) is also accepted by normalizeBack.
+    if (/\bback\s*:(?!\s*(?:async\b|function\b|\(|\{|[A-Za-z_$]))/.test(cleaned)) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.ui.navigateTo 的 back 必须是 async (ctx) => void 函数，或 { to, run } 对象（配合 backTo 才能成为图上的边）`,
+        nodeId,
+      ));
+    }
+    if (inline && !/\b(isLoading|transitionTimeoutSec)\b/.test(code)) {
+      issues.push(issue(
+        'warn',
+        `${label}调用 meo.ui.navigateTo 未声明 isLoading 或 transitionTimeoutSec：2~4s 过场黑屏/渐变动画期间容易把“正在加载”误判为“点击被吞”，建议传入 isLoading 判定或显式放大过场等待时间`,
+        nodeId,
+      ));
+    }
+  }
+
   // 4. Hardcoded coordinates without reference_width/height when child session is enabled
   const hasCoordRef = (Number(flow?.target?.reference_width) > 0 && Number(flow?.target?.reference_height) > 0)
     || /\bsetCoordReference\s*\(/.test(cleaned)
