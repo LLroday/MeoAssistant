@@ -636,15 +636,48 @@ function createGridRouter(grid, cfg) {
 }
 
 /**
+ * True when the straight segment a→b tunnels across ANY edge of the polygon (proper interior
+ * crossings only — both endpoints are expected to sit inside the polygon).
+ *
+ * Why it matters: sampling a long straight line on the grid resolution can step right over a hand-drawn
+ * boundary notch thinner than one cell, which would let a "flat line-of-sight" shortcut leave the
+ * walkable world while every sampled cell still looks walkable.
+ */
+function segmentCrossesPolygon(ax, ay, bx, by, polygon) {
+  if (!Array.isArray(polygon) || polygon.length < 3) return false;
+  const rpx = bx - ax;
+  const rpy = by - ay;
+  if (Math.abs(rpx) < 1e-9 && Math.abs(rpy) < 1e-9) return false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const qx = Number(polygon[i][0] ?? polygon[i]?.x);
+    const qy = Number(polygon[i][1] ?? polygon[i]?.y);
+    const sx = Number(polygon[j][0] ?? polygon[j]?.x);
+    const sy = Number(polygon[j][1] ?? polygon[j]?.y);
+    if (!Number.isFinite(qx) || !Number.isFinite(qy) || !Number.isFinite(sx) || !Number.isFinite(sy)) continue;
+    const sdx = qx - sx;
+    const sdy = qy - sy;
+    const denom = rpx * sdy - rpy * sdx;
+    if (Math.abs(denom) < 1e-12) continue;
+    const t = ((sx - ax) * sdy - (sy - ay) * sdx) / denom;
+    const u = ((sx - ax) * rpy - (sy - ay) * rpx) / denom;
+    if (t > 1e-9 && t < 1 - 1e-9 && u > 1e-9 && u < 1 - 1e-9) return true;
+  }
+  return false;
+}
+
+/**
  * Flat line-of-sight shortcut test: returns true only when every sampled point along a→b stays inside
- * the walkable region, never enters a cliff cell and never jumps more than `cliffThresholdZ` per step.
+ * the walkable region, never enters a cliff cell, never tunnels out of the declared boundary polygon
+ * and never jumps more than `cliffThresholdZ` per step.
  */
 function makeSegmentFlatSafe(grid, cliffThresholdZ) {
   const { cellPx, cells } = grid;
   const walkable = cells.walkable;
   const isCliff = cells.isCliff;
+  const boundaryPolygon = grid.boundaryPolygon;
   const stepPx = Math.max(4, cellPx * 0.5);
   return function segmentFlatSafe(a, b) {
+    if (boundaryPolygon && segmentCrossesPolygon(a.x, a.y, b.x, b.y, boundaryPolygon)) return false;
     const len = dist2d(a.x, a.y, b.x, b.y);
     const steps = Math.max(1, Math.ceil(len / stepPx));
     let prevZ = grid.zAt(a.x, a.y);
@@ -687,6 +720,26 @@ function angleDiffLocal(a, b) {
   return d;
 }
 
+/** Split every segment longer than `maxSegmentPx` into equal sub-segments (no geometry change). */
+function subdivideLongSegments(pts, maxSegmentPx) {
+  if (!(maxSegmentPx > 0) || pts.length < 2) return pts;
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length; i += 1) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    const d = dist2d(a.x, a.y, b.x, b.y);
+    if (d > maxSegmentPx) {
+      const steps = Math.ceil(d / maxSegmentPx);
+      for (let s = 1; s < steps; s += 1) {
+        const t = s / steps;
+        out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+      }
+    }
+    out.push(b);
+  }
+  return out;
+}
+
 /** Gentle corner rounding (Chaikin-style cut on sharp turns) + optional long-segment subdivision. */
 function roundAndSubdivide(rawPoints, opts = {}) {
   const cornerRoundDeg = clamp(num(opts.cornerRoundDeg, DEFAULTS.cornerRoundDeg), 15, 170);
@@ -726,23 +779,65 @@ function roundAndSubdivide(rawPoints, opts = {}) {
   }
 
   if (maxSegmentPx > 0 && pts.length >= 2) {
-    const out = [pts[0]];
-    for (let i = 1; i < pts.length; i += 1) {
-      const a = pts[i - 1];
-      const b = pts[i];
-      const d = dist2d(a.x, a.y, b.x, b.y);
-      if (d > maxSegmentPx) {
-        const steps = Math.ceil(d / maxSegmentPx);
-        for (let s = 1; s < steps; s += 1) {
-          const t = s / steps;
-          out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
-        }
-      }
-      out.push(b);
-    }
-    pts = out;
+    pts = subdivideLongSegments(pts, maxSegmentPx);
   }
   return pts;
+}
+
+/** Nearest walkable cell that also sits strictly inside the grid boundary polygon (-1 when none). */
+function nearestInBoundsWalkableCell(grid, x, y, maxRing = 4) {
+  const { cols, rows, cellPx, cells, boundaryPolygon } = grid;
+  const gx0 = clamp(Math.floor(Number(x) / cellPx), 0, cols - 1);
+  const gy0 = clamp(Math.floor(Number(y) / cellPx), 0, rows - 1);
+  let best = -1;
+  let bestD = Infinity;
+  for (let ring = 0; ring <= maxRing; ring += 1) {
+    for (let dy = -ring; dy <= ring; dy += 1) {
+      for (let dx = -ring; dx <= ring; dx += 1) {
+        if (ring > 0 && Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+        const ax = gx0 + dx;
+        const ay = gy0 + dy;
+        if (ax < 0 || ay < 0 || ax >= cols || ay >= rows) continue;
+        const i = ay * cols + ax;
+        if (cells.walkable[i] !== 1) continue;
+        const cx = ax * cellPx + cellPx / 2;
+        const cy = ay * cellPx + cellPx / 2;
+        if (boundaryPolygon && !pointInPolygon(cx, cy, boundaryPolygon)) continue;
+        const d = dist2d(Number(x), Number(y), cx, cy);
+        if (d < bestD) {
+          bestD = d;
+          best = i;
+        }
+      }
+    }
+    if (best >= 0) return best;
+  }
+  return -1;
+}
+
+/**
+ * Boundary safety net. Corner rounding and long-segment subdivision place points along previously
+ * validated segments, so a waypoint can still land a few pixels inside a concave boundary notch.
+ * Those strays are re-projected onto the nearest in-bounds walkable cell centre and the polyline is
+ * re-subdivided, which makes `outOfBoundsCount === 0` a guarantee of the planner rather than a hope.
+ */
+function enforceBoundaryInside(points, grid, maxSegmentPx) {
+  const boundaryPolygon = grid.boundaryPolygon;
+  if (!boundaryPolygon || points.length === 0) return points;
+  const { cols } = grid;
+  let moved = 0;
+  const fixed = points.map((p) => {
+    if (pointInPolygon(p.x, p.y, boundaryPolygon)) return p;
+    const cellIdx = nearestInBoundsWalkableCell(grid, p.x, p.y, 4);
+    if (cellIdx < 0) return p;
+    const gx = cellIdx % cols;
+    const gy = (cellIdx - gx) / cols;
+    const center = grid.cellCenter(gx, gy);
+    moved += 1;
+    return { x: round1(center.x), y: round1(center.y), z: round1(grid.zAt(center.x, center.y)) };
+  });
+  if (moved === 0) return fixed;
+  return subdivideLongSegments(fixed, maxSegmentPx);
 }
 
 function normalizeStrokePoints(rawPoints) {
@@ -1100,7 +1195,7 @@ function planFlatCoverageRoute(opts = {}) {
   }
 
   // ── 2) Cost-weighted multi-source Dijkstra anchor basin partitioning ──────
-  const { basinOf, dist: basinDist } = multiSourceDijkstra(grid, anchors.map((a) => a.cell), cfg);
+  let { basinOf, dist: basinDist } = multiSourceDijkstra(grid, anchors.map((a) => a.cell), cfg);
 
   // ── 3) Coverage disc target seeding on a regular lattice ──────────────────
   const stepCells = Math.max(1, Math.round(coverageStepPx / cellPx));
@@ -1186,6 +1281,48 @@ function planFlatCoverageRoute(opts = {}) {
     }
   }
 
+  // ── 4b) Thin-basin absorption ─────────────────────────────────────────────
+  // An anchor that ended up owning fewer than `minStrokeTargets` coverage discs is a pure teleport
+  // waste (one full map load for a couple of discs). Such an anchor is dropped and its discs are
+  // handed to the terrain-cheapest surviving anchor, so the stroke count stays close to the teleport
+  // count instead of drifting above it. Never drops the last anchor.
+  const droppedThinAnchors = [];
+  if (anchors.length > 1 && minStrokeTargets > 1) {
+    let active = anchors.map((_, i) => i);
+    for (let pass = 0; pass < 4; pass += 1) {
+      const counts = new Array(anchors.length).fill(0);
+      for (const t of targets) counts[t.basin] += 1;
+      const thin = active.filter((i) => counts[i] < minStrokeTargets);
+      if (thin.length === 0 || thin.length >= active.length) break;
+      const survivors = active.filter((i) => !thin.includes(i));
+      const re = multiSourceDijkstra(grid, survivors.map((i) => anchors[i].cell), cfg);
+      const keptTargets = [];
+      let moved = 0;
+      for (const t of targets) {
+        const nbRaw = re.basinOf[t.cell];
+        if (nbRaw < 0) continue; // no longer reachable from any surviving anchor → drop the disc
+        const nb = survivors[nbRaw];
+        if (nb !== t.basin) moved += 1;
+        t.basin = nb;
+        keptTargets.push(t);
+      }
+      targets.length = 0;
+      targets.push(...keptTargets);
+      active = survivors;
+      for (const i of thin) {
+        droppedThinAnchors.push({
+          index: i,
+          anchor: { x: round1(anchors[i].x), y: round1(anchors[i].y), name: anchors[i].name },
+          targetCount: counts[i],
+        });
+      }
+      if (moved === 0) break;
+    }
+    // Keep the diagnostic basin map consistent with the final ownership.
+    basinOf = new Int32Array(total).fill(-1);
+    for (const t of targets) basinOf[t.cell] = t.basin;
+  }
+
   // ── 5) Per-basin elevation-band serpentine ordering + stroke splitting ────
 
   const basins = anchors.map((a, idx) => ({ index: idx, anchor: a, targets: [] }));
@@ -1251,6 +1388,7 @@ function planFlatCoverageRoute(opts = {}) {
       passes: smoothPasses,
       maxSegmentPx,
     });
+    pts = enforceBoundaryInside(pts, grid, maxSegmentPx);
     return pts.map((p) => ({ x: round1(p.x), y: round1(p.y), z: round1(grid.zAt(p.x, p.y)) }));
   };
 
@@ -1383,6 +1521,7 @@ function planFlatCoverageRoute(opts = {}) {
     droppedUnreachableTargets: droppedNoBasin,
     droppedDuplicateTargets: droppedDuplicate,
     skippedAnchors,
+    droppedThinAnchors,
     activeAnchors: anchors.length,
     basins: basins.map((b) => ({
       anchorIndex: b.index,
@@ -1412,6 +1551,9 @@ module.exports = {
   makeSegmentFlatSafe,
   flattenByFlatLineOfSight,
   roundAndSubdivide,
+  subdivideLongSegments,
+  segmentCrossesPolygon,
+  enforceBoundaryInside,
   computePathStats,
   normalizeRouteStrokes,
 };

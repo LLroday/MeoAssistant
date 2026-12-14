@@ -311,29 +311,36 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
 
   const teleportArgs = findNavCallArgs(cleaned, 'teleportToCoord');
   if (teleportArgs) {
-    const missing = ['openMap', 'confirmTeleport', 'waitArrival'].filter((k) => !new RegExp(`\\b${k}\\b`).test(teleportArgs));
+    // Inline object literal → lint the call itself. A variable / helper-factory reference
+    // (`meo.nav.teleportToCoord(buildOpts(region, tp))`) cannot be read statically, so fall back to
+    // linting the whole script: the required callbacks still have to be built somewhere, otherwise
+    // the runtime Fail-Loud stays a real footgun.
+    const inlineObject = /^\(\s*\{/.test(teleportArgs);
+    const teleportScope = inlineObject ? teleportArgs : cleaned;
+    const teleportHint = inlineObject ? '' : '（整脚本范围内未见该回调定义）';
+    const missing = ['openMap', 'confirmTeleport', 'waitArrival'].filter((k) => !new RegExp(`\\b${k}\\b`).test(teleportScope));
     for (const k of missing) {
       issues.push(issue(
         'error',
-        `${label}调用 meo.nav.teleportToCoord 缺少必填回调「${k}」（打开地图 / 确认传送 / 等待落地），运行时直接 Fail-Loud 抛错`,
+        `${label}调用 meo.nav.teleportToCoord 缺少必填回调「${k}」（打开地图 / 确认传送 / 等待落地）${teleportHint}，运行时直接 Fail-Loud 抛错`,
         nodeId,
       ));
     }
-    if (/\bregion\s*:/.test(teleportArgs) && !/\bswitchRegion\b/.test(teleportArgs)) {
+    if (/\bregion\s*:/.test(teleportScope) && !/\bswitchRegion\b/.test(teleportScope)) {
       issues.push(issue(
         'error',
         `${label}的 teleportToCoord 指定了 region 但未提供 switchRegion 回调，切区会被静默跳过——请补 switchRegion(ctx) 或删除 region`,
         nodeId,
       ));
     }
-    if (/\bpinPreds\b/.test(teleportArgs) && !/\bverifyPin\b/.test(teleportArgs)) {
+    if (/\bpinPreds\b/.test(teleportScope) && !/\bverifyPin\b/.test(teleportScope)) {
       issues.push(issue(
         'error',
         `${label}的 teleportToCoord 传入 pinPreds 找最近传送针时必须同时提供 verifyPin 校验回调`,
         nodeId,
       ));
     }
-    if (!/\b(target|pinPreds|focusTarget)\b/.test(teleportArgs)) {
+    if (!/\b(target|pinPreds|focusTarget)\b/.test(teleportScope)) {
       issues.push(issue(
         'warn',
         `${label}的 teleportToCoord 未提供 target / pinPreds / focusTarget 任一定位方式，将无法确定传送目的地（运行时 Fail-Loud）`,

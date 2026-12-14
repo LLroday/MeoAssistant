@@ -593,4 +593,29 @@ test('GAP-100 No Dark Features: sdk-registry discovery, VALID_MEO_SUB_PROPS.nav 
     'await meo.nav.teleportToCoord({ pinPreds: [{ hMin: 0, sMin: 0, vMin: 200 }], openMap: async () => {}, confirmTeleport: async () => {}, waitArrival: async () => true });',
   ));
   assert.ok(pinNoVerify.errors.some((e) => /verifyPin/.test(e)));
+
+  // Helper-factory pattern: the options object is built elsewhere in the script, so the linter must
+  // fall back to a whole-script check instead of blaming the call site for callbacks it cannot read.
+  const factoryOk = validate(mk(
+    'function buildTeleportOpts(regId, tp) {\n'
+    + '  return { target: { x: tp.x, y: tp.y }, region: regId, openMap: async () => {}, switchRegion: async () => true,\n'
+    + '    focusTarget: async () => true, confirmTeleport: async () => true, waitArrival: async () => true };\n'
+    + '}\n'
+    + 'await meo.nav.teleportToCoord(buildTeleportOpts("regionA", { x: 1, y: 2 }));',
+  ));
+  assert.equal(
+    factoryOk.errors.filter((e) => /teleportToCoord|openMap|confirmTeleport|waitArrival|switchRegion/.test(e)).length,
+    0,
+    `helper-factory wiring must not be reported as missing callbacks: ${factoryOk.errors}`,
+  );
+
+  // …but a helper factory that never defines the callbacks is still Fail-Loud.
+  const factoryMissing = validate(mk(
+    'function buildTeleportOpts(regId, tp) { return { target: { x: tp.x, y: tp.y }, region: regId }; }\n'
+    + 'await meo.nav.teleportToCoord(buildTeleportOpts("regionA", { x: 1, y: 2 }));',
+  ));
+  assert.ok(factoryMissing.errors.some((e) => /openMap/.test(e)));
+  assert.ok(factoryMissing.errors.some((e) => /confirmTeleport/.test(e)));
+  assert.ok(factoryMissing.errors.some((e) => /waitArrival/.test(e)));
+  assert.ok(factoryMissing.errors.some((e) => /switchRegion/.test(e)));
 });

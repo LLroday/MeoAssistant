@@ -13,7 +13,10 @@ const {
   makeSegmentFlatSafe,
   flattenByFlatLineOfSight,
   snapToWalkableCell,
+  segmentCrossesPolygon,
+  enforceBoundaryInside,
 } = require('../src/engine/nav/coverage-planner');
+const { pointInPolygon } = require('../src/engine/nav/route-planner.js');
 const { getSdkDoc, VALID_MEO_SUB_PROPS, searchSdk } = require('../src/shared/sdk-registry.js');
 const { validate } = require('../src/shared/validation.js');
 const { Executor, RunRuntime } = require('../src/engine/executor');
@@ -344,6 +347,128 @@ test('GAP-97 planFlatCoverageRoute: maxStrokeLengthPx splits a big basin into sh
   // minStrokeTargets merges tiny tails into the previous segment, so at most the very last segment
   // of a basin may stay a single-target segment (only when merging would blow the sweep budget).
   assert.ok(singleTargetStrokes <= 1, `expected <= 1 single-target tail segment, got ${singleTargetStrokes}`);
+});
+
+test('GAP-97 boundary safety: a flat line-of-sight shortcut never tunnels through a boundary sliver thinner than one grid cell', () => {
+  const size = 4096;
+  // World boundary = rect(900,256 .. 3840,3840) minus a 10px-wide exterior slot cut in from the top
+  // edge down to y = 1800. The slot is 6x thinner than the 64px grid cell, so every cell it crosses
+  // still looks walkable — grid sampling alone can never see it.
+  const slotted = [
+    [900, 256], [1900, 256], [1900, 1800], [1910, 1800], [1910, 256],
+    [3840, 256], [3840, 3840], [900, 3840],
+  ];
+  const grid = buildTerrainGrid({ worldSize: size, cellPx: 64, boundaryPolygon: slotted });
+  const plain = buildTerrainGrid({
+    worldSize: size, cellPx: 64, boundaryPolygon: rectBoundary(900, 256, 3840, 3840),
+  });
+
+  const a = { x: 1700, y: 1700 };
+  const b = { x: 2100, y: 1700 };
+  assert.equal(pointInPolygon(a.x, a.y, slotted), true, 'test premise: start is inside');
+  assert.equal(pointInPolygon(b.x, b.y, slotted), true, 'test premise: end is inside');
+  // Grid-wise the straight line is perfectly walkable (it never leaves a walkable cell)...
+  const steps = Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 32);
+  for (let i = 0; i <= steps; i += 1) {
+    const t = i / steps;
+    const idx = grid.cellIndexAt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+    assert.equal(grid.cells.walkable[idx], 1, 'test premise: the sliver is invisible at grid resolution');
+  }
+  // ...yet the shortcut must be rejected because it tunnels out of the declared world boundary.
+  assert.equal(segmentCrossesPolygon(a.x, a.y, b.x, b.y, slotted), true);
+  assert.equal(makeSegmentFlatSafe(grid, 22)(a, b), false, 'a shortcut through a sub-cell boundary sliver must be rejected');
+  // Without the sliver the exact same straight line stays accepted.
+  assert.equal(segmentCrossesPolygon(a.x, a.y, b.x, b.y, rectBoundary(900, 256, 3840, 3840)), false);
+  assert.equal(makeSegmentFlatSafe(plain, 22)(a, b), true);
+
+  // The planner therefore keeps every waypoint strictly inside a slotted boundary.
+  const route = planFlatCoverageRoute({
+    terrainGrid: grid,
+    anchors: [{ id: 'a1', name: 'A', x: 2048, y: 1200 }],
+    scanRadiusPx: 360,
+    maxStrokeLengthPx: 13000,
+    region: 'syn',
+    metersPerPixel: 0.25,
+  });
+  for (const p of waypointsOf(route)) {
+    assert.equal(pointInPolygon(p.x, p.y, slotted), true, `waypoint (${p.x},${p.y}) escaped the boundary polygon`);
+  }
+  assert.equal(route.metrics.outOfBoundsCount, 0);
+});
+
+test('GAP-97 boundary safety net: roundAndSubdivide output strays are re-projected back inside the boundary', () => {
+  const polygon = rectBoundary(512, 512, 3584, 3584);
+  const grid = buildTerrainGrid({ worldSize: 4096, cellPx: 64, boundaryPolygon: polygon });
+  const stray = [
+    { x: 1024, y: 1024, z: 0 },
+    { x: 300, y: 700, z: 0 },   // outside the polygon, between two legal waypoints
+    { x: 1024, y: 1400, z: 0 },
+  ];
+  const fixed = enforceBoundaryInside(stray, grid, 110);
+  assert.ok(fixed.length >= stray.length);
+  for (const p of fixed) {
+    assert.equal(pointInPolygon(p.x, p.y, polygon), true, `re-projected waypoint (${p.x},${p.y}) must be in bounds`);
+  }
+  // The strays were actually moved (a cell centre, not the original out-of-bounds coordinate).
+  assert.ok(!fixed.some((p) => p.x === 300 && p.y === 700), 'the stray waypoint must have been re-projected');
+  // A polyline that is already in bounds is returned untouched.
+  const clean = [{ x: 1024, y: 1024, z: 0 }, { x: 1024, y: 1400, z: 0 }];
+  assert.deepEqual(enforceBoundaryInside(clean, grid, 110), clean);
+  // Re-projection never leaves a segment longer than maxSegmentPx.
+  for (let i = 1; i < fixed.length; i += 1) {
+    const d = Math.hypot(fixed[i].x - fixed[i - 1].x, fixed[i].y - fixed[i - 1].y);
+    assert.ok(d <= 111, `segment ${i} too long after re-projection: ${d}`);
+  }
+});
+
+test('GAP-97 thin-basin absorption: a teleport that owns almost no coverage discs is absorbed instead of eating a whole map load', () => {
+  // Dumbbell world: a big room, a narrow corridor and a small chamber. The chamber anchor can own
+  // only 1~3 coverage discs, i.e. one full 8~10s map load for almost nothing.
+  const dumbbell = [
+    [128, 128], [2700, 128], [2700, 1900], [3100, 1900], [3100, 1700], [3500, 1700],
+    [3500, 2300], [3100, 2300], [3100, 2050], [2700, 2050], [2700, 3968], [128, 3968],
+  ];
+  const grid = buildTerrainGrid({ worldSize: 4096, cellPx: 64, boundaryPolygon: dumbbell });
+  const anchors = [
+    { id: 'main', name: '主传送点', x: 2600, y: 1900 },
+    { id: 'chamber', name: '小密室传送点', x: 3300, y: 2000 },
+  ];
+
+  const loose = planFlatCoverageRoute({
+    terrainGrid: grid, anchors, scanRadiusPx: 360, maxStrokeLengthPx: 13000,
+    minStrokeTargets: 5, region: 'syn', metersPerPixel: 0.25,
+  });
+  assert.equal(
+    loose.diagnostics.droppedThinAnchors.length, 1,
+    `the chamber anchor must be absorbed (dropped=${JSON.stringify(loose.diagnostics.droppedThinAnchors)})`,
+  );
+  assert.equal(loose.diagnostics.droppedThinAnchors[0].index, 1);
+  assert.equal(loose.strokes.filter((s) => s.anchorIndex === 1).length, 0, 'an absorbed anchor emits no stroke');
+  for (const stroke of loose.strokes) {
+    assert.ok(stroke.targetCount >= 5, `stroke ${stroke.id} must own at least minStrokeTargets targets, got ${stroke.targetCount}`);
+  }
+  assert.ok(loose.metrics.coverageRatio >= 0.99, `absorption must not lose coverage, got ${loose.metrics.coverageRatio}`);
+  assert.equal(loose.metrics.outOfBoundsCount, 0);
+
+  // minStrokeTargets = 1 disables absorption entirely.
+  const strict = planFlatCoverageRoute({
+    terrainGrid: grid, anchors, scanRadiusPx: 360, maxStrokeLengthPx: 13000,
+    minStrokeTargets: 1, region: 'syn',
+  });
+  assert.equal(strict.diagnostics.droppedThinAnchors.length, 0);
+  assert.ok(strict.strokes.some((s) => s.anchorIndex === 1), 'with minStrokeTargets=1 the chamber anchor keeps its own stroke');
+  assert.ok(
+    loose.strokes.length < strict.strokes.length,
+    `absorption must spend fewer strokes (${loose.strokes.length} vs ${strict.strokes.length}) for the same coverage`,
+  );
+
+  // The last remaining anchor is never absorbed, no matter how high minStrokeTargets is.
+  const solo = planFlatCoverageRoute({
+    terrainGrid: grid, anchors: [anchors[0]], scanRadiusPx: 360, maxStrokeLengthPx: 13000,
+    minStrokeTargets: 500, region: 'syn',
+  });
+  assert.equal(solo.diagnostics.droppedThinAnchors.length, 0);
+  assert.ok(solo.strokes.length >= 1, 'the last anchor must never be absorbed');
 });
 
 test('GAP-97 planFlatCoverageRoute: Fail-Loud on empty / unusable anchors', () => {
