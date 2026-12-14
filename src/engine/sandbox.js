@@ -40,6 +40,7 @@ const { navigateTo } = require('./ui-navigator');
 const { beamSearch, anneal, optimizePolyomino, rankCandidates } = require('./solver');
 const { createCheckpoint } = require('./checkpoint');
 const { runPipeline, runUntilQuota } = require('./pipeline');
+const { runTargetFarm } = require('./target-farm');
 const { createActuator } = require('./locomotion');
 const { projectTarget, createSpatialDeduplicator } = require('./nav/spatial-targets');
 const { createCoverageLedger } = require('./nav/coverage-ledger');
@@ -1851,6 +1852,12 @@ function createMeoSdk(ctx, nodeId = null) {
   sdk.pipeline = {
     run: (opts = {}) => runPipeline(sdk, opts),
     runUntilQuota: (opts = {}) => runUntilQuota(sdk, opts),
+    // GAP-101: dry-run is inherited from the run so a `dry_run:true` execution can never reach
+    // executeTarget() and touch real inputs.
+    runTargetFarm: (opts = {}) => {
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      return runTargetFarm(sdk, (ctx.dryRun === true) ? { ...o, dryRun: true } : o);
+    },
   };
   sdk.solver = {
     beamSearch: (opts = {}) => beamSearch(opts),

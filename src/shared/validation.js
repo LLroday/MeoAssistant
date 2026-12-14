@@ -498,7 +498,48 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
     }
   }
 
-  // 3h. GAP-99 directed-graph UI navigator Fail-Loud static linting
+  // 3h. GAP-101 multi-target cooldown rotation farm Fail-Loud static linting
+  if (/\bmeo\s*\.\s*pipeline\s*\.\s*runTargetFarm\s*\(/.test(cleaned)) {
+    const inline = /\bmeo\s*\.\s*pipeline\s*\.\s*runTargetFarm\s*\(\s*\{/.test(cleaned);
+    const lvl = inline ? 'error' : 'warn';
+    const hasKey = (name) => new RegExp(`\\b${name}\\s*[:,}(\\]]`).test(code);
+    if (!hasKey('targets')) {
+      issues.push(issue(
+        lvl,
+        `${label}调用 meo.pipeline.runTargetFarm 必须提供非空 targets 数组（每项 { id, name?, region?, x?, y?, quota?, cooldownSec?, priority?, enabled? }，id 不可重复）`,
+        nodeId,
+      ));
+    } else if (/\btargets\s*:\s*\[/.test(cleaned) && !/\bid\s*:/.test(cleaned)) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.pipeline.runTargetFarm 的 targets 中没有任何 id 字段（配额台账与断点续跑都依赖唯一的 id）`,
+        nodeId,
+      ));
+    }
+    if (!hasKey('executeTarget')) {
+      issues.push(issue(
+        lvl,
+        `${label}调用 meo.pipeline.runTargetFarm 必须提供 executeTarget(target, ctx) 回调：执行单次目标任务并返回 { ok, consumed?, remaining?, cooldownSec?, reason? }`,
+        nodeId,
+      ));
+    }
+    if (/\breadQuota\s*:/.test(cleaned) && !/\bremaining\b/.test(code)) {
+      issues.push(issue(
+        'error',
+        `${label}调用了 runTargetFarm 的 readQuota 前置探针但脚本里没有读取/返回 remaining（真实剩余次数），探针会恒判无效而无法跳过已刷空目标`,
+        nodeId,
+      ));
+    }
+    if (!/\b(maxWaitCooldownSec|maxTotalRuns)\b/.test(code)) {
+      issues.push(issue(
+        'warn',
+        `${label}调用 meo.pipeline.runTargetFarm 未显式配置 maxWaitCooldownSec / maxTotalRuns，建议至少给出冷却等待上限与全局执行次数上限以防长时间空等或失控`,
+        nodeId,
+      ));
+    }
+  }
+
+  // 3i. GAP-99 directed-graph UI navigator Fail-Loud static linting
   if (/\bmeo\s*\.\s*ui\s*\.\s*navigateTo\s*\(/.test(cleaned)) {
     const inline = /\bmeo\s*\.\s*ui\s*\.\s*navigateTo\s*\(\s*\{/.test(cleaned);
     const lvl = inline ? 'error' : 'warn';

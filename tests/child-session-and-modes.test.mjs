@@ -184,12 +184,15 @@ test('Runner child_session mode proxies window/capture/input via Child Session A
 
     // 3) Parallel coexistence: 1 local foreground flow + 1 child_session flow can run concurrently!
     //    Meanwhile, a 2nd child_session flow is rejected because Windows allows 1 active child session.
+    //    NOTE: the sleep window must survive `node --test` running test FILES in parallel (the OCR /
+    //    VisionPro suites spawn native sidecars on the same box); 0.35s was routinely overtaken by the
+    //    child_session `runner.start()` round-trip under load, making this assertion flaky.
     const slowLocal = newFlow({ name: '本机前台长任务', mode: 'script', supports_child_session: true });
-    slowLocal.script = 'await meo.sleep(0.35);';
+    slowLocal.script = 'await meo.sleep(1.2);';
     await storage.saveFlow(slowLocal, { snapshot: false });
 
     const slowChild1 = newFlow({ name: '子会话任务1', mode: 'script', supports_child_session: true });
-    slowChild1.script = 'await meo.sleep(0.35);';
+    slowChild1.script = 'await meo.sleep(1.2);';
     await storage.saveFlow(slowChild1, { snapshot: false });
 
     const slowChild2 = newFlow({ name: '子会话任务2', mode: 'script', supports_child_session: true });
