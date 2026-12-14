@@ -11,9 +11,9 @@ const BUNDLE_SCHEMA_VERSION = 1;
 const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024; // 50MB per bundled file
 const ENGINE_VERSION = (() => {
   try {
-    return String(require('../../package.json').version || '1.0.0');
+    return String(require('../../package.json').version || '0.1.0');
   } catch {
-    return '1.0.0';
+    return '0.1.0';
   }
 })();
 
@@ -35,12 +35,12 @@ function maxSemver(a, b) {
 // Forward-compatibility feature floor: detect newer engine APIs/props so shared .meobundle
 // files warn early if imported into an older MeoAssistant desktop release.
 const FEATURE_MIN_VERSIONS = [
-  { version: '1.1.0', scriptRe: /\b(meo\s*\.\s*withOcrProfile|meo\s*\.\s*vision\s*\.\s*(?:countSlots|readText))\b/ },
-  { version: '1.1.0', scriptRe: /\b(fuzzyExpected|fallbackRegions|ocrProfile|strictProfile)\s*:/ },
+  { version: '0.2.0', scriptRe: /\b(meo\s*\.\s*withOcrProfile|meo\s*\.\s*vision\s*\.\s*(?:countSlots|readText))\b/ },
+  { version: '0.2.0', scriptRe: /\b(fuzzyExpected|fallbackRegions|ocrProfile|strictProfile)\s*:/ },
 ];
 
 function inferFlowMinEngineVersion(flow) {
-  let req = String(flow?.min_engine_version || '').trim() || '1.0.0';
+  let req = String(flow?.min_engine_version || '').trim() || '0.1.0';
   const scripts = [];
   if (typeof flow?.script === 'string' && flow.script) scripts.push(flow.script);
   for (const n of (Array.isArray(flow?.nodes) ? flow.nodes : [])) {
@@ -49,17 +49,17 @@ function inferFlowMinEngineVersion(flow) {
       scripts.push(v.code);
     }
     if (v.ocrProfile && v.ocrProfile !== 'inherit' && v.ocrProfile !== 'auto') {
-      req = maxSemver(req, '1.1.0');
+      req = maxSemver(req, '0.2.0');
     }
     if (n?.type === 'vision.read_number' && (v.expected || Number(v.maxDelta) > 0 || v.pad)) {
-      req = maxSemver(req, '1.1.0');
+      req = maxSemver(req, '0.2.0');
     }
     if ((n?.type === 'input.click_until' || n?.type === 'input.drag_until') && Number(v.maxDelta) > 0) {
-      req = maxSemver(req, '1.1.0');
+      req = maxSemver(req, '0.2.0');
     }
   }
   for (const e of (Array.isArray(flow?.edges) ? flow.edges : [])) {
-    if (e?.sourceHandle === 'consecutiveCount') req = maxSemver(req, '1.1.0');
+    if (e?.sourceHandle === 'consecutiveCount') req = maxSemver(req, '0.2.0');
   }
   const combinedScript = scripts.join('\n');
   if (combinedScript) {
@@ -71,7 +71,7 @@ function inferFlowMinEngineVersion(flow) {
 }
 
 function inferBundleMinEngineVersion(flows = [], explicitMin = '') {
-  let req = String(explicitMin || '').trim() || '1.0.0';
+  let req = String(explicitMin || '').trim() || '0.1.0';
   for (const f of (Array.isArray(flows) ? flows : [])) {
     req = maxSemver(req, inferFlowMinEngineVersion(f));
   }
@@ -863,7 +863,7 @@ async function importBundle({
     project_id: projectId,
     conflict,
     engine_version: curVer,
-    min_engine_version: reqMinVer || '1.0.0',
+    min_engine_version: reqMinVer || '0.1.0',
     engine_compatible: engineCompatible,
     imported,
     skipped,

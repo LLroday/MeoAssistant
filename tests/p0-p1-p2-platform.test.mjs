@@ -251,7 +251,7 @@ test('P1: Lossless bundle upgrade preserves user option_values, param_values & e
 
     // Also verify exportBundle stamps engine_version
     const exported = await exportBundle({ storage, dataDir: tmpDir }, { flowIds: [v1.id] });
-    assert.ok(exported.engine_version && compareSemver(exported.engine_version, '1.0.0') >= 0);
+    assert.ok(exported.engine_version && compareSemver(exported.engine_version, '0.1.0') >= 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
