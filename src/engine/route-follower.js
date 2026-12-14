@@ -409,6 +409,11 @@ async function followRoute(sdk, rawPoints, opts = {}) {
   const maxLostTicks = Math.max(2, Number(o.maxLostTicks ?? 20));
   const maxDurationSec = Math.max(0, Number(o.maxDurationSec ?? 0));
   const skipOnStuck = o.skipOnStuck !== false;
+  // GAP-100 hopeless-stuck takeover: after `hopelessStuckCycles` consecutive total local-escape
+  // failures, raise every input safely and hand control to the caller's upper-layer self-heal hook
+  // (e.g. teleport back to the nearest anchor and jump to the nearest remaining waypoint).
+  const onHopelessStuck = typeof o.onHopelessStuck === 'function' ? o.onHopelessStuck : null;
+  const hopelessStuckCycles = Math.max(1, Math.round(Number(o.hopelessStuckCycles ?? 3)));
 
   // Phase 2: Visual forward obstacle & optical-flow probe configuration
   const customForwardProbe = typeof o.forwardProbe === 'function' ? o.forwardProbe : null;
@@ -458,6 +463,8 @@ async function followRoute(sdk, rawPoints, opts = {}) {
   let stuckCount = 0;
   let stuckRecoveries = 0;
   let visualRecoveries = 0;
+  let hopelessStreak = 0;
+  let hopelessTakeovers = 0;
   let periodicIdx = 0;
   let periodicCount = 0;
   let lastPeriodicAt = 0;
@@ -638,6 +645,87 @@ async function followRoute(sdk, rawPoints, opts = {}) {
       velHistory.length = 0;
       speedHistory.length = 0;
     }
+  };
+
+  // Safely release every held input (movement / sprint / vertical keys) before any upper-layer takeover.
+  const releaseAllInputs = async () => {
+    try {
+      await setMoving(false, false, { forceStop: true, verifyStop: true });
+    } catch { /* best effort: never let a release failure mask the takeover */ }
+    try {
+      if (typeof actuator.releaseAll === 'function') await actuator.releaseAll();
+    } catch { /* best effort */ }
+    moving = false;
+    sprinting = false;
+  };
+
+  /**
+   * GAP-100 upper-layer takeover hook. Returns true when the caller handled the hopeless state and
+   * the follow loop should keep going, false when the legacy behaviour must run unchanged.
+   */
+  const tryHopelessStuckTakeover = async ({ trigger, pose, probe, px, py }) => {
+    if (!onHopelessStuck) return false;
+    hopelessStreak += 1;
+    if (hopelessStreak < hopelessStuckCycles) return false;
+
+    const curIdx = Math.max(0, Math.min(points.length - 1, wpIdx));
+    const curTarget = points[curIdx];
+    await releaseAllInputs();
+
+    let res;
+    try {
+      res = await onHopelessStuck({
+        pos: { x: px, y: py },
+        target: { x: curTarget[0], y: curTarget[1], index: curIdx },
+        index: curIdx,
+        waypoints: points.map((p) => ({ x: p[0], y: p[1] })),
+        stuckCycles: hopelessStreak,
+        reason: trigger,
+        pose,
+        probe,
+      });
+    } catch (e) {
+      sdk.log?.(`[RouteFollower] onHopelessStuck 钩子抛错（按未处理继续）：${e?.message || e}`, 'warn');
+      return false;
+    }
+
+    const action = typeof res === 'string'
+      ? res
+      : (res && typeof res === 'object' ? String(res.action || '') : '');
+    if (action !== 'continue' && action !== 'skip_to') {
+      if (action) sdk.log?.(`[RouteFollower] onHopelessStuck 返回未知动作 "${action}"，按 abort 继续原流程`, 'warn');
+      return false;
+    }
+
+    if (action === 'skip_to') {
+      const rawNext = Number(res?.nextIndex);
+      if (Number.isFinite(rawNext)) {
+        wpIdx = Math.max(0, Math.min(points.length - 1, Math.round(rawNext)));
+        // Never replay the 3D waypoint actions of the waypoints we just skipped over.
+        executedActionIdx = Math.max(executedActionIdx, wpIdx - 1);
+      } else {
+        sdk.log?.('[RouteFollower] onHopelessStuck 返回 skip_to 但缺少 nextIndex，按 continue 原地续跑', 'warn');
+      }
+    }
+    const resetPos = res?.resetPos;
+    if (resetPos && Number.isFinite(Number(resetPos.x)) && Number.isFinite(Number(resetPos.y))) {
+      lastKnownPos = { x: Number(resetPos.x), y: Number(resetPos.y) };
+      recoveryPlanner.recordPose(lastKnownPos.x, lastKnownPos.y, Date.now());
+    }
+
+    hopelessStreak = 0;
+    hopelessTakeovers += 1;
+    stuckCount = 0;
+    activeDetourTarget = null;
+    stuckDet.resetAll();
+    velHistory.length = 0;
+    speedHistory.length = 0;
+    needFlowReset = visualAvoidance;
+    lastRecoveryAt = Date.now();
+    if (typeof o.onHopelessStuckHandled === 'function') {
+      await o.onHopelessStuckHandled({ action, waypointIndex: wpIdx, stuckCycles: hopelessTakeovers });
+    }
+    return true;
   };
 
   const loopRes = await sdk.runLoop(hz, async (state) => {
@@ -858,6 +946,8 @@ async function followRoute(sdk, rawPoints, opts = {}) {
         }
         await runRecovery(stuckCount, 'visual');
       } else {
+        // GAP-100: hand hopeless repeated-escape failures to the caller's upper-layer takeover hook.
+        if (await tryHopelessStuckTakeover({ trigger: 'visual', pose, probe: lastProbe, px, py })) return;
         let handled = false;
         if (typeof o.onStuck === 'function') {
           const res = await o.onStuck({
@@ -873,6 +963,7 @@ async function followRoute(sdk, rawPoints, opts = {}) {
         }
         if (handled) {
           stuckCount = 0;
+          hopelessStreak = 0;
           stuckDet.resetAll();
           velHistory.length = 0;
           needFlowReset = visualAvoidance;
@@ -1014,6 +1105,7 @@ async function followRoute(sdk, rawPoints, opts = {}) {
     }
     if (stuckEval.status === 'moving') {
       stuckCount = 0;
+      hopelessStreak = 0;
     } else if (stuckEval.status === 'minimap_lag') {
       if (typeof o.onMinimapLag === 'function') {
         await o.onMinimapLag({ pose, probe: lastProbe, waypointIndex: wpIdx });
@@ -1026,6 +1118,11 @@ async function followRoute(sdk, rawPoints, opts = {}) {
         }
         await runRecovery(stuckCount, 'minimap');
       } else {
+        // GAP-100: hand hopeless repeated-escape failures to the caller's upper-layer takeover hook
+        // instead of declaring the whole route failed (100% legacy behaviour when no hook is given).
+        if (await tryHopelessStuckTakeover({ trigger: 'minimap', pose, probe: lastProbe, px, py })) {
+          return;
+        }
         let handled = false;
         if (typeof o.onStuck === 'function') {
           const res = await o.onStuck({
@@ -1041,6 +1138,7 @@ async function followRoute(sdk, rawPoints, opts = {}) {
         }
         if (handled) {
           stuckCount = 0;
+          hopelessStreak = 0;
           stuckDet.resetAll();
           velHistory.length = 0;
           needFlowReset = visualAvoidance;
@@ -1136,6 +1234,7 @@ async function followRoute(sdk, rawPoints, opts = {}) {
     elapsedSec: loopRes.elapsedSec,
     stuckRecoveries,
     visualRecoveries,
+    hopelessTakeovers,
     horizonCorrections: horizonCtrl.corrections,
     altitudeDescents: altitudeCtrl.descents,
     lastAglIndex: altitudeCtrl.lastAglIndex,

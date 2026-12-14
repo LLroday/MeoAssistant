@@ -463,6 +463,9 @@ function clusterStuckHotspots(runsDir, opts = {}) {
 }
 
 module.exports = {
+  dist2d,
+  pointInPolygon,
+  pointToSegDist,
   createNoGoField,
   gridDetourAStar,
   optimizeRoute2Opt,

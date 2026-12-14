@@ -73,6 +73,33 @@ function stripCommentsAndStrings(src) {
   return out;
 }
 
+/** Extract the balanced argument text of the first inline `meo.nav.<method>(...)` call. */
+function findNavCallArgs(src, methodName) {
+  const re = new RegExp(`\\bmeo\\s*\\.\\s*nav\\s*\\.\\s*${methodName}\\s*\\(`);
+  const m = re.exec(src);
+  if (!m) return null;
+  const start = m.index + m[0].length - 1;
+  let depth = 0;
+  for (let i = start; i < src.length; i += 1) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const q = ch;
+      i += 1;
+      while (i < src.length && src[i] !== q) {
+        if (src[i] === '\\') i += 1;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '(' || ch === '{' || ch === '[') depth += 1;
+    else if (ch === ')' || ch === '}' || ch === ']') {
+      depth -= 1;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  return src.slice(start);
+}
+
 function lintMeoScript(rawCode, label, nodeId, issues, flow) {
   const code = String(rawCode || '');
   if (!code.trim()) return;
@@ -223,6 +250,96 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
       `${label}用 nudgeKey 短促点动标定灵敏度：若小地图箭头是身体朝向（只在移动时滞后跟随镜头）会低估 15~40%，建议改用 mode: "walking"`,
       nodeId,
     ));
+  }
+
+  // 3b6. GAP-97 terrain coverage planner Fail-Loud static linting
+  const terrainGridArgs = findNavCallArgs(cleaned, 'buildTerrainGrid');
+  if (terrainGridArgs) {
+    if (!/\bworldSize\b/.test(terrainGridArgs)) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.nav.buildTerrainGrid 必须提供 worldSize（数字、"WxH" 或 { width, height }），否则运行时直接 Fail-Loud 抛错`,
+        nodeId,
+      ));
+    }
+    if (/\b(cellSize|gridCell|resolution|gridPx)\s*:/.test(terrainGridArgs) && !/\bcellPx\s*:/.test(terrainGridArgs)) {
+      issues.push(issue(
+        'error',
+        `${label}的 buildTerrainGrid 栅格边长参数名应为「cellPx」，不要写成 cellSize / resolution（不会生效）`,
+        nodeId,
+      ));
+    }
+  }
+
+  const coverageArgs = findNavCallArgs(cleaned, 'planFlatCoverageRoute');
+  if (coverageArgs) {
+    if (/\banchor\s*:/.test(coverageArgs) && !/\banchors\s*:/.test(coverageArgs)) {
+      issues.push(issue(
+        'error',
+        `${label}的 planFlatCoverageRoute 传送点数组参数名是「anchors」（复数数组），不是「anchor」`,
+        nodeId,
+      ));
+    } else if (!/\banchors\b/.test(coverageArgs)) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.nav.planFlatCoverageRoute 必须提供 anchors（传送点/起点锚点数组），否则运行时直接 Fail-Loud 抛错`,
+        nodeId,
+      ));
+    }
+    if (/\bscanRadius\s*:/.test(coverageArgs) && !/\bscanRadiusPx\s*:/.test(coverageArgs)) {
+      issues.push(issue(
+        'error',
+        `${label}的 planFlatCoverageRoute 覆盖半径参数名应为「scanRadiusPx」，不是「scanRadius」（不会生效）`,
+        nodeId,
+      ));
+    }
+    if (/\b(maxStrokeLength|strokeLengthPx)\s*:/.test(coverageArgs) && !/\bmaxStrokeLengthPx\s*:/.test(coverageArgs)) {
+      issues.push(issue(
+        'error',
+        `${label}的 planFlatCoverageRoute 分段长度上限参数名应为「maxStrokeLengthPx」，不是「maxStrokeLength」`,
+        nodeId,
+      ));
+    }
+    if (!/\b(terrainGrid|elevationSamples|boundaryPolygon|worldSize)\b/.test(coverageArgs)) {
+      issues.push(issue(
+        'warn',
+        `${label}的 planFlatCoverageRoute 既没有传 terrainGrid 也没有传 worldSize/elevationSamples/boundaryPolygon，会在整个平坦世界上均匀布点（无地形语义）`,
+        nodeId,
+      ));
+    }
+  }
+
+  const teleportArgs = findNavCallArgs(cleaned, 'teleportToCoord');
+  if (teleportArgs) {
+    const missing = ['openMap', 'confirmTeleport', 'waitArrival'].filter((k) => !new RegExp(`\\b${k}\\b`).test(teleportArgs));
+    for (const k of missing) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.nav.teleportToCoord 缺少必填回调「${k}」（打开地图 / 确认传送 / 等待落地），运行时直接 Fail-Loud 抛错`,
+        nodeId,
+      ));
+    }
+    if (/\bregion\s*:/.test(teleportArgs) && !/\bswitchRegion\b/.test(teleportArgs)) {
+      issues.push(issue(
+        'error',
+        `${label}的 teleportToCoord 指定了 region 但未提供 switchRegion 回调，切区会被静默跳过——请补 switchRegion(ctx) 或删除 region`,
+        nodeId,
+      ));
+    }
+    if (/\bpinPreds\b/.test(teleportArgs) && !/\bverifyPin\b/.test(teleportArgs)) {
+      issues.push(issue(
+        'error',
+        `${label}的 teleportToCoord 传入 pinPreds 找最近传送针时必须同时提供 verifyPin 校验回调`,
+        nodeId,
+      ));
+    }
+    if (!/\b(target|pinPreds|focusTarget)\b/.test(teleportArgs)) {
+      issues.push(issue(
+        'warn',
+        `${label}的 teleportToCoord 未提供 target / pinPreds / focusTarget 任一定位方式，将无法确定传送目的地（运行时 Fail-Loud）`,
+        nodeId,
+      ));
+    }
   }
 
   // 3c. Common footgun: calling boolean property meo.isChildSession() as a function

@@ -45,6 +45,8 @@ const { projectTarget, createSpatialDeduplicator } = require('./nav/spatial-targ
 const { createCoverageLedger } = require('./nav/coverage-ledger');
 const { createRecoveryPlanner } = require('./nav/recovery-planner');
 const { createNoGoField, optimizeRouteWithAvoidZones } = require('./nav/route-planner');
+const { buildTerrainGrid, planFlatCoverageRoute, evaluateRouteTerrain } = require('./nav/coverage-planner');
+const { teleportToCoord } = require('./nav/map-teleport');
 const { createTargetTracker } = require('./nav/visual-tracker');
 const { createOutlierFilter, extractMinimapHeading, scanOpenCorridor, followBeacon } = require('./nav/beacon-navigator');
 const { analyzeGuideGrid, analyzeOdometryShift, resetGuideOdometry, traceGuidePath } = require('./nav/guide-path-tracer');
@@ -1947,6 +1949,14 @@ function createMeoSdk(ctx, nodeId = null) {
     createRecoveryPlanner,
     createNoGoField,
     optimizeRoute: (points, avoidZones = [], opts = {}) => optimizeRouteWithAvoidZones(points, avoidZones, opts),
+    buildTerrainGrid: (opts = {}) => buildTerrainGrid(opts),
+    planFlatCoverageRoute: (opts = {}) => planFlatCoverageRoute(opts),
+    evaluateRouteTerrain: (route, terrainGrid, opts = {}) => evaluateRouteTerrain(route, terrainGrid, opts),
+    teleportToCoord: async (opts = {}) => {
+      await guard();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      return teleportToCoord(sdk, { dryRun: Boolean(ctx.dryRun), ...o });
+    },
     createActuator: (spec = {}) => createActuator(sdk, spec),
     followRoute: (points, opts = {}) => followRoute(sdk, points, opts),
     calibrateTurnSensitivity: (opts = {}) => calibrateTurnSensitivity(sdk, opts),
