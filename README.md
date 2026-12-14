@@ -26,7 +26,7 @@
    打开软件 **「设置 → MCP 配置接入」**，一键复制 JSON 配置粘贴到你的 AI 客户端（Antigravity / Cursor / Claude Desktop 等）即可开始对话式建流与盯屏调试。
    - 提示：编写个人任务流时，在任意空白目录里打开你的 AI 客户端连接 MCP 即可，**无需下载本项目源码**。
 
-详细功能说明请参阅 **[用户使用手册（docs/MANUAL.md）](./docs/MANUAL.md)**。
+详细功能说明请参阅 **[用户使用手册（docs/MANUAL.md）](./docs/MANUAL.md)**，版本变更记录请参阅 **[更新日志（CHANGELOG.md）](./CHANGELOG.md)**。
 
 ---
 

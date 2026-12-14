@@ -26,6 +26,58 @@ function compareSemver(a, b) {
   return 0;
 }
 
+function maxSemver(a, b) {
+  if (!a) return String(b || '');
+  if (!b) return String(a || '');
+  return compareSemver(a, b) >= 0 ? String(a) : String(b);
+}
+
+// Forward-compatibility feature floor: detect newer engine APIs/props so shared .meobundle
+// files warn early if imported into an older MeoAssistant desktop release.
+const FEATURE_MIN_VERSIONS = [
+  { version: '1.1.0', scriptRe: /\b(meo\s*\.\s*withOcrProfile|meo\s*\.\s*vision\s*\.\s*(?:countSlots|readText))\b/ },
+  { version: '1.1.0', scriptRe: /\b(fuzzyExpected|fallbackRegions|ocrProfile|strictProfile)\s*:/ },
+];
+
+function inferFlowMinEngineVersion(flow) {
+  let req = String(flow?.min_engine_version || '').trim() || '1.0.0';
+  const scripts = [];
+  if (typeof flow?.script === 'string' && flow.script) scripts.push(flow.script);
+  for (const n of (Array.isArray(flow?.nodes) ? flow.nodes : [])) {
+    const v = n?.values || {};
+    if ((n?.type === 'code.script' || n?.type === 'code.expr_node') && typeof v.code === 'string') {
+      scripts.push(v.code);
+    }
+    if (v.ocrProfile && v.ocrProfile !== 'inherit' && v.ocrProfile !== 'auto') {
+      req = maxSemver(req, '1.1.0');
+    }
+    if (n?.type === 'vision.read_number' && (v.expected || Number(v.maxDelta) > 0 || v.pad)) {
+      req = maxSemver(req, '1.1.0');
+    }
+    if ((n?.type === 'input.click_until' || n?.type === 'input.drag_until') && Number(v.maxDelta) > 0) {
+      req = maxSemver(req, '1.1.0');
+    }
+  }
+  for (const e of (Array.isArray(flow?.edges) ? flow.edges : [])) {
+    if (e?.sourceHandle === 'consecutiveCount') req = maxSemver(req, '1.1.0');
+  }
+  const combinedScript = scripts.join('\n');
+  if (combinedScript) {
+    for (const rule of FEATURE_MIN_VERSIONS) {
+      if (rule.scriptRe.test(combinedScript)) req = maxSemver(req, rule.version);
+    }
+  }
+  return req;
+}
+
+function inferBundleMinEngineVersion(flows = [], explicitMin = '') {
+  let req = String(explicitMin || '').trim() || '1.0.0';
+  for (const f of (Array.isArray(flows) ? flows : [])) {
+    req = maxSemver(req, inferFlowMinEngineVersion(f));
+  }
+  return req;
+}
+
 function mergeUserConfigOnUpgrade(existingFlow, incomingFlow) {
   if (!existingFlow || typeof existingFlow !== 'object') return { flow: incomingFlow, preservedKeys: 0 };
   const merged = { ...incomingFlow };
@@ -295,6 +347,7 @@ async function exportBundle({
   includeLargeFiles = false,
   name = '',
   description = '',
+  minEngineVersion = '',
 } = {}) {
   const DATA_DIR = path.resolve(dataDir || storage.DATA_DIR);
   const allAssets = await storage.listAssets();
@@ -505,10 +558,13 @@ async function exportBundle({
     }
   }
 
+  const minEngineVer = inferBundleMinEngineVersion(flows, minEngineVersion);
+
   return {
     format: BUNDLE_FORMAT,
     schema_version: BUNDLE_SCHEMA_VERSION,
     engine_version: ENGINE_VERSION,
+    min_engine_version: minEngineVer,
     exported_at: nowIso(),
     name: String(name || (projectId && project ? `${project.name} 资源包` : `${flows[0].name || flows[0].id} 资源包`)),
     description: String(description || ''),
@@ -574,6 +630,7 @@ async function importBundle({
 }, bundle, {
   targetProject = '',
   conflict = 'overwrite', // 'overwrite' | 'upgrade_preserve_user' | 'upgrade' | 'skip' | 'rename'
+  currentEngineVersion = ENGINE_VERSION,
 } = {}) {
   if (!bundle || typeof bundle !== 'object' || bundle.format !== BUNDLE_FORMAT) {
     const err = new Error('无效的任务流资源包格式（缺少 format: meo-flow-bundle）');
@@ -589,8 +646,11 @@ async function importBundle({
   const upgradedFlows = [];
   let preservedUserConfigs = 0;
 
-  if (bundle.min_engine_version && compareSemver(ENGINE_VERSION, bundle.min_engine_version) < 0) {
-    const msg = `资源包要求引擎版本 >= ${bundle.min_engine_version}，当前版本为 ${ENGINE_VERSION}，部分新节点可能不兼容`;
+  const curVer = String(currentEngineVersion || ENGINE_VERSION);
+  const reqMinVer = String(bundle.min_engine_version || '').trim();
+  const engineCompatible = !reqMinVer || compareSemver(curVer, reqMinVer) >= 0;
+  if (!engineCompatible) {
+    const msg = `资源包要求妙妙助手引擎版本 >= ${reqMinVer}，当前版本为 ${curVer}，部分新节点或 SDK 原语可能无法运行，请先更新软件`;
     warnings.push(msg);
     dependencyWarnings.push(msg);
   }
@@ -802,6 +862,9 @@ async function importBundle({
     ok: true,
     project_id: projectId,
     conflict,
+    engine_version: curVer,
+    min_engine_version: reqMinVer || '1.0.0',
+    engine_compatible: engineCompatible,
     imported,
     skipped,
     upgraded_flows: upgradedFlows,
@@ -818,6 +881,8 @@ module.exports = {
   ENGINE_VERSION,
   DEFAULT_MAX_FILE_BYTES,
   compareSemver,
+  inferFlowMinEngineVersion,
+  inferBundleMinEngineVersion,
   mergeUserConfigOnUpgrade,
   normalizeRelDataPath,
   expandDataPattern,

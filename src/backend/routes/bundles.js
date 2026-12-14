@@ -18,6 +18,7 @@ function registerBundleRoutes(router) {
         includeLargeFiles: !!body?.include_large_files,
         name: body?.name || '',
         description: body?.description || '',
+        minEngineVersion: body?.min_engine_version || '',
       },
     );
     sendJson(ctx.res, 200, bundle);

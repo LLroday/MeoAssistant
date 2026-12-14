@@ -71,6 +71,7 @@ function newFlow(nameOrOpts = '未命名任务流', description = '', windowTitl
     supports_child_session: opts.supports_child_session !== false,
     readonly: Boolean(opts.readonly),
     author_version: String(opts.author_version || ''),
+    min_engine_version: String(opts.min_engine_version || '').trim(),
     tags: Array.isArray(opts.tags) ? opts.tags.map((t) => String(t).trim()).filter(Boolean) : [],
     bundle_files: Array.isArray(opts.bundle_files)
       ? opts.bundle_files.map((p) => String(p || '').replace(/\\/g, '/').trim()).filter(Boolean)
@@ -126,6 +127,7 @@ function normalizeFlow(flow) {
   f.supports_child_session = f.supports_child_session !== false;
   f.readonly = Boolean(f.readonly);
   f.author_version = typeof f.author_version === 'string' ? f.author_version : '';
+  f.min_engine_version = typeof f.min_engine_version === 'string' ? f.min_engine_version.trim() : '';
   f.tags = Array.isArray(f.tags) ? f.tags.map((t) => String(t).trim()).filter(Boolean) : [];
   f.bundle_files = Array.isArray(f.bundle_files)
     ? f.bundle_files.map((p) => String(p || '').replace(/\\/g, '/').trim()).filter(Boolean)
@@ -212,6 +214,7 @@ function flowSummary(flow, fallbackId = '') {
     supports_child_session: flow.supports_child_session !== false,
     readonly: Boolean(flow.readonly),
     author_version: flow.author_version || '',
+    min_engine_version: flow.min_engine_version || '',
     execution_mode: (flow.settings && flow.settings.execution_mode === 'child_session' && flow.supports_child_session !== false) ? 'child_session' : 'local',
     input_mode: (flow.settings && flow.settings.input_mode) || 'foreground',
     occlusion_policy: (flow.settings && flow.settings.occlusion_policy) || 'penetrate_msg',
