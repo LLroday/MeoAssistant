@@ -2,7 +2,7 @@
 
 const { NodeError } = require('../primitives');
 const { num, integer, boolean, text } = require('../../shared/util');
-const { findText: matchText, extractNumber } = require('../ocr');
+const { findText: matchText, extractNumber, defaultPadForRegion } = require('../ocr');
 const {
   toPhysicalRegion,
   toPhysicalPointsSpec,
@@ -71,8 +71,8 @@ async function tryCapture(ctx, node) {
   }
 }
 
-async function ocrCapture(ctx, capture, region, scale = 0, pad = undefined, lang = '') {
-  return ctx.ocr(capture, regionToStr(region), scale, pad, lang);
+async function ocrCapture(ctx, capture, region, scale = 0, pad = undefined, lang = '', preprocessOpts = null) {
+  return ctx.ocr(capture, regionToStr(region), scale, pad, lang, preprocessOpts);
 }
 
 function isNumericVerify(verify) {
@@ -92,10 +92,13 @@ function parseBaselineNumber(value) {
 async function readVerifyNumber(ctx, cap, region) {
   const reg = regionToStr(region);
   const scale = reg ? 3 : 0;
-  const lines = await ocrCapture(ctx, cap, reg, scale);
+  const pad = defaultPadForRegion(reg);
+  const lines = typeof ctx.ocr === 'function'
+    ? await ctx.ocr(cap, reg, scale, pad || undefined)
+    : await ocrCapture(ctx, cap, reg, scale);
   let parsed = extractNumber(lines, { pattern: '[\\d,]+' });
   if (!parsed.found && typeof ctx.ocr === 'function') {
-    const altLines = await ctx.ocr(cap, reg, scale, undefined, '', { preprocess: 'invert_contrast' });
+    const altLines = await ctx.ocr(cap, reg, scale, pad || undefined, '', { preprocess: 'invert_contrast' });
     parsed = extractNumber(altLines, { pattern: '[\\d,]+' });
   }
   return parsed;
@@ -146,6 +149,10 @@ async function evalVerify(ctx, spec, baselineCapture = null, baselineState = nul
     }
     const delta = cur.value - baseNum;
     const minDelta = threshold > 0 ? threshold : 0;
+    const maxDelta = num(spec.maxDelta, 0);
+    if (maxDelta > 0 && Math.abs(delta) > maxDelta) {
+      return { ok: false, text: cur.text, diff: delta, value: cur.value, numericMissing: false, implausible: true };
+    }
     let hit = false;
     if (verify === 'number_decreased') {
       hit = minDelta > 0 ? (baseNum - cur.value) >= minDelta : cur.value < baseNum;

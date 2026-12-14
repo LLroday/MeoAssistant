@@ -16,6 +16,7 @@ data/config.json
 # Compiled native binaries & .NET build outputs (rebuilt via npm run build:all or GitHub Actions)
 native/*.exe
 native/visionpro/
+native/ocr-models/
 tools/*/bin/
 tools/*/obj/
 

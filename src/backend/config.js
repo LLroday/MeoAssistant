@@ -67,6 +67,16 @@ const HUMANIZE_PRESET_MAP = {
   },
 };
 
+const DEFAULT_OCR_VLM = {
+  enabled: false,
+  base_url: 'http://127.0.0.1:11434/v1',
+  api_key: '',
+  model: 'qwen2.5vl:7b',
+  timeout_ms: 30000,
+  max_tokens: 1024,
+  prompt: '',
+};
+
 const DEFAULT_SETTINGS = {
   step_delay_ms: 0,
   max_steps: 200000,
@@ -79,6 +89,8 @@ const DEFAULT_SETTINGS = {
   vision_pro_path: '',
   ocr_backend: 'auto', // 'auto' | 'onnx' | 'winrt'
   ocr_model_dir: '',
+  ocr_model_dir_accurate: '',
+  ocr_vlm: { ...DEFAULT_OCR_VLM },
   close_to_tray: true,
   auto_start: false,
   start_minimized: true,
@@ -225,6 +237,19 @@ function createConfigStore(dataDir = '') {
     if (!['auto', 'printwindow', 'bitblt', 'screen'].includes(next.capture_mode)) next.capture_mode = 'auto';
     if (!['auto', 'onnx', 'winrt'].includes(next.ocr_backend)) next.ocr_backend = 'auto';
     next.ocr_model_dir = String(src.ocr_model_dir !== undefined ? src.ocr_model_dir : (next.ocr_model_dir || '')).trim();
+    next.ocr_model_dir_accurate = String(
+      src.ocr_model_dir_accurate !== undefined ? src.ocr_model_dir_accurate : (next.ocr_model_dir_accurate || ''),
+    ).trim();
+    const vlmSrc = src.ocr_vlm && typeof src.ocr_vlm === 'object' ? src.ocr_vlm : {};
+    next.ocr_vlm = {
+      enabled: Boolean(vlmSrc.enabled),
+      base_url: String(vlmSrc.base_url !== undefined ? vlmSrc.base_url : DEFAULT_OCR_VLM.base_url).trim().replace(/\/+$/, ''),
+      api_key: String(vlmSrc.api_key !== undefined ? vlmSrc.api_key : '').trim(),
+      model: String(vlmSrc.model !== undefined ? vlmSrc.model : DEFAULT_OCR_VLM.model).trim(),
+      timeout_ms: clamp(vlmSrc.timeout_ms, 2000, 180000, DEFAULT_OCR_VLM.timeout_ms),
+      max_tokens: clamp(vlmSrc.max_tokens, 64, 8192, DEFAULT_OCR_VLM.max_tokens),
+      prompt: String(vlmSrc.prompt !== undefined ? vlmSrc.prompt : '').trim().slice(0, 2000),
+    };
     next.close_to_tray = src.close_to_tray !== undefined ? Boolean(src.close_to_tray) : (next.close_to_tray !== false);
     next.auto_start = src.auto_start !== undefined ? Boolean(src.auto_start) : Boolean(next.auto_start);
     next.start_minimized = src.start_minimized !== undefined ? Boolean(src.start_minimized) : (next.start_minimized !== false);
@@ -302,8 +327,17 @@ function createConfigStore(dataDir = '') {
 
   function publicConfig() {
     const cfg = loadConfig();
+    const rawVlmKey = String(cfg.settings?.ocr_vlm?.api_key || '').trim();
     return {
       ...cfg,
+      settings: {
+        ...cfg.settings,
+        ocr_vlm: {
+          ...(cfg.settings?.ocr_vlm || DEFAULT_OCR_VLM),
+          has_key: Boolean(rawVlmKey),
+          api_key: rawVlmKey ? maskKey(rawVlmKey) : '',
+        },
+      },
       providers: cfg.providers.map((p) => {
         const rawKey = String(p.api_key || '').trim();
         return {
@@ -367,9 +401,18 @@ function createConfigStore(dataDir = '') {
       ? sanitizeSupervisor({ ...current.supervisor, ...payload.supervisor })
       : current.supervisor;
 
-    const settings = payload.settings && typeof payload.settings === 'object'
-      ? sanitizeSettings({ ...current.settings, ...payload.settings })
-      : current.settings;
+    const rawSettings = payload.settings && typeof payload.settings === 'object'
+      ? { ...current.settings, ...payload.settings }
+      : null;
+    if (rawSettings && payload.settings.ocr_vlm && typeof payload.settings.ocr_vlm === 'object') {
+      const incomingVlm = { ...(current.settings?.ocr_vlm || DEFAULT_OCR_VLM), ...payload.settings.ocr_vlm };
+      if (incomingVlm._clear_key) incomingVlm.api_key = '';
+      else if (incomingVlm.api_key === '__KEEP__') incomingVlm.api_key = String(current.settings?.ocr_vlm?.api_key || '');
+      delete incomingVlm._clear_key;
+      delete incomingVlm.has_key;
+      rawSettings.ocr_vlm = incomingVlm;
+    }
+    const settings = rawSettings ? sanitizeSettings(rawSettings) : current.settings;
 
     const next = { providers, active_provider, assistant, agent_bridge, supervisor, settings };
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
@@ -435,6 +478,7 @@ function createConfigStore(dataDir = '') {
 
 module.exports = {
   DEFAULT_SETTINGS,
+  DEFAULT_OCR_VLM,
   DEFAULT_HOTKEYS,
   DEFAULT_HUMANIZE,
   DEFAULT_ASSISTANT,

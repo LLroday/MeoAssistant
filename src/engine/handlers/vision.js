@@ -3,7 +3,7 @@
 const { NodeError, Result, ok } = require('../primitives');
 const { num, integer, boolean, text, parseRegion, safeName, extractJson } = require('../../shared/util');
 const { buildScanChecks, evalWhen, scaleScanResults } = require('../scan-utils');
-const { findText: matchText, extractNumber } = require('../ocr');
+const { findText: matchText, extractNumber, defaultPadForRegion } = require('../ocr');
 const {
   toPhysicalPoint,
   toPhysicalRegion,
@@ -69,10 +69,22 @@ HANDLERS['vision.wait_image'] = async (ctx, node, p, inputs) => {
   }
 };
 
+function ocrOptsOf(p) {
+  const prof = text(p?.ocrProfile || p?.profile, '').trim().toLowerCase();
+  const prompt = text(p?.vlmPrompt || p?.prompt, '').trim();
+  const strictProfile = boolean(p?.strictProfile, false);
+  if ((!prof || prof === 'inherit' || prof === 'auto') && !prompt && !strictProfile) return null;
+  return {
+    ...(prof && prof !== 'inherit' ? { profile: prof } : {}),
+    ...(prompt ? { prompt } : {}),
+    ...(strictProfile ? { strictProfile: true } : {}),
+  };
+}
+
 HANDLERS['vision.find_text'] = async (ctx, node, p, inputs) => {
   const cap = captureOrThrow(ctx, await ctx.capture());
   const region = regionOf(inputs, p);
-  const lines = await ocrCapture(ctx, cap, region);
+  const lines = await ocrCapture(ctx, cap, region, 0, undefined, '', ocrOptsOf(p));
   const res = matchText(lines, text(p.query), text(p.mode, 'contains'),
     boolean(p.caseSensitive), num(p.minScore, 0));
   return new Result(null, {
@@ -87,11 +99,12 @@ HANDLERS['vision.wait_text'] = async (ctx, node, p, inputs) => {
   let interval = Math.max(0.1, num(p.interval, 1.0));
   if (ctx.dryRun) { timeout = Math.min(timeout, 2.0); interval = Math.min(interval, 0.2); }
   const region = regionOf(inputs, p);
+  const ocrOpts = ocrOptsOf(p);
   const start = Date.now();
   for (;;) {
     ctx.checkStop();
     const cap = captureOrThrow(ctx, await ctx.capture(true));
-    const lines = await ocrCapture(ctx, cap, region);
+    const lines = await ocrCapture(ctx, cap, region, 0, undefined, '', ocrOpts);
     const res = matchText(lines, text(p.query), text(p.mode, 'contains'), false, num(p.minScore, 0));
     const waited = Math.round((Date.now() - start) / 10) / 100;
     if (waitFor === 'disappear') {
@@ -205,18 +218,33 @@ HANDLERS['vision.read_number'] = async (ctx, node, p, inputs) => {
   if (ctx.dryRun) { return ok('found', { value: 0, text: '0', rawText: '0' }); }
   const region = regionOf(inputs, p);
   const scale = integer(p.scale, 0);
+  const explicitPad = p.pad !== '' && p.pad !== null && p.pad !== undefined && Number.isFinite(Number(p.pad))
+    ? Math.max(0, integer(p.pad, 0))
+    : defaultPadForRegion(region);
+  const extractOpts = {
+    pattern: p.pattern,
+    minValue: p.minValue,
+    maxValue: p.maxValue,
+    expected: p.expected,
+    maxDelta: p.maxDelta,
+  };
+  const ocrOpts = ocrOptsOf(p);
   const start = Date.now();
   let lastRaw = '';
   for (;;) {
     ctx.checkStop();
     const cap = await tryCapture(ctx, node);
     if (cap) {
-      const lines = await ocrCapture(ctx, cap, region, scale);
-      const parsed = extractNumber(lines, {
-        pattern: p.pattern,
-        minValue: p.minValue,
-        maxValue: p.maxValue,
-      });
+      const lines = typeof ctx.ocr === 'function'
+        ? await ctx.ocr(cap, region, scale, explicitPad || undefined, '', ocrOpts)
+        : await ocrCapture(ctx, cap, region, scale, undefined, '', ocrOpts);
+      let parsed = extractNumber(lines, extractOpts);
+      if (!parsed.found && typeof ctx.ocr === 'function') {
+        const altScale = region && scale <= 1 ? 2 : scale;
+        const altLines = await ctx.ocr(cap, region, altScale, explicitPad || undefined, '', { ...(ocrOpts || {}), preprocess: 'invert_contrast' });
+        const altParsed = extractNumber(altLines, extractOpts);
+        if (altParsed.found || !parsed.rawText) parsed = altParsed;
+      }
       lastRaw = parsed.rawText || lastRaw;
       if (parsed.found) {
         return ok('found', { value: parsed.value, text: parsed.text, rawText: parsed.rawText });
@@ -300,15 +328,16 @@ async function evaluateStateCheck(ctx, cap, chk, frameCache = null) {
   } else if (t === 'text') {
     const regStr = regionToStr(chk.region);
     const scale = integer(chk.scale, 0);
+    const chkOcrOpts = ocrOptsOf(chk) || frameCache?.ocrOpts || null;
     let lines;
-    if (frameCache && frameCache.useSinglePassOcr && scale <= 1) {
+    if (frameCache && frameCache.useSinglePassOcr && scale <= 1 && !ocrOptsOf(chk)) {
       if (!frameCache.fullOcrLoaded) {
-        frameCache.fullOcrLines = await ocrCapture(ctx, cap, '', 0);
+        frameCache.fullOcrLines = await ocrCapture(ctx, cap, '', 0, undefined, '', frameCache.ocrOpts || null);
         frameCache.fullOcrLoaded = true;
       }
       lines = regStr ? filterOcrLinesByRegion(frameCache.fullOcrLines, regStr) : frameCache.fullOcrLines;
     } else {
-      lines = await ocrCapture(ctx, cap, regStr, scale);
+      lines = await ocrCapture(ctx, cap, regStr, scale, undefined, '', chkOcrOpts);
     }
     const res = matchText(
       lines,
@@ -327,7 +356,15 @@ async function evaluateStateCheck(ctx, cap, chk, frameCache = null) {
 }
 
 HANDLERS['vision.detect_state'] = async (ctx, node, p) => {
-  if (ctx.dryRun) return ok('unknown', { state: 'unknown', matched: false, x: 0, y: 0, text: '', detail: {} });
+  if (ctx.dryRun) return ok('unknown', { state: 'unknown', matched: false, x: 0, y: 0, text: '', detail: {}, consecutiveCount: 0 });
+  if (!ctx._detectStateStreaks) ctx._detectStateStreaks = new Map();
+  const streakKey = node?.id || '__detect_state__';
+  const recordStreak = (stateName) => {
+    const prev = ctx._detectStateStreaks.get(streakKey);
+    const count = (prev && prev.state === stateName) ? (prev.count + 1) : 1;
+    ctx._detectStateStreaks.set(streakKey, { state: stateName, count });
+    return count;
+  };
   let rules = p.rules;
   if (!Array.isArray(rules)) {
     try { rules = JSON.parse(text(p.rules, '[]') || '[]'); } catch { rules = []; }
@@ -346,6 +383,7 @@ HANDLERS['vision.detect_state'] = async (ctx, node, p) => {
   }
   const useSinglePassOcr = distinctTextRegions.size >= 4;
 
+  const nodeOcrOpts = ocrOptsOf(p);
   const timeout = Math.max(0, num(p.timeout, 0));
   const interval = Math.max(0.1, num(p.interval, 0.3));
   const start = Date.now();
@@ -354,7 +392,7 @@ HANDLERS['vision.detect_state'] = async (ctx, node, p) => {
     ctx.checkStop();
     const cap = await tryCapture(ctx, node);
     if (cap) {
-      const frameCache = { useSinglePassOcr, fullOcrLoaded: false, fullOcrLines: [] };
+      const frameCache = { useSinglePassOcr, fullOcrLoaded: false, fullOcrLines: [], ocrOpts: nodeOcrOpts };
       for (const rule of rules) {
         if (!rule || !rule.name) continue;
         const checks = Array.isArray(rule.checks) ? rule.checks : [];
@@ -370,14 +408,17 @@ HANDLERS['vision.detect_state'] = async (ctx, node, p) => {
           if (matchMode === 'any' && cr.hit) { ruleHit = true; break; }
         }
         if (ruleHit) {
-          ctx.log(`状态识别命中：${rule.name}${rtext ? `（${rtext}）` : ''}`, 'info', node.id);
+          const stateName = String(rule.name);
+          const consecutiveCount = recordStreak(stateName);
+          ctx.log(`状态识别命中：${stateName}${rtext ? `（${rtext}）` : ''}`, 'info', node.id);
           return ok('matched', {
-            state: String(rule.name),
+            state: stateName,
             matched: true,
             x: rx,
             y: ry,
             text: rtext,
-            detail: { rule: rule.name },
+            detail: { rule: rule.name, consecutiveCount },
+            consecutiveCount,
           });
         }
       }
@@ -392,8 +433,9 @@ HANDLERS['vision.detect_state'] = async (ctx, node, p) => {
           if (txt) seen.push(txt.slice(0, 60));
         }
       }
+      ctx._detectStateStreaks.delete(streakKey);
       ctx.log(`状态识别未命中 (unknown)${seen.length ? `：${seen.slice(0, 4).join('; ')}` : ''}`, 'warn', node.id);
-      return ok('unknown', { state: 'unknown', matched: false, x: 0, y: 0, text: '', detail: {} });
+      return ok('unknown', { state: 'unknown', matched: false, x: 0, y: 0, text: '', detail: {}, consecutiveCount: 0 });
     }
     await ctx.sleep(interval);
   }

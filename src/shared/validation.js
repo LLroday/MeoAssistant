@@ -234,6 +234,56 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
     ));
   }
 
+  // 3d. GAP-90/91 footguns: fuzzyExpected without expected; countSlots missing color/hsv
+  if (/\bfuzzyExpected\s*:\s*true\b/.test(cleaned) && !/\bexpected\s*:/.test(cleaned)) {
+    issues.push(issue(
+      'warn',
+      `${label}在 meo.vision.readNumber 中启用了 fuzzyExpected: true 但未传 expected 参考值，模糊校准不会生效`,
+      nodeId,
+    ));
+  }
+  if (/\bmeo\s*\.\s*vision\s*\.\s*countSlots\s*\(\s*\{/.test(cleaned) && !/\b(color|hsv)\s*:/.test(cleaned)) {
+    issues.push(issue(
+      'error',
+      `${label}调用 meo.vision.countSlots 必须指定 color ("#RRGGBB") 或 hsv 匹配条件`,
+      nodeId,
+    ));
+  }
+
+  // 3e. GAP-94 OCR profile typos & hot-loop VLM misuse guard
+  const validOcrProfiles = new Set(['auto', 'fast', 'accurate', 'vlm', 'inherit', 'default']);
+  const withProfRe = /\bmeo\s*\.\s*withOcrProfile\s*\(\s*['"`]([^'"`]+)['"`]/g;
+  let mProf;
+  while ((mProf = withProfRe.exec(code)) !== null) {
+    const pv = String(mProf[1] || '').trim().toLowerCase();
+    if (!validOcrProfiles.has(pv)) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.withOcrProfile("${mProf[1]}") 的档位无效，仅支持 "fast"（v4 高速）/ "accurate"（v5 高精度）/ "vlm"（多模态大模型）/ "auto"`,
+        nodeId,
+      ));
+    }
+  }
+  const ocrCallProfRe = /\b(?:meo\s*\.\s*(?:ocr|ocrBatch|findText|readNumber)|meo\s*\.\s*vision\s*\.\s*(?:readNumber|readText|ocrBatch))\s*\([^)]*?\b(?:profile|ocrProfile)\s*:\s*['"`]([^'"`]+)['"`]/g;
+  while ((mProf = ocrCallProfRe.exec(code)) !== null) {
+    const pv = String(mProf[1] || '').trim().toLowerCase();
+    if (!validOcrProfiles.has(pv)) {
+      issues.push(issue(
+        'error',
+        `${label}中的 OCR 档位 profile: "${mProf[1]}" 无效，仅支持 "fast" / "accurate" / "vlm" / "auto"`,
+        nodeId,
+      ));
+    }
+  }
+  if (/\b(?:profile|ocrProfile)\s*:\s*['"`]vlm['"`]|\bwithOcrProfile\s*\(\s*['"`]vlm['"`]/.test(code)
+    && /\b(while|for|runLoop)\b/.test(cleaned)) {
+    issues.push(issue(
+      'warn',
+      `${label}在循环/高频轮询结构中使用了 OCR 档位 "vlm"（多模态大模型，单次 0.5~3s），建议常规高频轮询改用 "fast"（v4）或 "accurate"（v5），仅在低频疑难分支按需调用 "vlm"`,
+      nodeId,
+    ));
+  }
+
   // 4. Hardcoded coordinates without reference_width/height when child session is enabled
   const hasCoordRef = (Number(flow?.target?.reference_width) > 0 && Number(flow?.target?.reference_height) > 0)
     || /\bsetCoordReference\s*\(/.test(cleaned)
@@ -519,6 +569,17 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
         ));
       }
     }
+    if (n.type === 'vision.read_number') {
+      const md = Number(values.maxDelta || 0);
+      const hasExp = values.expected !== undefined && values.expected !== null && String(values.expected).trim() !== '';
+      if (Number.isFinite(md) && md > 0 && !hasExp) {
+        issues.push(issue(
+          'warn',
+          `「${n.title || meta.title}」设置了 maxDelta=${md} 但未填写 expected 参考值，最大变动幅度过滤不会生效`,
+          n.id,
+        ));
+      }
+    }
     for (const p of meta.props) {
       const rawVal = values[p.id] !== undefined ? values[p.id] : p.default;
       if (p.type === 'code') {
@@ -601,6 +662,15 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
       else if (!paramKeys.has(k)) {
         if (optionKeys.has(k)) issues.push(issue('warn', `「读取流程参数」引用的「${k}」属于运行策略，建议改用「读取运行策略」节点`, n.id));
         else issues.push(issue('warn', `「读取流程参数」引用的流程参数未定义：${k}`, n.id));
+      }
+    }
+    if (meta.type === 'vision.wait_text' || (meta.type === 'vision.detect_state' && Number(values.timeout || 0) > 0)) {
+      if (String(values.ocrProfile || '').trim().toLowerCase() === 'vlm') {
+        issues.push(issue(
+          'warn',
+          `「${n.title || meta.title}」在轮询等待节点上配置了 ocrProfile="vlm"（延迟较高），建议改用 fast 或 accurate`,
+          n.id,
+        ));
       }
     }
     if (meta.type === 'control.loop') {

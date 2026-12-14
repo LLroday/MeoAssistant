@@ -7,7 +7,7 @@ const winhelper = require('../engine/winhelper');
 const visionBackend = require('../engine/vision-backend');
 const cdp = require('../engine/cdp');
 const { loadApCatalog } = require('../shared/ap-catalog');
-const { ocrPng, ocrFile, getOcrStatus, ocrAvailable, shutdown: ocrShutdown } = require('../engine/ocr');
+const { ocrPng, ocrFile, ocrShm, getOcrStatus, ocrAvailable, shutdown: ocrShutdown } = require('../engine/ocr');
 const { Executor, RunRuntime } = require('../engine/executor');
 const { safeValue, renderTemplate } = require('../shared/util');
 const { isExpr, exprSource, evaluate } = require('../shared/expr');
@@ -86,16 +86,19 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       const { baseDir } = resolveUserDataBase();
       const dir = path.join(baseDir, 'runs', run.record.run_id);
       fs.mkdirSync(dir, { recursive: true });
-      const logs = (run.history || [])
-        .filter((h) => h && (h.type === 'log' || h.message || h.type === 'node_error'))
-        .slice(-500)
-        .map((h) => ({
-          ts: Number(h.ts || Date.now()),
-          level: String(h.level || (h.type === 'node_error' ? 'error' : 'info')),
-          message: String(h.message || h.error || ''),
-          node_id: h.node_id || null,
-          title: h.title || '',
-        }));
+      const logs = (Array.isArray(run.logRing) && run.logRing.length > 0)
+        ? run.logRing.slice(-500)
+        : (run.history || [])
+          .filter((h) => h && (h.type === 'log' || h.message || h.type === 'node_error'))
+          .slice(-500)
+          .map((h) => ({
+            ts: Number(h.ts || Date.now()),
+            level: String(h.level || (h.type === 'node_error' ? 'error' : 'info')),
+            message: String(h.message || h.error || ''),
+            node_id: h.node_id || null,
+            title: h.title || '',
+          }));
+      const keyLogs = Array.isArray(run.keyLogRing) ? run.keyLogRing.slice(-150) : [];
       const vars = run.record.variables && typeof run.record.variables === 'object' ? run.record.variables : {};
       const reportConfig = (vars.__report_config__ && typeof vars.__report_config__ === 'object')
         ? vars.__report_config__
@@ -122,6 +125,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         variables: vars,
         report_config: reportConfig,
         logs,
+        key_logs: keyLogs,
         artifacts: run.artifacts || [],
       }, null, 2), 'utf8');
     } catch { /* ignore persistence failure */ }
@@ -308,6 +312,8 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       stats: publicStats(run.stats),
       artifacts: run.artifacts || [],
       history: run.history.slice(-300),
+      recent_logs: Array.isArray(run.logRing) ? run.logRing.slice(-100) : [],
+      key_logs: Array.isArray(run.keyLogRing) ? run.keyLogRing.slice(-60) : [],
     };
   }
 
@@ -435,6 +441,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         if (event.port === 'timeout') ns.timeouts = (ns.timeouts || 0) + 1;
         if (event.error || event.port === 'failed') {
           ns.errors += 1;
+          ns.last_error = String(event.error || 'failed').slice(0, 240);
           st.error_timestamps.push(now);
           if (st.error_timestamps.length > 200) st.error_timestamps.splice(0, 50);
         }
@@ -461,6 +468,29 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       st.current_entered_at = null;
       stopStatsTimer(run);
       if (activeRunId === event.run_id) activeRunId = null;
+    }
+
+    // GAP-92: Maintain dedicated log rings independent of noisy node_enter/node_exit/edge history
+    if (event.type === 'log' || event.type === 'node_error') {
+      const logLevel = String(event.level || (event.type === 'node_error' ? 'error' : 'info'));
+      const logEntry = {
+        ts: Number(event.ts || now / 1000),
+        level: logLevel,
+        message: String(event.message || event.error || ''),
+        node_id: event.node_id || null,
+        title: event.title || '',
+      };
+      if (!Array.isArray(run.logRing)) run.logRing = [];
+      run.logRing.push(logEntry);
+      if (run.logRing.length > 500) run.logRing.splice(0, run.logRing.length - 500);
+      if (logLevel === 'warn' || logLevel === 'error' || logLevel === 'success' || event.type === 'node_error') {
+        if (!Array.isArray(run.keyLogRing)) run.keyLogRing = [];
+        run.keyLogRing.push(logEntry);
+        if (run.keyLogRing.length > 150) run.keyLogRing.splice(0, run.keyLogRing.length - 150);
+        if (event.node_id && st.nodes[event.node_id] && (logLevel === 'warn' || logLevel === 'error' || event.type === 'node_error')) {
+          st.nodes[event.node_id].last_error = logEntry.message.slice(0, 240);
+        }
+      }
     }
 
     run.history.push(event);
@@ -601,8 +631,9 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           const cfgSettings = configStore.getSettings?.() || {};
           let effMode = String(mode || cfgSettings.capture_mode || 'auto');
           // Inside an isolated Windows Child Session, foreground desktop is unobstructed;
-          // upgrade legacy PrintWindow 'background' capture to 'auto' to avoid DX12/Vulkan black frames.
-          if (cs && effMode === 'background') effMode = 'auto';
+          // upgrade 'background' and default 'auto' to 'fast_screen' (DXGI -> fast DIBSection, 1-5ms)
+          // instead of slow PrintWindow (20-45ms) that also risks DX12/Vulkan black frames.
+          if (cs && (effMode === 'background' || effMode === 'auto')) effMode = 'fast_screen';
           const hdrToSdr = Boolean(cfgSettings.hdr_to_sdr || effMode === 'wgc_hdr' || effMode === 'hdr');
           const params = { hwnd, mode: effMode, hdrToSdr };
           if (region) params.region = region;
@@ -715,12 +746,18 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           ...payload,
         });
       },
-      async ocrPng(base64, region) {
+      async ocrPng(base64, region, opts = null) {
         const cfgSettings = configStore.getSettings?.() || {};
-        return ocrPng(base64, region, '', {
+        const extra = (opts && typeof opts === 'object') ? opts : {};
+        return ocrPng(base64, region, extra.lang || '', {
           backend: cfgSettings.ocr_backend || 'auto',
           modelDir: cfgSettings.ocr_model_dir || '',
+          accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
           visionProPath: cfgSettings.vision_pro_path || '',
+          vlm: cfgSettings.ocr_vlm || null,
+          profile: extra.profile || 'auto',
+          prompt: extra.prompt || '',
+          strictProfile: Boolean(extra.strictProfile),
         });
       },
       async saveOcrCrop(captureId, region = '', scale = 0, pad = undefined, outPath = '', preprocessOpts = null) {
@@ -736,7 +773,47 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       },
       async ocrCapture(captureId, region = '', scale = 0, pad = undefined, lang = '', preprocessOpts = null) {
         const cfgSettings = configStore.getSettings?.() || {};
-        const cropRes = await this.saveOcrCrop(captureId, region, scale, pad, '', preprocessOpts);
+        const pp = (preprocessOpts && typeof preprocessOpts === 'object') ? preprocessOpts : {};
+        const reqProfile = String(pp.profile || 'auto').trim().toLowerCase();
+        const ocrBackend = String(cfgSettings.ocr_backend || 'auto').trim().toLowerCase();
+
+        // GAP-95: Zero-copy Shared Memory path for local ONNX OCR (avoids temp PNG encode/disk I/O)
+        if (!cs && ocrBackend !== 'winrt' && reqProfile !== 'vlm' && visionBackend.isProAvailable(cfgSettings.vision_pro_path || '')) {
+          try {
+            const shm = await winhelper.call('export_capture_shm', {
+              captureId: Number(captureId) || 0,
+              region: String(region || ''),
+              slot: 'ocr',
+            }, 8000);
+            if (shm && shm.ok && shm.shmName) {
+              const regParts = String(region || '').split(/[,;\s]+/).map(Number).filter(Number.isFinite);
+              const ox = regParts.length === 4 ? Math.round(regParts[0]) : 0;
+              const oy = regParts.length === 4 ? Math.round(regParts[1]) : 0;
+              const effScale = Number(scale) > 0 ? Number(scale) : (regParts.length === 4 && Math.min(shm.width, shm.height) < 60 ? 2 : 1);
+              const effPad = (pad !== undefined && pad !== null && pad !== '') ? Number(pad) : (regParts.length === 4 ? 8 : 0);
+              const shmRes = await ocrShm(shm.shmName, {
+                offsetX: ox,
+                offsetY: oy,
+                scale: effScale,
+                pad: effPad,
+                lang: lang || '',
+                backend: ocrBackend,
+                modelDir: cfgSettings.ocr_model_dir || '',
+                accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
+                visionProPath: cfgSettings.vision_pro_path || '',
+                profile: reqProfile,
+                strictProfile: Boolean(pp.strictProfile),
+                preprocess: pp.preprocess || '',
+                invert: Boolean(pp.invert),
+                contrast: Number(pp.contrast) || 0,
+              });
+              if (shmRes && shmRes.ok) return shmRes;
+              if (shmRes && !shmRes.skipped && pp.strictProfile) return shmRes;
+            }
+          } catch { /* fall through cleanly to disk crop + ocrFile */ }
+        }
+
+        const cropRes = await this.saveOcrCrop(captureId, region, scale, pad, '', pp);
         return ocrFile(cropRes.path, {
           offsetX: cropRes.offsetX,
           offsetY: cropRes.offsetY,
@@ -744,9 +821,14 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           pad: cropRes.pad,
           lang: lang || '',
           keepFile: false,
-          backend: cfgSettings.ocr_backend || 'auto',
+          backend: ocrBackend,
           modelDir: cfgSettings.ocr_model_dir || '',
+          accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
           visionProPath: cfgSettings.vision_pro_path || '',
+          vlm: cfgSettings.ocr_vlm || null,
+          profile: reqProfile,
+          prompt: pp.prompt || '',
+          strictProfile: Boolean(pp.strictProfile),
         });
       },
       async detectGameViewport(captureId) {
@@ -1645,6 +1727,8 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       artifacts: [],
       runtime: null,
       history: [],
+      logRing: [],
+      keyLogRing: [],
       waiters: [],
       statsTimer: null,
       lastCaptureId: 0,
@@ -1909,12 +1993,61 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     if (cleanB64) {
       Object.defineProperty(out, '_ocr_image_base64', { value: cleanB64, enumerable: false, configurable: true });
     }
+    if (ex.includeOcr) {
+      const cfgSettings = configStore.getSettings?.() || {};
+      const ocrSrc = cleanB64 || cap.png;
+      try {
+        const ocrRes = await ocrPng(ocrSrc, '', '', {
+          backend: cfgSettings.ocr_backend || 'auto',
+          modelDir: cfgSettings.ocr_model_dir || '',
+          accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
+          visionProPath: cfgSettings.vision_pro_path || '',
+          vlm: cfgSettings.ocr_vlm || null,
+          profile: ex.ocrProfile || 'auto',
+          prompt: ex.vlmPrompt || '',
+          strictProfile: Boolean(ex.strictProfile),
+        });
+        if (ocrRes?.ok) {
+          const origW = Number(cap.width || info.client_width || 0);
+          const origH = Number(cap.height || info.client_height || 0);
+          const encW = Number(cap.encodedWidth || cap.width || 0);
+          const encH = Number(cap.encodedHeight || cap.height || 0);
+          const sx = (origW > 0 && encW > 0) ? (origW / encW) : 1;
+          const sy = (origH > 0 && encH > 0) ? (origH / encH) : 1;
+          out.ocr_lines = (ocrRes.lines || []).slice(0, 60).map((l) => ({
+            text: l.text,
+            x: Math.round(Number(l.x || 0) * sx),
+            y: Math.round(Number(l.y || 0) * sy),
+            left: Math.round(Number(l.left || 0) * sx),
+            top: Math.round(Number(l.top || 0) * sy),
+            width: Math.round(Number(l.width || 0) * sx),
+            height: Math.round(Number(l.height || 0) * sy),
+          }));
+          out.ocr_text = (ocrRes.lines || []).map((l) => l.text).join('\n');
+          out.ocr_backend = ocrRes.backend || '';
+          out.ocr_profile_requested = ocrRes.requested_profile || ex.ocrProfile || 'auto';
+          out.ocr_profile_actual = ocrRes.actual_profile || ocrRes.backend || '';
+          if (ocrRes.fallback_reason) out.ocr_fallback_reason = ocrRes.fallback_reason;
+          if (ocrRes.vlm_text) out.ocr_vlm_text = ocrRes.vlm_text;
+          out.ocr_coord_space = (origW > 0 && origH > 0) ? `${origW}x${origH}` : `${encW}x${encH}`;
+        } else if (ocrRes?.error) {
+          out.ocr_error = ocrRes.error;
+          out.ocr_profile_requested = ocrRes.requested_profile || ex.ocrProfile || 'auto';
+          out.ocr_profile_actual = ocrRes.actual_profile || 'unavailable';
+        }
+      } catch (e) {
+        out.ocr_error = e?.message || String(e);
+      }
+    }
     return out;
   }
 
   async function captureRunScreenshot(runId = '', {
     includeImage = true,
     includeOcr = false,
+    ocrProfile = 'auto',
+    vlmPrompt = '',
+    strictProfile = false,
     windowTitle = '',
     hwnd = 0,
     executionMode = '',
@@ -1937,7 +2070,12 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         const ocrRes = await ocrPng(ocrSource, '', '', {
           backend: cfgSettings.ocr_backend || 'auto',
           modelDir: cfgSettings.ocr_model_dir || '',
+          accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
           visionProPath: cfgSettings.vision_pro_path || '',
+          vlm: cfgSettings.ocr_vlm || null,
+          profile: ocrProfile || 'auto',
+          prompt: vlmPrompt || '',
+          strictProfile: Boolean(strictProfile),
         });
         if (ocrRes?.ok) {
           // GAP-59: Rescale OCR boxes from downscaled JPEG back to true window client pixel space
@@ -1959,7 +2097,13 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           }));
           result.ocr_text = (ocrRes.lines || []).map((l) => l.text).join('\n');
           result.ocr_backend = ocrRes.backend || '';
+          result.ocr_profile_requested = ocrRes.requested_profile || ocrProfile || 'auto';
+          result.ocr_profile_actual = ocrRes.actual_profile || ocrRes.backend || '';
+          if (ocrRes.fallback_reason) result.ocr_fallback_reason = ocrRes.fallback_reason;
+          if (ocrRes.vlm_text) result.ocr_vlm_text = ocrRes.vlm_text;
           result.ocr_coord_space = (origW > 0 && origH > 0) ? `${origW}x${origH}` : `${encW}x${encH}`;
+        } else if (ocrRes?.error) {
+          result.ocr_error = ocrRes.error;
         }
       } catch { /* ignore ocr failure */ }
       return result;
@@ -2500,20 +2644,47 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       }
 
       let ocrResult = null;
-      if (includeOcr && reg) {
-        const enc = await winhelper.call('encode', { captureId: capInfo.captureId, format: 'png', maxWidth: 0 }, 15000);
-        if (enc && enc.png) {
-          const ocr = await ocrPng(enc.png, reg.str, '', {
+      if (includeOcr && (reg || String(opts.ocr_profile || opts.ocrProfile || '').trim())) {
+        const reqProfile = String(opts.ocr_profile || opts.ocrProfile || 'auto').trim();
+        const vlmPrompt = String(opts.vlm_prompt || opts.vlmPrompt || '').trim();
+        const strictProfile = Boolean(opts.strict_profile || opts.strictProfile);
+        const cropRes = await winhelper.call('save_ocr_crop', {
+          captureId: capInfo.captureId,
+          region: reg ? reg.str : '',
+          scale: reg ? Number(opts.scale || 2) : 1,
+        }, 15000).catch(() => null);
+        if (cropRes && cropRes.path) {
+          const ocr = await ocrFile(cropRes.path, {
+            offsetX: cropRes.offsetX,
+            offsetY: cropRes.offsetY,
+            scale: cropRes.scale,
+            pad: cropRes.pad,
+            keepFile: false,
             backend: cfgSettings.ocr_backend || 'auto',
             modelDir: cfgSettings.ocr_model_dir || '',
+            accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
             visionProPath: cfgSettings.vision_pro_path || '',
-            scale: Number(opts.scale || 2),
-          }).catch(() => null);
+            vlm: cfgSettings.ocr_vlm || null,
+            profile: reqProfile,
+            prompt: vlmPrompt,
+            strictProfile,
+          }).catch((e) => ({ ok: false, error: e?.message || String(e) }));
           if (ocr && ocr.ok) {
             ocrResult = {
               text: (ocr.lines || []).map((l) => l.text).join('\n'),
-              lines: (ocr.lines || []).slice(0, 30),
+              lines: (ocr.lines || []).slice(0, 50),
               backend: ocr.backend || '',
+              requested_profile: ocr.requested_profile || reqProfile,
+              actual_profile: ocr.actual_profile || ocr.backend || '',
+              ...(ocr.fallback_reason ? { fallback_reason: ocr.fallback_reason } : {}),
+              ...(ocr.vlm_text ? { vlm_text: ocr.vlm_text } : {}),
+            };
+          } else if (ocr && ocr.error) {
+            ocrResult = {
+              ok: false,
+              error: ocr.error,
+              requested_profile: ocr.requested_profile || reqProfile,
+              actual_profile: ocr.actual_profile || 'unavailable',
             };
           }
         }
@@ -3135,15 +3306,18 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       const stalledMs = rec.status === 'running'
         ? Math.max(0, now - Math.max(st.current_entered_at || 0, st.last_progress_at || 0, rec.started_at || 0))
         : 0;
-      const recentLogs = (run.history || [])
-        .filter((e) => e && (e.type === 'log' || e.type === 'node_error'))
-        .slice(-30)
-        .map((e) => ({
-          ts: e.ts,
-          level: e.level || (e.type === 'node_error' ? 'error' : 'info'),
-          node_id: e.node_id || null,
-          message: e.message || e.error || '',
-        }));
+      const recentLogs = (Array.isArray(run.logRing) && run.logRing.length > 0)
+        ? run.logRing.slice(-30)
+        : (run.history || [])
+          .filter((e) => e && (e.type === 'log' || e.type === 'node_error'))
+          .slice(-30)
+          .map((e) => ({
+            ts: e.ts,
+            level: e.level || (e.type === 'node_error' ? 'error' : 'info'),
+            node_id: e.node_id || null,
+            message: e.message || e.error || '',
+          }));
+      const keyLogs = Array.isArray(run.keyLogRing) ? run.keyLogRing.slice(-20) : [];
       const recentTrail = (st.trail || []).slice(-15);
 
       let nextStep = '';
@@ -3191,6 +3365,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         stalled_ms: stalledMs,
         recent_trail: recentTrail,
         recent_logs: recentLogs,
+        key_logs: keyLogs,
         perf_summary: perfSummary,
         variables: rec.variables || {},
         recommended_next_step: nextStep,
@@ -3305,7 +3480,9 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     return getOcrStatus({
       backend: cfgSettings.ocr_backend || 'auto',
       modelDir: cfgSettings.ocr_model_dir || '',
+      accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
       visionProPath: cfgSettings.vision_pro_path || '',
+      vlm: cfgSettings.ocr_vlm || null,
       force: Boolean(force),
     });
   }
@@ -3319,14 +3496,71 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       helperOk = false;
     }
     const cfgSettings = configStore.getSettings?.() || {};
+    const proAvail = visionBackend.isProAvailable(cfgSettings.vision_pro_path || '');
+    const [ocrSt, visSt] = await Promise.all([
+      ocrStatus(false).catch(() => null),
+      visionStatus().catch(() => null),
+    ]);
+    const proInfo = visSt?.tier1?.info || null;
     const vision = {
       mode: cfgSettings.vision_backend || 'auto',
-      pro_available: visionBackend.isProAvailable(cfgSettings.vision_pro_path || ''),
+      pro_available: proAvail,
+      effective_backend: visSt?.effective_backend || (proAvail ? 'pro' : 'builtin'),
+      match_backend: (cfgSettings.vision_backend !== 'builtin' && proAvail) ? 'pro' : 'builtin',
+      onnx_directml_compiled: Boolean(proInfo?.onnx_directml_compiled),
+      shm_ocr: Boolean(Array.isArray(proInfo?.capabilities) && proInfo.capabilities.includes('shm_ocr')),
+      active_onnx_providers: proInfo?.active_onnx_providers || {},
+    };
+    const degradations = [];
+    if (!helperOk) {
+      degradations.push({ area: 'helper', severity: 'error', reason: 'winhelper 未就绪', hint: '请检查 native/winhelper.exe' });
+    }
+    if (!proAvail || vision.effective_backend !== 'pro') {
+      degradations.push({
+        area: 'vision_pro',
+        severity: 'warn',
+        reason: 'OpenCV/ONNX 高速内核未启用，找图与视觉回退至基础 C# CPU 通道',
+        hint: '运行 npm run build:visionpro 并将 vision_backend 保持 auto/pro',
+      });
+    }
+    if (ocrSt) {
+      if (ocrSt.effective_backend !== 'onnx') {
+        degradations.push({
+          area: 'ocr_fast',
+          severity: 'warn',
+          reason: `OCR 当前已降级为 ${ocrSt.effective_backend || 'unavailable'}（未启用本地 ONNX PP-OCR）`,
+          hint: `将 PP-OCRv4 模型（det.onnx/rec.onnx/keys.txt）放入 ${ocrSt.profiles?.fast?.modelDir || 'native/ocr-models'}`,
+        });
+      }
+      if (!ocrSt.profiles?.accurate?.ready) {
+        degradations.push({
+          area: 'ocr_accurate',
+          severity: 'info',
+          reason: '高精度档位 accurate（PP-OCRv5）模型未安装，请求 accurate 时将降级至 fast',
+          hint: `将 PP-OCRv5 模型放入 ${ocrSt.profiles?.accurate?.modelDir || 'native/ocr-models/accurate'}`,
+        });
+      }
+    }
+    const hasBlockingDeg = degradations.some((d) => d.severity === 'error' || d.severity === 'warn');
+    const readiness = {
+      status: hasBlockingDeg ? 'degraded' : 'full_power',
+      ocr_effective_backend: ocrSt?.effective_backend || (ocrAvailable() ? 'winrt' : 'unavailable'),
+      ocr_engine: ocrSt?.engine || (ocrAvailable() ? 'Windows WinRT 本地 OCR（中英文）' : 'OCR 不可用'),
+      ocr_profiles: ocrSt?.profiles || null,
+      ocr_shm_enabled: vision.shm_ocr,
+      vision_effective_backend: vision.effective_backend,
+      match_backend: vision.match_backend,
+      onnx_directml_compiled: vision.onnx_directml_compiled,
+      onnx_providers: vision.active_onnx_providers,
+      capture_mode: cfgSettings.capture_mode || 'auto',
+      degradations,
     };
     return {
       helper: helperOk,
       ocr: ocrAvailable(),
+      ocr_detail: ocrSt,
       vision,
+      readiness,
     };
   }
 
@@ -3411,12 +3645,18 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     captureScreen: (params) => winhelper.call('capture_screen', params || {}, 30000),
     cropImage: (params) => winhelper.call('crop_image', params, 30000),
     benchCapture: (params) => winhelper.call('bench', params, 30000),
-    ocrBase64: (base64, region = '', lang = '') => {
+    ocrBase64: (base64, region = '', lang = '', extraOpts = null) => {
       const cfgSettings = configStore.getSettings?.() || {};
+      const extra = (extraOpts && typeof extraOpts === 'object') ? extraOpts : {};
       return ocrPng(String(base64 || '').replace(/^data:[^;]+;base64,/, ''), region, lang, {
         backend: cfgSettings.ocr_backend || 'auto',
         modelDir: cfgSettings.ocr_model_dir || '',
+        accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
         visionProPath: cfgSettings.vision_pro_path || '',
+        vlm: cfgSettings.ocr_vlm || null,
+        profile: extra.profile || 'auto',
+        prompt: extra.prompt || '',
+        strictProfile: Boolean(extra.strictProfile),
       });
     },
   };

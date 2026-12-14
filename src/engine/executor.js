@@ -742,13 +742,20 @@ class ExecContext {
         }
       }
     }
-    const ppKey = preprocessOpts && typeof preprocessOpts === 'object'
-      ? `${preprocessOpts.preprocess || ''}:${preprocessOpts.invert ? 1 : 0}:${Number(preprocessOpts.contrast) || 0}`
+    const baseOpts = (preprocessOpts && typeof preprocessOpts === 'object') ? preprocessOpts : {};
+    const effProfile = String(baseOpts.profile || this.activeOcrProfile || '').trim().toLowerCase();
+    const effPrompt = String(baseOpts.prompt || '').trim();
+    const effStrict = Boolean(baseOpts.strictProfile);
+    const mergedOpts = (effProfile || effPrompt || effStrict || (preprocessOpts && typeof preprocessOpts === 'object'))
+      ? { ...baseOpts, ...(effProfile ? { profile: effProfile } : {}), ...(effPrompt ? { prompt: effPrompt } : {}), ...(effStrict ? { strictProfile: true } : {}) }
+      : null;
+    const ppKey = mergedOpts
+      ? `${mergedOpts.preprocess || ''}:${mergedOpts.invert ? 1 : 0}:${Number(mergedOpts.contrast) || 0}:${effProfile}:${effStrict ? 1 : 0}:${effPrompt.slice(0, 48)}`
       : '';
     const scaleTag = sc.active ? `${sc.refW}x${sc.refH}` : '';
     const key = `${capture.captureId}|${physReg}|${effScale}|${pad ?? 'auto'}|${lang || ''}|${ppKey}|${scaleTag}`;
     if (this.ocrCache.has(key)) return this.ocrCache.get(key);
-    const ocr = await this.host.ocrCapture(capture.captureId, physReg, effScale, pad, lang, preprocessOpts);
+    const ocr = await this.host.ocrCapture(capture.captureId, physReg, effScale, pad, lang, mergedOpts);
     if (!ocr || !ocr.ok) throw new NodeError(ocr?.error || 'OCR 识别失败');
     const rawLines = ocr.lines || [];
     const lines = sc.active ? toLogicalOcrLines(rawLines, sc) : rawLines;

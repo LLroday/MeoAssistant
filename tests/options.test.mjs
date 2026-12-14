@@ -66,23 +66,40 @@ test('Options: switch routes by =opt.mode and subflow receives evaluated option 
   assert.equal(rt2.variables.child_limit, 10);
 });
 
-test('Options: lottery flow evaluates n_45aa_7 to 6 by default and 4 with pulls_per_round=2', async (t) => {
+test('Options: lottery flow computes dynamic round_coin_limit = 6 by default and 4 with pulls_per_round=2', async (t) => {
   const fp = path.resolve(process.cwd(), 'data/flows/flow_45aa5bbeec.json');
   if (!fs.existsSync(fp)) return t.skip('Local flow fixture not present');
   const flow = JSON.parse(fs.readFileSync(fp, 'utf8'));
-  const node = flow.nodes.find((n) => n.id === 'n_45aa_7');
-  assert.ok(node, 'n_45aa_7 must exist');
+  const evalNode = flow.nodes.find((n) => n.id === 'n_45aa_187');
+  const readNode = flow.nodes.find((n) => n.id === 'n_45aa_7');
+  assert.ok(readNode, 'n_45aa_7 must exist');
 
-  const host = makeHost();
-  const rt1 = new RunRuntime({ runId: 'lot1', flow, settings: { step_delay_ms: 0 }, dryRun: true, host, options: {} });
-  const ex1 = new Executor(rt1, host);
-  const ctx1 = new ExecContext(ex1, flow, null, false, null, null, effectiveOptions(flow, {}));
-  const out1 = await ex1.executeNode(ctx1, node);
-  assert.equal(out1.outputs.value, 6);
+  const winInfo = { hwnd: 1, title: 'Switching Heroes', width: 1812, height: 1017, clientWidth: 1812, clientHeight: 1017, clientLeft: 0, clientTop: 0 };
+  const baseHost = {
+    ...makeHost(),
+    async findWindow() { return winInfo; },
+    async windowInfo() { return winInfo; },
+    async captureClient() { return { captureId: 1, width: 1812, height: 1017 }; },
+    async colorRatio(_capId, _color, _tol, reg) {
+      const m = /^(\d+),636,24,32$/.exec(String(reg));
+      if (m) {
+        const idx = Math.round((Number(m[1]) - 746) / 40.5);
+        const active = idx === 0;
+        return { found: active, ratio: active ? 0.55 : 0.01, count: active ? 400 : 5 };
+      }
+      return { found: false, ratio: 0, count: 0 };
+    },
+  };
 
-  const rt2 = new RunRuntime({ runId: 'lot2', flow, settings: { step_delay_ms: 0 }, dryRun: true, host, options: { pulls_per_round: 2 } });
-  const ex2 = new Executor(rt2, host);
-  const ctx2 = new ExecContext(ex2, flow, null, false, null, null, effectiveOptions(flow, { pulls_per_round: 2 }));
-  const out2 = await ex2.executeNode(ctx2, node);
-  assert.equal(out2.outputs.value, 4);
+  const runCase = async (options) => {
+    const rt = new RunRuntime({ runId: `lot_${Date.now()}`, flow, settings: { step_delay_ms: 0 }, dryRun: false, host: baseHost, options });
+    const ex = new Executor(rt, baseHost);
+    const ctx = new ExecContext(ex, flow, null, false, null, null, effectiveOptions(flow, options));
+    if (evalNode) await ex.executeNode(ctx, evalNode);
+    const out = await ex.executeNode(ctx, readNode);
+    return out.outputs.value;
+  };
+
+  assert.equal(await runCase({}), 6);
+  assert.equal(await runCase({ pulls_per_round: 2 }), 4);
 });

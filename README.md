@@ -37,7 +37,9 @@
   - 前台穿透防遮挡（`foreground` + `penetrate_msg`）
   - 纯后台窗口消息（`background_msg`）与浏览器/云游戏后台（`cdp`）
   - **Windows 子会话真后台隔离**：游戏与日常办公互不抢鼠、互不干扰，支持多任务并行与定时一条龙编排。
-- **高性能本地视觉与多模态感知**：内置原生 C# `winhelper`（DXGI / BitBlt / 像素色比 / 模板匹配 / 拟人化防检测轨迹 / OS 级全局热键 `F9`/`F10`）、自包含 `MeoVisionPro`（OpenCV + ONNX Runtime）与本地 OCR。
+- **高性能本地视觉与三档按需 OCR**：
+  - 内置原生 C# `winhelper`（DXGI / BitBlt / 像素色比 / 拟人化防检测轨迹 / OS 级全局热键 `F9`/`F10`）与自包含 `MeoVisionPro`（OpenCV 4.10 + ONNX Runtime DirectML，固定尺寸 YOLO 默认优先 GPU 加速、常规找图与 OCR 走零拷贝共享内存 SHM）。
+  - 支持**三档按需 OCR 路由**：默认 `fast`（本地 PP-OCRv4 mobile 批处理，小框 ~29ms）、复杂小字/艺术字按需 `accurate`（本地 PP-OCRv5 server）、极端语义场景与 Agent 低耗探针按需 `vlm`（OpenAI 兼容本地 Ollama/LM Studio 或云端多模态端点），并通过 `/api/health` 与 `get_ocr_status` 透明汇报满血度与缺失依赖，杜绝静默降级。
 - **原生 AI & MCP 协作生态**：内置完整 MCP 工具链（`build_flow`、`apply_ops`、`validate_flow`、实机看图调试、素材快速收集台与 AI 运行监督看门狗）。
 - **开箱即用与自动更新**：内置差量自动更新与自定义国内加速镜像配置，后续小版本升级只需下载几 MB。
 
@@ -51,6 +53,8 @@
   大多数 3D 游戏以管理员权限启动，受 Windows UIPI 隔离限制，普通权限软件无法向其发送输入。请在系统托盘右键或 **「设置 → 更新与关于」** 点击 **「以管理员身份重启」**。
 - **国内检查/下载更新比较慢怎么办？**  
   在 **「设置 → 更新与关于」** 中可填写自定义的更新镜像源地址（如 Cloudflare Worker / 反向代理镜像），保存后即可加速更新。
+- **如何启用高精度本地 ONNX OCR（PP-OCRv4 / PP-OCRv5）？**  
+  默认未放模型时会自动回退到 Windows 内置 WinRT OCR。将 RapidOCR / PaddleOCR 导出的 `ch_PP-OCRv4_det_infer.onnx`、`ch_PP-OCRv4_rec_infer.onnx`、`ppocr_keys_v1.txt` 放入 `native/ocr-models/` 即自动激活 `fast` 档；将 PP-OCRv5 权重与字典放入 `native/ocr-models/accurate/` 即自动激活 `accurate` 高精度档（无需重启，可通过 `get_ocr_status` 查看 `readiness` 状态）。
 - **我的任务流和配置保存在哪里？**  
   安装版的数据独立保存在 `%APPDATA%\妙妙助手\data`（可在软件顶部菜单 **「文件 → 打开数据目录」** 一键直达），卸载或更新软件均不会丢失个人数据。
 

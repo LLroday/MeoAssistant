@@ -13,8 +13,9 @@
    - 先用 `get_engine_guide`、`search_sdk`、`list_recipes`、`list_node_types` 查清精确的 `meo.*` API 签名与节点属性，**严禁凭空编造 API 名称或参数**。
    - 用 `build_flow` / `create_script_flow` / `apply_ops` 创建或更新流程，务必填写 `reference_width` / `reference_height`（如 `1920` / `1080`）以支持跨分辨率与子会话。
    - 每次修改后调用 `validate_flow` 清零全部 error。
-3. **证据驱动与实机看图验收**：
-   - 不要仅凭一张静态截图猜测按键或机制：优先通过 `explore_action`、`probe_action_effect`、`inspect_screen_region`、`start_demo_recording` 与用户确认核实真实规则。
+3. **证据驱动、满血度先验核查与实机看图验收**：
+   - **排障先验满血度**：遇到 OCR 认错、找图慢或帧率异常时，先查 `get_ai_status` / `get_ocr_status` 的 `readiness`（确认未因缺模型/依赖静默降级为 WinRT 或 C# 基础通道），禁止在降级通道上盲目堆砌复杂胶水脚本。
+   - 不要仅凭一张静态截图猜测按键或机制：优先通过 `explore_action`、`probe_action_effect`、`inspect_screen_region`（可按需传 `ocr_profile: "accurate" | "vlm"` 低耗提纯文本）、`start_demo_recording` 与用户确认核实真实规则。
    - 实机调试时使用 `start_live_debug` + `run_flow` + `watch_run(include_screenshot=true)` 亲眼核验画面；若 15–20 秒未进入预期画面应立即止损排查，禁止盲等或无脑 `else { 按 ESC }`。
    - 若确实遇到引擎当前不支持的底层能力，在回复中如实告知用户当前能力边界即可（可选建议用户向仓库提交 Issue）。
 
@@ -28,7 +29,8 @@
    - [docs/dev/ARCHITECTURE.md](docs/dev/ARCHITECTURE.md)（通用引擎五问门禁、感知/策略/执行分层、无暗特性铁律）
    - [docs/dev/DESIGN_PRINCIPLES.md](docs/dev/DESIGN_PRINCIPLES.md)（工程准则与反模式手册）
    - [CONTRIBUTING.md](CONTRIBUTING.md)（开源贡献与提交流程）
-2. **三条不可违背的引擎红线**：
+2. **四条不可违背的引擎红线**：
    - **零游戏特化污染**：`src/` 与 `tools/` 必须保持 100% 通用桌面自动化定位，严禁出现任何特定游戏名称、专有术语或单游戏硬编码（由 `tests/architecture-purity.test.mjs` 自动守门）。
    - **单源同步暴露（No Dark Features）**：任何新增/变更的 `meo.*` SDK、节点或设置，必须同步更新 `src/shared/sdk-registry.js`、MCP Schema（`src/backend/tools/*`）、节点 `help` 说明与 `src/shared/validation.js` 校验规则。
+   - **零静默降级黑箱 & 加速实测门禁**：所有带“高性能内核 + 基础回退”的引擎能力必须在 `/api/health` / 状态接口中显式披露 `effective_backend`、`readiness.status`（`full_power` / `degraded`）与缺失项修复提示，严禁用笼统 `ready: true` 掩盖降级；任何 GPU/DirectML/批处理/SHM 加速切换必须先跑真实样本 A/B 实测再定默认路由。
    - **测试与校验门禁**：提交前必须运行 `npm test` 全部通过；若修改了原生/打包逻辑，需同步跑 `npm run dist:verify`。

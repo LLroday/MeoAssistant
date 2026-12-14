@@ -86,6 +86,7 @@ HANDLERS['input.click_until'] = async (ctx, node, p, inputs) => {
     verifyValue: p.verifyValue,
     verifyMode: p.verifyMode,
     threshold: p.threshold,
+    maxDelta: p.maxDelta,
     tolerance: p.tolerance,
   };
   const maxAttempts = Math.max(1, integer(p.maxAttempts, 5));
@@ -202,6 +203,7 @@ HANDLERS['input.drag_until'] = async (ctx, node, p, inputs) => {
     verifyValue: p.verifyValue,
     verifyMode: p.verifyMode,
     threshold: p.threshold,
+    maxDelta: p.maxDelta,
     tolerance: p.tolerance,
   };
   const maxAttempts = Math.max(1, integer(p.maxAttempts, 5));

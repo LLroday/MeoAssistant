@@ -613,14 +613,40 @@ const SDK_CATALOG = [
     name: 'meo.ocr',
     category: 'vision_ocr',
     signature: 'await meo.ocr(region = "", opts = {})',
-    summary: '读取指定区域的全部 OCR 文本行及坐标框。',
+    summary: '读取指定区域的全部 OCR 文本行及坐标框，支持三档按需路由（GAP-94）：默认 fast（v4 高速）/ accurate（v5 高精度抗小字与艺术字）/ vlm（开源多模态大模型低频语义理解）。',
     params: [
       { name: 'region', type: 'string', desc: '"x,y,w,h" 识别区域' },
-      { name: 'opts', type: '{ scale?: number, lang?: string, preprocess?: string, captureId?: number, fresh?: boolean }', desc: 'scale 推荐 2~3；传 captureId 可复用同一帧' },
+      { name: 'opts', type: '{ scale?: number, pad?: number, lang?: string, preprocess?: string, profile?: "auto"|"fast"|"accurate"|"vlm", prompt?: string, strictProfile?: boolean, captureId?: number, fresh?: boolean }', desc: 'scale 推荐 2~3；profile 默认 fast，复杂中文/艺术字阶段可传 "accurate"，疑难语义页可传 "vlm" 并配 prompt' },
     ],
     returns: 'Promise<Array<{ text, x, y, left, top, width, height, score }> & { ok, lines, text }>',
-    example: 'const res = await meo.ocr("400,120,600,300", { scale: 2 });',
-    tags: ['ocr', '文字识别', '读文本'],
+    example: 'const res = await meo.ocr("400,120,600,300", { scale: 2, profile: "accurate" });',
+    tags: ['ocr', '文字识别', '读文本', 'v4', 'v5', 'vlm', 'ocrProfile'],
+  },
+  {
+    name: 'meo.withOcrProfile',
+    category: 'vision_ocr',
+    signature: 'await meo.withOcrProfile(profile, fn)',
+    summary: '在异步作用域内临时切换 OCR 档位（GAP-94：如某复杂中文界面阶段统一切换为 "accurate" PP-OCRv5），跳出作用域或抛错时自动恢复默认 fast 档。',
+    params: [
+      { name: 'profile', type: '"auto" | "fast" | "accurate" | "vlm"', desc: '目标 OCR 档位（复杂阶段用 "accurate"，高频常规保持 "fast"）' },
+      { name: 'fn', type: '() => Promise<T>', desc: '需要以该档位执行的异步阶段逻辑' },
+    ],
+    returns: 'Promise<T>',
+    example: 'const title = await meo.withOcrProfile("accurate", async () => {\n  const hit = await meo.findText("建筑管理");\n  return hit.text;\n});',
+    tags: ['ocr', 'withOcrProfile', 'v5', 'accurate', '作用域'],
+  },
+  {
+    name: 'meo.vision.readText',
+    category: 'vision_ocr',
+    signature: 'await meo.vision.readText(region = "", opts = {})',
+    summary: '按指定档位（fast / accurate / vlm）读取区域文本，支持为 vlm 传入自定义结构化提取提示词 prompt（GAP-94）。',
+    params: [
+      { name: 'region', type: 'string', desc: '"x,y,w,h" 区域，留空识别全屏' },
+      { name: 'opts', type: '{ profile?: "auto"|"fast"|"accurate"|"vlm", prompt?: string, strictProfile?: boolean, scale?: number, pad?: number, preprocess?: string, fresh?: boolean }', desc: '复杂艺术字/小字传 profile: "accurate"；疑难弹窗低频语义提取传 profile: "vlm" + prompt' },
+    ],
+    returns: 'Promise<{ ok, text, lines, profile }>',
+    example: 'const res = await meo.vision.readText("100,80,800,400", { profile: "accurate" });\nmeo.log(res.text);',
+    tags: ['readText', 'ocr', 'vlm', 'accurate', '语义识别'],
   },
   {
     name: 'meo.ocrBatch',
@@ -639,14 +665,26 @@ const SDK_CATALOG = [
     name: 'meo.vision.readNumber',
     category: 'vision_ocr',
     signature: 'await meo.vision.readNumber(region, opts = {})',
-    summary: '增强型数值读取（GAP-68 自动纠错 O/D->0、I/l/|->1、S->5、B->8 混淆，默认忽略左侧圆形图标误读出的独立 "0"，支持范围约束与自动对比度预处理重试）。',
+    summary: '增强型抗截断数值读取（GAP-68 / GAP-90：扩展数字形近纠错 O/D/Q->0、I/l/|/!->1、Z->2、S/$->5、G->6、T->7、B/&/g->8；小框自动留白 pad=16 防暗边框截断；支持同帧多 ROI 兜底 fallbackRegions、预期参考值与合理变动窗 expected/maxDelta、模糊校准 fuzzyExpected 及图标孤立零过滤）。',
     params: [
-      { name: 'region', type: 'string', desc: '"x,y,w,h" 数字所在窄区域' },
-      { name: 'opts', type: '{ scale?: number, preprocess?: "auto"|"none"|"invert_contrast", pattern?: string, min?: number, max?: number, ignoreLeadingZeroIcon?: boolean, minX?: number, preferLast?: boolean, defaultValue?: number }', desc: 'ignoreLeadingZeroIcon 默认 true（自动过滤 "0 27" 中的图标噪声 "0"）' },
+      { name: 'region', type: 'string', desc: '"x,y,w,h" 数字所在窄区域（优先不含外框暗边的洁净内区）' },
+      { name: 'opts', type: '{ scale?: number, pad?: number, preprocess?: "auto"|"none"|"invert_contrast", pattern?: string, min?: number, max?: number, expected?: number, maxDelta?: number, fuzzyExpected?: boolean, fallbackRegions?: string[], preferLongest?: boolean, ignoreLeadingZeroIcon?: boolean, minX?: number, preferLast?: boolean, defaultValue?: number }', desc: '小框(w<=160,h<=60)未传 pad 时自动留白 16px；传 expected+maxDelta 可自动过滤 838->83 类截断误读并触发同帧 fallbackRegions/反色重试' },
     ],
     returns: 'Promise<number | null>',
-    example: 'const count = await meo.vision.readNumber("1420,40,180,45", { scale: 3, preprocess: "auto", min: 0, max: 9999, defaultValue: 0 });',
-    tags: ['readNumber', '读数字', 'ocr', '数量', '防图标噪声'],
+    example: 'const balance = await meo.vision.readNumber("1104,95,77,20", { scale: 3, fallbackRegions: ["1098,86,98,42"], expected: lastVal, maxDelta: 12, fuzzyExpected: true });',
+    tags: ['readNumber', '读数字', 'ocr', '数量', '防图标噪声', '防截断', 'maxDelta'],
+  },
+  {
+    name: 'meo.vision.countSlots',
+    category: 'vision_fast',
+    signature: 'await meo.vision.countSlots({ region, count, color|hsv, direction?, tolerance?, minRatio?, insetRatio?, mode?, retries?, retryDelaySec? })',
+    summary: '单帧分段槽位/刻度格计数原语（GAP-91）：自动将水平或垂直进度格区域等分为 N 格并按 insetRatio 内缩中心采样核心区（抗格间边框与 ±12px DPI 偏移），通过单次原生 scan 批处理在 1 帧 1 次 IPC 内完成全部 N 格激活计数（<2ms），支持连续计数（抗后段粒子飞溅）与总激活计数及过渡帧自动重试。',
+    params: [
+      { name: 'opts', type: '{ region: string, count: number, color?: string, hsv?: { hsvSpace?, hMin, hMax, sMin, sMax, vMin, vMax }, direction?: "horizontal"|"vertical", tolerance?: number, minRatio?: number, insetRatio?: number, crossInsetRatio?: number, mode?: "contiguous"|"total", retries?: number, retryDelaySec?: number, requireAtLeast?: number }', desc: 'region 覆盖完整 N 格范围；color 与 hsv 二选一；mode="contiguous" 从首格起连续计数免疫后段杂色干扰' },
+    ],
+    returns: 'Promise<{ ok, count, totalActive, contiguousActive, activeIndices, ratios, regions, attempts }>',
+    example: 'const bar = await meo.vision.countSlots({ region: "738,636,405,32", count: 10, color: "#ffbe0a", tolerance: 42, minRatio: 0.18, mode: "contiguous", retries: 2 });\nmeo.log(`当前激活格数: ${bar.count}/10`);',
+    tags: ['countSlots', '分段进度条', '槽位计数', '格数', 'scan', '色比'],
   },
   {
     name: 'meo.readRatio / meo.vision.readRatio',
@@ -1357,7 +1395,7 @@ const VALID_MEO_ROOT_PROPS = new Set([
   'releaseAllKeys', 'requestReview', 'resizeWindow', 'rt', 'runId', 'runLoop',
   'runProgram', 'runSubflow', 'saveCapture', 'scan', 'scheduleRun', 'scroll',
   'session', 'setBgFallback', 'setClipboard', 'setInputMode', 'setVar', 'sidecar',
-  'sleep', 'solver', 'typeText', 'ui', 'vars', 'vision', 'window', 'withSession', 'writeDataFile',
+  'sleep', 'solver', 'typeText', 'ui', 'vars', 'vision', 'window', 'withOcrProfile', 'withSession', 'writeDataFile',
 ]);
 
 const VALID_MEO_SUB_PROPS = {
@@ -1377,10 +1415,10 @@ const VALID_MEO_SUB_PROPS = {
   solver: new Set(['anneal', 'beamSearch', 'optimizePolyomino', 'rankCandidates']),
   ui: new Set(['clickUntilChanged', 'createGridBoard', 'inspectSelectableCards', 'panAndFind', 'reachState', 'runStateMachine', 'scanPaginatedList', 'selectNearestMapPin']),
   vision: new Set([
-    'createMapTracker', 'createOutlierFilter', 'detectCardStrip', 'detectSlotOccupancy',
+    'countSlots', 'createMapTracker', 'createOutlierFilter', 'detectCardStrip', 'detectSlotOccupancy',
     'estimateGroundHeight', 'findEmptyRegion', 'findIconVerified', 'findRingVerifiedBlob',
     'flashSpikeReset', 'forwardProbe', 'forwardProbeReset', 'hsvRatio',
-    'measureBar', 'measureRadial', 'ocrBatch', 'readNumber', 'readRatio',
+    'measureBar', 'measureRadial', 'ocrBatch', 'readNumber', 'readRatio', 'readText',
     'roiDiffReset', 'status', 'verticalMotionProbe',
   ]),
   window: new Set([

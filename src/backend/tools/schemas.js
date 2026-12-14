@@ -233,7 +233,7 @@ const TOOL_SCHEMAS = [
     options: { type: 'object', description: '本次运行覆写的运行策略键值对' },
     params: { type: 'object', description: '本次运行覆写的流程参数键值对' },
   }, ['flow_id']),
-  schema('watch_run', '【实机盯屏核心原语】阻塞观测正在运行的任务流，像坐在电脑前一样实时盯屏：一旦任务完成、报错、单节点卡死超阈值（自动暂停冻结现场）或到达观测时间片，立即返回高清实时截图、可选 OCR 文字、最近执行轨迹、变量与日志。', {
+  schema('watch_run', '【实机盯屏核心原语】阻塞观测正在运行的任务流，像坐在电脑前一样实时盯屏：一旦任务完成、报错、单节点卡死超阈值（自动暂停冻结现场）或到达观测时间片，立即返回高清实时截图、可选 OCR 文字、最近执行轨迹、变量、独立日志窗口（recent_logs）与关键告警/成功里程碑（key_logs）。', {
     run_id: { type: 'string', description: '运行 ID（留空盯当前活跃运行）' },
     timeout_sec: { type: 'number', description: '单次最长观测等待秒数（默认 25，范围 1~120）；超时后返回 checkpoint 画面供你决定继续盯或介入' },
     stall_seconds: { type: 'number', description: '单节点/无进展卡死判定秒数（默认 15，0=关闭）；触发时自动暂停冻结现场并截图' },
@@ -293,7 +293,7 @@ const TOOL_SCHEMAS = [
     criteria_checks: { type: 'array', description: '可选：对照 flow.spec.acceptance_criteria 的逐条核验结果 [{ criterion, passed, evidence }]' },
     perf_comparison: { type: 'object', description: '可选：优化前后实机耗时对比 { baseline_elapsed_ms, final_elapsed_ms, speedup_pct, note }' },
   }, ['session_id', 'status', 'summary']),
-  schema('get_run', '查询当前并行运行列表及指定 run_id 的运行状态、变量、统计与最近日志。', {
+  schema('get_run', '查询当前并行运行列表及指定 run_id 的运行状态、变量、节点统计（含末次错误 last_error）、独立日志环形窗口（recent_logs）与关键告警/成功里程碑（key_logs，不被高频节点流转事件淹没）。', {
     run_id: { type: 'string', description: '运行 ID（留空查询最近一次运行）' },
   }),
   schema('get_run_perf', '获取指定运行的实机性能与耗时剖析报告（Top 慢节点、固定延时占比、视觉/OCR 占比、失败/超时重试热点、平均截屏耗时与自动提速建议），用于性能审查与专项提速优化。', {
@@ -364,7 +364,10 @@ const TOOL_SCHEMAS = [
     y: { type: 'number', description: '可选：单点采样客户区 Y 坐标' },
     color: { type: 'string', description: '可选：测试色比的目标颜色 "#RRGGBB"' },
     tolerance: { type: 'number', description: '色比容差（默认 30）' },
-    include_ocr: { type: 'boolean', description: '当传入 region 时是否同时执行区域 OCR 实测（默认 true）' },
+    include_ocr: { type: 'boolean', description: '当传入 region（或指定 ocr_profile）时是否同时执行区域/全图 OCR 实测（默认 true）' },
+    ocr_profile: { type: 'string', description: '按需 OCR 档位：auto/fast（默认高速 v4）、accurate（高精度 v5 抗小字/艺术字/繁简）、vlm（本地开源多模态大模型低耗语义理解）' },
+    vlm_prompt: { type: 'string', description: '可选：当 ocr_profile="vlm" 时的自定义结构化提取提示词' },
+    strict_profile: { type: 'boolean', description: '可选：true 时若目标档位模型未就绪直接 Fail-Loud 报错而不降级' },
     scale: { type: 'number', description: '区域 OCR 放大倍数（默认 2）' },
     image_base64: { type: 'string', description: '可选：直接传入已有截图的 base64，免去重复截屏即可实测取色/色比/OCR' },
   }),
@@ -480,7 +483,10 @@ const TOOL_SCHEMAS = [
     hwnd: { type: 'number', description: '可选：窗口句柄精确指定' },
     exact_title: { type: 'boolean', description: '是否按去尾空格精确标题匹配' },
     allow_ide_windows: { type: 'boolean', description: '是否允许截取 IDE/自身宿主窗口（默认 false）' },
-    include_image: { type: 'boolean', description: '是否返回 base64 图片内容' },
+    include_image: { type: 'boolean', description: '是否返回 base64 图片内容（搭配 include_ocr=true 且 include_image=false 可实现零视觉 Token 纯文本低耗理解场景）' },
+    include_ocr: { type: 'boolean', description: '可选：是否同时执行 OCR 并将带客户区坐标的文字清单返回（默认 false）' },
+    ocr_profile: { type: 'string', description: '可选：搭配 include_ocr=true 使用的按需档位：fast（v4 高速）/ accurate（v5 高精度）/ vlm（多模态大模型语义理解）' },
+    vlm_prompt: { type: 'string', description: '可选：当 ocr_profile="vlm" 时的自定义场景提取提示词' },
     grid_overlay: { type: 'boolean', description: '是否在截图上叠加逻辑坐标校准网格线与刻度标签（默认 false）' },
     grid_step: { type: 'number', description: '坐标网格步长（逻辑像素，默认 100）' },
   }),
@@ -493,7 +499,7 @@ const TOOL_SCHEMAS = [
     show_preview: { type: 'boolean', description: '是否显示子会话预览窗口（默认 false）' },
     timeout_sec: { type: 'number', description: '最长等待代理上线秒数（默认 32）' },
   }),
-  schema('get_ocr_status', '查询本地 ONNX OCR 与 Windows WinRT OCR 引擎就绪状态及模型目录。', {}),
+  schema('get_ocr_status', '查询三档按需 OCR 引擎就绪状态：fast（v4 高速）/ accurate（v5 高精度）/ vlm（开源多模态大模型端点）及 WinRT 兜底状态。', {}),
   schema('list_auto_tasks', '列出所有定时自动任务队列及其执行模式、下次触发时间与当前运行状态。', {}),
   schema('create_auto_task', '创建一个「自动任务队列」（可将多个已验收的主/子任务流编排为一条龙顺序队列，配置运行环境 local/child_session/follow_flow、定时触发器、失败重试与收尾通知/关机动作）。', {
     name: { type: 'string', description: '自动任务名称（如 每日日常一条龙）' },

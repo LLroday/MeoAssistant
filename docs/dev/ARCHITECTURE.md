@@ -52,4 +52,5 @@
 1. **Fail-Loud 零静默**：引擎原语、传感器、探针与录帧器遇到拼错配置键、0 帧录制、坐标空间错位或窗口被遮挡时，必须显式报错/暂停，严禁静默跳过空跑。
 2. **复用成熟内核，不重复造轮子**：已有实机验证稳固的控制与感知内核（如 `RouteFollower`、统一坐标映射、`RealtimeController`）应抽离复用，避免在子模块里重写降级控制循环。
 3. **离线量化验证优先**：新增视觉/朝向/状态锚点算法优先在离线真实正负样本上验证精度与误报率后再做实机集成。
-4. **持续沉淀文档**：非显而易见的根因定位与通用工程反模式及时沉淀至 `docs/dev/DESIGN_PRINCIPLES.md`，通用能力演进记录至 `docs/dev/ENGINE_GAPS.md`。
+4. **满血度先验核查与零静默降级遥测**：带可选高性能内核与基础回退通道的能力（ONNX OCR / OpenCV Pro / DirectML GPU / SHM / DXGI）必须在 `/api/health` 与状态接口中显式披露 `effective_backend`、`readiness.status`（`full_power` / `degraded`）及缺失项修复提示，严禁用笼统 `ready: true` 掩盖降级；任何 GPU/批处理加速策略必须经真实样本 A/B 基准验证后再确定默认路由。
+5. **持续沉淀文档**：非显而易见的根因定位与通用工程反模式及时沉淀至 `docs/dev/DESIGN_PRINCIPLES.md`，通用能力演进记录至 `docs/dev/ENGINE_GAPS.md`。

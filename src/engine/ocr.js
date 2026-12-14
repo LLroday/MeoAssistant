@@ -6,34 +6,110 @@ const path = require('node:path');
 const { execFile, spawn } = require('node:child_process');
 const visionBackend = require('./vision-backend');
 
-let onnxProbeCache = { key: '', at: 0, status: null };
+const VALID_OCR_PROFILES = Object.freeze(['auto', 'fast', 'accurate', 'vlm']);
+const DEFAULT_VLM_OCR_PROMPT = 'Extract all visible UI text, labels, numbers, and button captions in reading order. Return one text line per line without extra commentary or markdown fences.';
+
+const onnxProbeCache = new Map();
 const ONNX_PROBE_TTL_MS = 15000;
+
+function normalizeOcrProfile(raw, { strict = false } = {}) {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (!s || s === 'inherit' || s === 'default') return 'auto';
+  if (VALID_OCR_PROFILES.includes(s)) return s;
+  if (strict) {
+    throw new Error(`无效的 OCR 档位 profile="${raw}"，仅支持：${VALID_OCR_PROFILES.join(' / ')}`);
+  }
+  return 'auto';
+}
+
+function resolveNativeOcrRoot() {
+  if (process.env.MEO_NATIVE_DIR) {
+    return path.join(process.env.MEO_NATIVE_DIR, 'ocr-models');
+  }
+  return path.resolve(__dirname, '../../native/ocr-models');
+}
+
+function resolveOcrProfileDir(profile = 'fast', { modelDir = '', accurateModelDir = '' } = {}) {
+  const p = normalizeOcrProfile(profile);
+  const root = resolveNativeOcrRoot();
+  if (p === 'accurate') {
+    const explicit = String(accurateModelDir || '').trim();
+    if (explicit) return explicit;
+    const candidates = [
+      path.join(root, 'accurate'),
+      path.resolve(root, '../visionpro/ocr-models/accurate'),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return candidates[0];
+  }
+  const explicitFast = String(modelDir || '').trim();
+  if (explicitFast) return explicitFast;
+  const subFast = path.join(root, 'fast');
+  if (fs.existsSync(subFast)) return subFast;
+  return '';
+}
+
+function isVlmConfigured(vlm) {
+  if (!vlm || typeof vlm !== 'object') return false;
+  return Boolean(vlm.enabled && String(vlm.base_url || '').trim() && String(vlm.model || '').trim());
+}
 
 async function probeOnnxOcr(modelDir = '', visionProPath = '', force = false) {
   const key = `${String(modelDir || '')}|${String(visionProPath || '')}`;
   const now = Date.now();
-  if (!force && onnxProbeCache.status && onnxProbeCache.key === key && (now - onnxProbeCache.at) < ONNX_PROBE_TTL_MS) {
-    return onnxProbeCache.status;
+  const cached = onnxProbeCache.get(key);
+  if (!force && cached && (now - cached.at) < ONNX_PROBE_TTL_MS) {
+    return cached.status;
   }
   const status = await visionBackend.ocrOnnxStatus(modelDir, { customPath: visionProPath });
-  onnxProbeCache = { key, at: now, status };
+  onnxProbeCache.set(key, { at: now, status });
   return status;
 }
 
-async function getOcrStatus({ backend = 'auto', modelDir = '', visionProPath = '', force = false } = {}) {
+async function getOcrStatus({
+  backend = 'auto',
+  modelDir = '',
+  accurateModelDir = '',
+  visionProPath = '',
+  vlm = null,
+  force = false,
+} = {}) {
   const mode = ['auto', 'onnx', 'winrt'].includes(String(backend || '').toLowerCase())
     ? String(backend).toLowerCase()
     : 'auto';
   const winrtReady = ocrAvailable();
-  const onnx = await probeOnnxOcr(modelDir, visionProPath, force);
+  const fastDir = resolveOcrProfileDir('fast', { modelDir, accurateModelDir });
+  const accDir = resolveOcrProfileDir('accurate', { modelDir, accurateModelDir });
+  const [onnxFast, onnxAccurate] = await Promise.all([
+    probeOnnxOcr(fastDir, visionProPath, force),
+    accDir && fs.existsSync(accDir)
+      ? probeOnnxOcr(accDir, visionProPath, force)
+      : Promise.resolve({
+        available: Boolean(onnxFastReadyHint()),
+        ok: true,
+        engine: 'onnx',
+        ready: false,
+        hasDet: false,
+        modelDir: accDir,
+        detPath: '',
+        recPath: '',
+        clsPath: '',
+        dictPath: '',
+        missing: ['det.onnx', 'rec.onnx', 'keys.txt'],
+      }),
+  ]);
+  function onnxFastReadyHint() { return true; }
   let effective = 'winrt';
   if (mode === 'onnx') {
-    effective = onnx.ready ? 'onnx' : 'unavailable';
+    effective = onnxFast.ready ? 'onnx' : 'unavailable';
   } else if (mode === 'auto') {
-    effective = onnx.ready ? 'onnx' : (winrtReady ? 'winrt' : 'unavailable');
+    effective = onnxFast.ready ? 'onnx' : (winrtReady ? 'winrt' : 'unavailable');
   } else {
     effective = winrtReady ? 'winrt' : 'unavailable';
   }
+  const vlmReady = isVlmConfigured(vlm);
   return {
     ok: effective !== 'unavailable',
     mode,
@@ -41,10 +117,30 @@ async function getOcrStatus({ backend = 'auto', modelDir = '', visionProPath = '
     engine: effective === 'onnx'
       ? '本地 ONNX OCR（PP-OCR / VisionPro）'
       : (effective === 'winrt' ? 'Windows WinRT 本地 OCR（中英文）' : 'OCR 不可用'),
-    onnx,
+    onnx: onnxFast,
     winrt: {
       ready: winrtReady,
       engine: 'Windows.Media.Ocr (WinRT)',
+    },
+    profiles: {
+      fast: {
+        ready: Boolean(onnxFast.ready),
+        engine: onnxFast.ready ? 'onnx' : (winrtReady ? 'winrt' : 'unavailable'),
+        modelDir: onnxFast.modelDir || fastDir || resolveNativeOcrRoot(),
+        missing: onnxFast.missing || [],
+      },
+      accurate: {
+        ready: Boolean(onnxAccurate.ready),
+        engine: onnxAccurate.ready ? 'onnx' : 'unavailable',
+        modelDir: onnxAccurate.modelDir || accDir,
+        missing: onnxAccurate.missing || [],
+      },
+      vlm: {
+        ready: vlmReady,
+        enabled: Boolean(vlm?.enabled),
+        base_url: String(vlm?.base_url || ''),
+        model: String(vlm?.model || ''),
+      },
     },
   };
 }
@@ -190,6 +286,206 @@ function formatLines(rawLines, offsetX = 0, offsetY = 0, scale = 1, pad = 0) {
   return lines;
 }
 
+async function ocrVlmFile(filePath, vlmCfg, opts = {}) {
+  const cfg = vlmCfg && typeof vlmCfg === 'object' ? vlmCfg : {};
+  if (!isVlmConfigured(cfg)) {
+    return {
+      ok: false,
+      error: 'VLM 视觉大模型 OCR 未启用或未配置 base_url/model（请在设置 -> ocr_vlm 中启用并填入本地 Ollama/LM Studio 或 OpenAI 兼容端点）',
+      backend: 'vlm',
+      requested_profile: 'vlm',
+      actual_profile: 'unavailable',
+    };
+  }
+  const fetchFn = typeof opts.fetchFn === 'function' ? opts.fetchFn : globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    return { ok: false, error: '当前运行环境不支持 fetch，无法调用 VLM OCR 端点', backend: 'vlm', requested_profile: 'vlm', actual_profile: 'unavailable' };
+  }
+  const buf = fs.readFileSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : 'image/png';
+  const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+  const baseUrl = String(cfg.base_url || '').trim().replace(/\/+$/, '');
+  const endpoint = /\/chat\/completions$/i.test(baseUrl) ? baseUrl : `${baseUrl}/chat/completions`;
+  const prompt = String(opts.prompt || cfg.prompt || DEFAULT_VLM_OCR_PROMPT).trim();
+  const timeoutMs = Math.max(2000, Math.min(180000, Number(opts.timeoutMs || cfg.timeout_ms || 30000)));
+  const maxTokens = Math.max(64, Math.min(8192, Math.trunc(Number(opts.maxTokens || cfg.max_tokens || 1024))));
+  const headers = { 'Content-Type': 'application/json' };
+  if (cfg.api_key) headers.Authorization = `Bearer ${String(cfg.api_key).trim()}`;
+
+  const startedAt = Date.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetchFn(endpoint, {
+      method: 'POST',
+      headers,
+      signal: ctrl.signal,
+      body: JSON.stringify({
+        model: String(cfg.model).trim(),
+        temperature: 0,
+        max_tokens: maxTokens,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: prompt },
+              { type: 'image_url', image_url: { url: dataUrl } },
+            ],
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      const bodyTxt = await res.text().catch(() => '');
+      return {
+        ok: false,
+        error: `VLM OCR 请求失败（HTTP ${res.status}）：${bodyTxt.slice(0, 240)}`,
+        backend: 'vlm',
+        requested_profile: 'vlm',
+        actual_profile: 'unavailable',
+      };
+    }
+    const json = await res.json();
+    const rawContent = json?.choices?.[0]?.message?.content;
+    const text = Array.isArray(rawContent)
+      ? rawContent.map((p) => (typeof p === 'string' ? p : (p?.text || ''))).join('\n')
+      : String(rawContent || '');
+    const cleaned = text.replace(/^```[\w-]*\r?\n?/g, '').replace(/\r?\n?```$/g, '').trim();
+    const rawLines = cleaned.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const ox = Number(opts.offsetX) || 0;
+    const oy = Number(opts.offsetY) || 0;
+    const lines = rawLines.map((lineText, idx) => ({
+      text: lineText,
+      score: 1,
+      x: ox,
+      y: oy + idx * 20,
+      left: ox,
+      top: oy + idx * 20,
+      width: 0,
+      height: 0,
+    }));
+    return {
+      ok: true,
+      lines,
+      vlm_text: cleaned,
+      lang: 'vlm',
+      model: String(cfg.model).trim(),
+      backend: 'vlm',
+      requested_profile: 'vlm',
+      actual_profile: 'vlm',
+      elapsed_ms: Date.now() - startedAt,
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      error: `VLM OCR 调用异常（${e?.name === 'AbortError' ? `${timeoutMs}ms 超时` : (e?.message || String(e))}）`,
+      backend: 'vlm',
+      requested_profile: 'vlm',
+      actual_profile: 'unavailable',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function ocrShm(shmName, opts = {}) {
+  const {
+    offsetX = 0,
+    offsetY = 0,
+    scale = 1,
+    pad = 0,
+    lang = '',
+    backend = 'auto',
+    profile = 'auto',
+    strictProfile = false,
+    modelDir = '',
+    accurateModelDir = '',
+    visionProPath = '',
+    preprocess = '',
+    invert = false,
+    contrast = 0,
+    singleLine = false,
+  } = opts || {};
+  const mode = ['auto', 'onnx', 'winrt'].includes(String(backend || '').toLowerCase())
+    ? String(backend).toLowerCase()
+    : 'auto';
+  if (mode === 'winrt') return { ok: false, skipped: true, reason: 'winrt_mode' };
+  let reqProfile;
+  try {
+    reqProfile = normalizeOcrProfile(profile, { strict: true });
+  } catch (e) {
+    return { ok: false, error: e.message, requested_profile: String(profile || ''), actual_profile: 'unavailable' };
+  }
+  if (reqProfile === 'vlm') return { ok: false, skipped: true, reason: 'vlm_profile' };
+
+  const effScale = Number(scale) > 1 ? Number(scale) : 1;
+  const effPad = Math.max(0, Math.trunc(Number(pad) || 0));
+  const rpcBase = {
+    shmName: String(shmName || ''),
+    scale: effScale,
+    pad: effPad,
+    preprocess: String(preprocess || ''),
+    invert: Boolean(invert),
+    contrast: Number(contrast) || 0,
+    singleLine: Boolean(singleLine),
+  };
+
+  let fallbackReason = '';
+  if (reqProfile === 'accurate') {
+    const accDir = resolveOcrProfileDir('accurate', { modelDir, accurateModelDir });
+    const accSt = accDir && fs.existsSync(accDir) ? await probeOnnxOcr(accDir, visionProPath, false) : null;
+    if (accSt && accSt.ready) {
+      const onnxRes = await visionBackend.ocrOnnx({ ...rpcBase, modelDir: accDir }, { customPath: visionProPath });
+      if (onnxRes && onnxRes.ok) {
+        return {
+          ok: true,
+          lines: formatLines(onnxRes.lines, offsetX, offsetY, effScale, effPad),
+          lang: lang || 'zh-en',
+          width: onnxRes.width || 0,
+          height: onnxRes.height || 0,
+          backend: 'onnx',
+          provider: onnxRes.provider || 'CPU',
+          shmUsed: Boolean(onnxRes.shmUsed),
+          requested_profile: 'accurate',
+          actual_profile: 'accurate',
+          elapsed_ms: onnxRes.elapsedMs || 0,
+        };
+      }
+      fallbackReason = onnxRes?.error || 'accurate SHM ONNX OCR 执行失败';
+    } else {
+      fallbackReason = `高精度档位模型未就绪（目录：${accDir}）`;
+    }
+    if (strictProfile) {
+      return { ok: false, error: fallbackReason, backend: 'onnx', requested_profile: 'accurate', actual_profile: 'unavailable' };
+    }
+  }
+
+  const fastDir = resolveOcrProfileDir('fast', { modelDir, accurateModelDir });
+  const fastSt = await probeOnnxOcr(fastDir, visionProPath, false);
+  if (fastSt && fastSt.ready) {
+    const onnxRes = await visionBackend.ocrOnnx({ ...rpcBase, modelDir: fastDir || '' }, { customPath: visionProPath });
+    if (onnxRes && onnxRes.ok) {
+      return {
+        ok: true,
+        lines: formatLines(onnxRes.lines, offsetX, offsetY, effScale, effPad),
+        lang: lang || 'zh-en',
+        width: onnxRes.width || 0,
+        height: onnxRes.height || 0,
+        backend: 'onnx',
+        provider: onnxRes.provider || 'CPU',
+        shmUsed: Boolean(onnxRes.shmUsed),
+        requested_profile: reqProfile,
+        actual_profile: 'fast',
+        ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
+        elapsed_ms: onnxRes.elapsedMs || 0,
+      };
+    }
+    return { ok: false, error: onnxRes?.error || 'SHM ONNX OCR 识别失败', backend: 'onnx', requested_profile: reqProfile, actual_profile: 'unavailable' };
+  }
+  return { ok: false, skipped: true, reason: 'onnx_not_ready', fallback_reason: fallbackReason };
+}
+
 async function ocrFile(filePath, opts = {}) {
   const {
     offsetX = 0,
@@ -199,23 +495,44 @@ async function ocrFile(filePath, opts = {}) {
     lang = '',
     keepFile = true,
     backend = 'auto',
+    profile = 'auto',
+    strictProfile = false,
     modelDir = '',
+    accurateModelDir = '',
     visionProPath = '',
+    vlm = null,
+    prompt = '',
+    fetchFn = null,
     singleLine = false,
   } = opts || {};
   const absPath = path.resolve(String(filePath || ''));
   const mode = ['auto', 'onnx', 'winrt'].includes(String(backend || '').toLowerCase())
     ? String(backend).toLowerCase()
     : 'auto';
+  let reqProfile;
   try {
-    // Try local ONNX OCR via VisionPro when mode is 'onnx' or ('auto' and ONNX models are ready)
-    if (mode === 'onnx' || mode === 'auto') {
-      const onnxSt = await probeOnnxOcr(modelDir, visionProPath, false);
-      if (onnxSt && onnxSt.ready) {
+    reqProfile = normalizeOcrProfile(profile, { strict: true });
+  } catch (e) {
+    if (!keepFile && filePath) { try { fs.unlinkSync(filePath); } catch { /* ignore */ } }
+    return { ok: false, error: e.message, requested_profile: String(profile || ''), actual_profile: 'unavailable' };
+  }
+
+  let fallbackReason = '';
+  try {
+    // Tier 3: VLM multimodal semantic OCR (explicitly requested, Fail-Loud if unconfigured/failed)
+    if (reqProfile === 'vlm') {
+      return await ocrVlmFile(absPath, vlm, { offsetX, offsetY, scale, pad, prompt, fetchFn });
+    }
+
+    // Tier 2: High-accuracy local ONNX OCR (e.g. PP-OCRv5 server/accurate)
+    if (reqProfile === 'accurate') {
+      const accDir = resolveOcrProfileDir('accurate', { modelDir, accurateModelDir });
+      const accSt = accDir && fs.existsSync(accDir) ? await probeOnnxOcr(accDir, visionProPath, false) : null;
+      if (accSt && accSt.ready) {
         try {
           const onnxRes = await visionBackend.ocrOnnx({
             path: absPath,
-            modelDir: modelDir || '',
+            modelDir: accDir,
             singleLine: Boolean(singleLine),
           }, { customPath: visionProPath });
           if (onnxRes && onnxRes.ok) {
@@ -227,29 +544,76 @@ async function ocrFile(filePath, opts = {}) {
               width: onnxRes.width || 0,
               height: onnxRes.height || 0,
               backend: 'onnx',
+              requested_profile: 'accurate',
+              actual_profile: 'accurate',
               elapsed_ms: onnxRes.elapsedMs || 0,
             };
           }
-          if (mode === 'onnx') {
-            return { ok: false, error: onnxRes?.error || 'ONNX OCR 识别失败', backend: 'onnx' };
+          fallbackReason = onnxRes?.error || 'accurate ONNX OCR 执行失败';
+        } catch (e) {
+          fallbackReason = e?.message || 'accurate ONNX OCR 异常';
+        }
+      } else {
+        fallbackReason = `高精度档位模型未就绪（目录：${accDir}）`;
+      }
+      if (strictProfile) {
+        return {
+          ok: false,
+          error: fallbackReason,
+          backend: 'onnx',
+          requested_profile: 'accurate',
+          actual_profile: 'unavailable',
+        };
+      }
+      // Transparently fall through to fast ONNX -> WinRT with explicit fallback_reason
+    }
+
+    // Tier 1: Fast local ONNX OCR (default PP-OCRv4 mobile)
+    if (mode === 'onnx' || mode === 'auto') {
+      const fastDir = resolveOcrProfileDir('fast', { modelDir, accurateModelDir });
+      const onnxSt = await probeOnnxOcr(fastDir, visionProPath, false);
+      if (onnxSt && onnxSt.ready) {
+        try {
+          const onnxRes = await visionBackend.ocrOnnx({
+            path: absPath,
+            modelDir: fastDir || '',
+            singleLine: Boolean(singleLine),
+          }, { customPath: visionProPath });
+          if (onnxRes && onnxRes.ok) {
+            const lines = formatLines(onnxRes.lines, offsetX, offsetY, scale, pad);
+            return {
+              ok: true,
+              lines,
+              lang: lang || 'zh-en',
+              width: onnxRes.width || 0,
+              height: onnxRes.height || 0,
+              backend: 'onnx',
+              requested_profile: reqProfile,
+              actual_profile: 'fast',
+              ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
+              elapsed_ms: onnxRes.elapsedMs || 0,
+            };
+          }
+          if (mode === 'onnx' || (reqProfile === 'fast' && strictProfile)) {
+            return { ok: false, error: onnxRes?.error || 'ONNX OCR 识别失败', backend: 'onnx', requested_profile: reqProfile, actual_profile: 'unavailable' };
           }
         } catch (e) {
-          if (mode === 'onnx') {
-            return { ok: false, error: e?.message || 'ONNX OCR 识别失败', backend: 'onnx' };
+          if (mode === 'onnx' || (reqProfile === 'fast' && strictProfile)) {
+            return { ok: false, error: e?.message || 'ONNX OCR 识别失败', backend: 'onnx', requested_profile: reqProfile, actual_profile: 'unavailable' };
           }
           // In 'auto' mode, fall through seamlessly to WinRT OCR
         }
-      } else if (mode === 'onnx') {
+      } else if (mode === 'onnx' || (reqProfile === 'fast' && strictProfile)) {
         const missing = Array.isArray(onnxSt?.missing) && onnxSt.missing.length
-          ? `（缺少：${onnxSt.missing.join(', ')}；模型目录：${onnxSt.modelDir || 'native/visionpro/models/ocr'}）`
+          ? `（缺少：${onnxSt.missing.join(', ')}；模型目录：${onnxSt.modelDir || 'native/ocr-models'}）`
           : '';
-        return { ok: false, error: `本地 ONNX OCR 模型未就绪${missing}`, backend: 'onnx' };
+        return { ok: false, error: `本地 ONNX OCR 模型未就绪${missing}`, backend: 'onnx', requested_profile: reqProfile, actual_profile: 'unavailable' };
       }
     }
 
     const res = await callServer({ path: absPath, lang: lang || '' });
     if (!res || !res.ok) {
-      return { ok: false, error: res?.error || 'OCR 识别失败', backend: 'winrt' };
+      return { ok: false, error: res?.error || 'OCR 识别失败', backend: 'winrt', requested_profile: reqProfile, actual_profile: 'unavailable' };
     }
     const lines = formatLines(res.lines, offsetX, offsetY, scale, pad);
     return {
@@ -259,6 +623,9 @@ async function ocrFile(filePath, opts = {}) {
       width: res.width || 0,
       height: res.height || 0,
       backend: 'winrt',
+      requested_profile: reqProfile,
+      actual_profile: 'winrt',
+      ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
     };
   } finally {
     if (!keepFile && filePath) {
@@ -439,9 +806,23 @@ function findText(lines, query, mode = 'contains', caseSensitive = false, minSco
   };
 }
 
-function normalizeDigitConfusions(raw) {
+function normalizeDigitConfusions(raw, opts = null) {
   const s = String(raw || '').trim();
   if (!s) return '';
+  const extended = Boolean(opts && opts.extended);
+  if (extended) {
+    return s.replace(/[0-9OoDdQqIl|!ZzSs$GTBb&g,./／\s]+/g, (tok) => {
+      if (!/[0-9/／]/.test(tok) && !/^[OoDdQqIl|!ZzSs$GTBb&g,.\s]{1,8}$/.test(tok)) return tok;
+      return tok
+        .replace(/[OoDdQq]/g, '0')
+        .replace(/[Il|!]/g, '1')
+        .replace(/[Zz]/g, '2')
+        .replace(/[Ss$]/g, '5')
+        .replace(/G/g, '6')
+        .replace(/T/g, '7')
+        .replace(/[Bb&g]/g, '8');
+    });
+  }
   return s.replace(/[0-9OoDdIl|SsBb,./／\s]+/g, (tok) => {
     if (!/[0-9/／]/.test(tok) && !/^[OoDdIl|SsBb,.\s]{1,8}$/.test(tok)) return tok;
     return tok
@@ -452,15 +833,50 @@ function normalizeDigitConfusions(raw) {
   });
 }
 
+function matchFuzzyNumber(rawNum, expectedNum) {
+  if (rawNum === null || rawNum === undefined || expectedNum === null || expectedNum === undefined) return false;
+  const rn = Number(rawNum);
+  const en = Number(expectedNum);
+  if (!Number.isFinite(rn) || !Number.isFinite(en)) return false;
+  if (rn === en) return true;
+  if (Math.abs(en) < 10) return false;
+  const rs = String(Math.round(Math.abs(rn)));
+  const es = String(Math.round(Math.abs(en)));
+  if (rs.length >= 2 && es.includes(rs)) return true;
+  if (rs.length === es.length) {
+    let diff = 0;
+    for (let i = 0; i < rs.length; i += 1) {
+      if (rs[i] !== es[i]) diff += 1;
+    }
+    if (diff <= 1) return true;
+  }
+  return false;
+}
+
+function defaultPadForRegion(regionStr) {
+  const rect = parseRegionRect(regionStr);
+  if (!rect) return 0;
+  return (rect.w <= 160 && rect.h <= 60) ? 16 : 0;
+}
+
 function extractNumber(lines, opts = {}) {
   const pattern = String(opts?.pattern || '[\\d,]+').trim() || '[\\d,]+';
   const hasMin = opts?.minValue !== '' && opts?.minValue !== null && opts?.minValue !== undefined && Number.isFinite(Number(opts.minValue));
   const hasMax = opts?.maxValue !== '' && opts?.maxValue !== null && opts?.maxValue !== undefined && Number.isFinite(Number(opts.maxValue));
-  const minVal = hasMin ? Number(opts.minValue) : -Infinity;
-  const maxVal = hasMax ? Number(opts.maxValue) : Infinity;
+  const hasExpected = opts?.expected !== '' && opts?.expected !== null && opts?.expected !== undefined && Number.isFinite(Number(opts.expected));
+  const hasMaxDelta = opts?.maxDelta !== '' && opts?.maxDelta !== null && opts?.maxDelta !== undefined && Number.isFinite(Number(opts.maxDelta)) && Number(opts.maxDelta) > 0;
+  let minVal = hasMin ? Number(opts.minValue) : -Infinity;
+  let maxVal = hasMax ? Number(opts.maxValue) : Infinity;
+  if (hasExpected && hasMaxDelta) {
+    const exp = Number(opts.expected);
+    const md = Number(opts.maxDelta);
+    minVal = Math.max(minVal, exp - md);
+    maxVal = Math.min(maxVal, exp + md);
+  }
   const ignoreLeadingZeroIcon = opts?.ignoreLeadingZeroIcon !== false;
   const minX = Number.isFinite(Number(opts?.minX)) ? Number(opts.minX) : -Infinity;
   const preferLast = Boolean(opts?.preferLast);
+  const preferLongest = Boolean(opts?.preferLongest);
 
   let re;
   try { re = new RegExp(pattern, 'g'); } catch { re = /[\d,]+/g; }
@@ -471,6 +887,8 @@ function extractNumber(lines, opts = {}) {
   // Collect ordered numeric candidates; if a round icon on the left is misread as a lone "0"
   // followed by a real number (e.g., "0 27" or line[0]="0", line[1]="27"), skip the icon "0".
   const parsedMatches = [];
+  const allCandidates = [];
+  const seenAll = new Set();
   const collectFrom = (str, sourceLine = null) => {
     re.lastIndex = 0;
     let m;
@@ -480,6 +898,10 @@ function extractNumber(lines, opts = {}) {
       if (!cleaned || !/^-?\d+(?:\.\d+)?$/.test(cleaned)) continue;
       const val = Number(cleaned);
       if (!Number.isFinite(val)) continue;
+      if (!seenAll.has(val)) {
+        seenAll.add(val);
+        allCandidates.push(val);
+      }
       if (val < minVal || val > maxVal) continue;
       parsedMatches.push({ value: val, text: matched, isBareZero: cleaned === '0', x: Number(sourceLine?.x ?? 0) });
       if (m.index === re.lastIndex) re.lastIndex += 1;
@@ -490,7 +912,8 @@ function extractNumber(lines, opts = {}) {
     const t = String(ln.text || '').trim();
     if (!t) continue;
     const collapsed = t.replace(/([\d,])\s+(?=[\d,])/g, '$1');
-    if (/^[0-9OoDdIl|SsBb,.\s]+$/.test(t)) {
+    if (/^[0-9OoDdQqIl|!ZzSs$GTBb&g,.\s]+$/.test(t)) {
+      collectFrom(normalizeDigitConfusions(t, { extended: true }).replace(/\s+/g, ''), ln);
       collectFrom(normalizeDigitConfusions(t).replace(/\s+/g, ''), ln);
       collectFrom(collapsed, ln);
     } else {
@@ -502,20 +925,29 @@ function extractNumber(lines, opts = {}) {
     const collapsedJoined = rawJoined.replace(/([\d,])\s+(?=[\d,])/g, '$1');
     collectFrom(collapsedJoined, null);
     collectFrom(normalizeDigitConfusions(rawJoined).replace(/\s+/g, ''), null);
+    collectFrom(normalizeDigitConfusions(rawJoined, { extended: true }).replace(/\s+/g, ''), null);
   }
 
   if (parsedMatches.length > 0) {
-    let chosen = null;
-    if (ignoreLeadingZeroIcon && parsedMatches.length >= 2) {
-      const nonZero = parsedMatches.filter((m) => !m.isBareZero);
-      if (nonZero.length > 0) chosen = preferLast ? nonZero[nonZero.length - 1] : nonZero[0];
+    let pool = parsedMatches;
+    if (ignoreLeadingZeroIcon && pool.length >= 2) {
+      const nonZero = pool.filter((m) => !m.isBareZero);
+      if (nonZero.length > 0) pool = nonZero;
     }
-    if (!chosen) chosen = preferLast ? parsedMatches[parsedMatches.length - 1] : parsedMatches[0];
+    let chosen = null;
+    if (preferLongest) {
+      const sorted = [...pool].sort((a, b) => String(Math.abs(b.value)).length - String(Math.abs(a.value)).length);
+      chosen = sorted[0];
+    } else {
+      chosen = preferLast ? pool[pool.length - 1] : pool[0];
+    }
     return {
       found: true,
       value: chosen.value,
       text: chosen.text,
       rawText: rawJoined,
+      candidates: [...new Set(pool.map((m) => m.value))],
+      allCandidates,
     };
   }
   return {
@@ -523,6 +955,8 @@ function extractNumber(lines, opts = {}) {
     value: 0,
     text: '',
     rawText: rawJoined,
+    candidates: [],
+    allCandidates,
   };
 }
 
@@ -604,11 +1038,20 @@ function ocrAvailable() {
 }
 
 module.exports = {
+  VALID_OCR_PROFILES,
+  normalizeOcrProfile,
+  resolveOcrProfileDir,
+  isVlmConfigured,
+  ocrVlmFile,
+  ocrShm,
   ocrPng,
   ocrFile,
   getOcrStatus,
   findText,
   extractNumber,
+  matchFuzzyNumber,
+  defaultPadForRegion,
+  normalizeDigitConfusions,
   extractRatio,
   extractRatiosByDenoms,
   parseRegionRect,

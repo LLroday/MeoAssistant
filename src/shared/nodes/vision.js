@@ -63,6 +63,16 @@ add({
   aiHint: '典型的「等待加载/进入副本」节点，超时出口可接失败处理。',
 });
 
+const OCR_PROFILE_PROP = prop('ocrProfile', 'OCR 档位', 'select', 'inherit', {
+  options: [
+    { value: 'inherit', label: '跟随全局/阶段默认 (fast)' },
+    { value: 'fast', label: 'fast（高速轻量 v4，~50ms）' },
+    { value: 'accurate', label: 'accurate（高精度 v5，抗艺术字/小字/繁简）' },
+    { value: 'vlm', label: 'vlm（多模态大模型，仅低频疑难场景）' },
+  ],
+  help: '高频循环请保持默认/fast；古风艺术字或极小中文可切 accurate；vlm 仅用于低频疑难语义页',
+});
+
 add({
   type: 'vision.find_text', title: '识别文字', category: '图像识别', icon: 'text-search',
   description: '用本地 OCR 识别窗口文字并搜索关键词，例如检测「过关」「胜利」。',
@@ -83,6 +93,7 @@ add({
     prop('caseSensitive', '区分大小写', 'bool', false),
     prop('minScore', '最低置信度', 'number', 0.0, { min: 0, max: 1, step: 0.05 }),
     prop('region', '识别区域', 'text', ''),
+    { ...OCR_PROFILE_PROP },
   ],
   keywords: 'ocr text 找字 文字 识别 过关 胜利',
   doc: '使用 Windows 本地 OCR（中文/英文）。识别较慢，可用识别区域缩小范围。',
@@ -111,6 +122,7 @@ add({
     prop('interval', '检查间隔(秒)', 'number', 1.0, { min: 0.1, max: 30, step: 0.1 }),
     prop('region', '识别区域', 'text', ''),
     prop('minScore', '最低置信度', 'number', 0.0, { min: 0, max: 1, step: 0.05 }),
+    { ...OCR_PROFILE_PROP },
   ],
   keywords: 'wait text ocr 等待文字 过关 结算',
   aiHint: "刷副本结算检测的标准节点：query='过关'，找到出口接计数/下一轮。",
@@ -238,9 +250,13 @@ add({
     prop('timeout', '超时(秒)', 'number', 3, { min: 0.2, max: 60, step: 0.2 }),
     prop('interval', '间隔(秒)', 'number', 0.3, { min: 0.1, max: 10, step: 0.1 }),
     prop('scale', '放大倍数(0=自动)', 'number', 0, { min: 0, max: 6, step: 1 }),
+    prop('pad', '裁剪留白像素(空=小框自动16)', 'text', '', { placeholder: '留空自动；如 16 或 24（防暗边框粘连截断）' }),
     prop('pattern', '数字正则', 'text', '[\\d,]+'),
     prop('minValue', '最小值限制', 'text', '', { placeholder: '留空不限' }),
     prop('maxValue', '最大值限制', 'text', '', { placeholder: '留空不限' }),
+    prop('expected', '预期参考值(可选)', 'text', '', { placeholder: '如 =vars.last_balance，配合最大变动幅度防 OCR 截断' }),
+    prop('maxDelta', '相对预期最大变动幅度(0=不限)', 'number', 0, { min: 0, max: 10000000, step: 1, help: '配合 expected 过滤 838→83 类 OCR 断崖截断误读' }),
+    { ...OCR_PROFILE_PROP },
   ],
   keywords: 'number ocr read 数字 金币 余额',
 });
@@ -253,6 +269,7 @@ add({
     pin('state', '状态名', 'string'), pin('matched', '是否匹配', 'boolean'),
     pin('x', 'X', 'number'), pin('y', 'Y', 'number'),
     pin('text', '文字', 'string'), pin('detail', '详情', 'json'),
+    pin('consecutiveCount', '连续命中同状态次数', 'number'),
   ],
   props: [
     prop('rules', '状态规则 JSON', 'json', '[]', {
@@ -260,6 +277,7 @@ add({
     }),
     prop('timeout', '等待超时(秒)', 'number', 0, { min: 0, max: 120, step: 0.2, help: '0 表示只检测当前一帧' }),
     prop('interval', '轮询间隔(秒)', 'number', 0.3, { min: 0.1, max: 10, step: 0.1 }),
+    { ...OCR_PROFILE_PROP },
   ],
   keywords: 'state machine detect screen 状态机 识别 界面 路由',
 });

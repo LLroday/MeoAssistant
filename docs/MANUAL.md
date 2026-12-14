@@ -21,7 +21,12 @@
 - **本机运行模式（默认 `execution_mode="local"`）**：采用前台物理输入 + `occlusion_policy="penetrate_msg"` 防遮挡穿透。
 - **Windows 子会话真后台模式（`execution_mode="child_session"`）**：任务流默认 `supports_child_session=true`，在独立 Local RDP 隔离桌面中实现真后台无感挂机；脚本内可用 `meo.withSession("local"|"child_session", fn)` 实现单流程双窗口跨会话协同，自动任务支持不同步骤混合排期。
 - **跨分辨率虚拟坐标空间**：在 `target.reference_width` / `target.reference_height`（或脚本 `meo.window.setCoordReference(1920, 1080)`）声明基准客户区尺寸后，引擎会在任意小分辨率子会话窗口中自动完成双向坐标缩放。
-- **本地 OCR 与无损资源包升级**：OCR 支持本地 ONNX OCR（PP-OCRv3/v4）与 Windows WinRT 自动无缝回退（可用 `get_ocr_status` 查询）；资源包导入默认 `conflict="upgrade_preserve_user"`，升级流程逻辑的同时无损保留用户本地策略与参数配置。
+- **三档按需本地 OCR 与无损资源包升级**：
+  - 支持三档按需 OCR 路由（默认 `fast` PP-OCRv4 mobile，放于 `native/ocr-models/`；复杂中文/古风艺术字/极小字按需 `accurate` PP-OCRv5 server，放于 `native/ocr-models/accurate/`；极端复杂页与开发态低耗探针按需 `vlm`，在 `settings.ocr_vlm` 配置本机 Ollama/LM Studio 或 OpenAI 兼容端点；未放本地模型时回退 Windows WinRT）。
+  - 脚本支持单次 `meo.ocr(region, { profile: 'accurate' })`、`meo.vision.readText(region, { profile: 'vlm', prompt })` 与作用域 `meo.withOcrProfile('accurate', fn)`；蓝图 `vision.find_text` / `vision.wait_text` / `vision.read_number` / `vision.detect_state` 均支持 `ocrProfile` 下拉切换。
+  - 数值读取 `meo.vision.readNumber` / `vision.read_number` 支持小框自动留白 `pad`、同帧 `fallbackRegions`、`expected`/`maxDelta` 防截断护栏与 `fuzzyExpected` 校准；分段槽位计数提供单帧单次 IPC 的 `meo.vision.countSlots`。
+  - 排障与建流前建议先查 `get_ai_status` / `get_ocr_status` 的 `readiness`（`full_power` / `degraded` 与 `degradations` 清单），确认引擎满血运行；外部 Agent 可用 `capture_screenshot(include_image=false, include_ocr=true, ocr_profile="accurate")` 或 `inspect_screen_region(..., ocr_profile="accurate"|"vlm")` 零视觉 Token 低耗理解画面。
+  - 资源包导入默认 `conflict="upgrade_preserve_user"`，升级流程逻辑的同时无损保留用户本地策略与参数配置。
 
 ---
 
@@ -200,7 +205,7 @@ validate_flow({ flow_id })
 - 坐标不确定时先用 `capture_screenshot({ include_image: true })` 看图，或先让用户框选素材。
 - AI 提问只支持文本；需要看图时用 AI 画面审查或让用户提供 OCR 关键词。
 - AI 自主操作只支持点击，不支持输入文字/按键；复杂固定步骤用普通节点更稳。
-- 编写高鲁棒性、可自愈、低延迟的复杂游戏任务流时，请先阅读工程设计规范：[DESIGN_PRINCIPLES.md](DESIGN_PRINCIPLES.md)。
+- 编写高鲁棒性、可自愈、低延迟的复杂游戏任务流时，请先阅读工程设计规范：[DESIGN_PRINCIPLES.md](./dev/DESIGN_PRINCIPLES.md)。
 
 ---
 

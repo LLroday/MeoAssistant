@@ -27,14 +27,15 @@ function registerSystemRoutes(router) {
       platform: `${os.platform()} ${os.release()}`,
       ocr: {
         installed: !!h.ocr,
-        ready: !!h.ocr,
+        ready: Boolean(h.ocr_detail ? h.ocr_detail.ok : h.ocr),
         backend: configStore.getSettings()?.ocr_backend || 'auto',
-        engine: (configStore.getSettings()?.ocr_backend || 'auto') === 'onnx'
-          ? '本地 ONNX OCR（PP-OCR / VisionPro）'
-          : '本地 OCR（ONNX 优先 / WinRT 回退）',
+        effective_backend: h.ocr_detail?.effective_backend || (h.ocr ? 'winrt' : 'unavailable'),
+        engine: h.ocr_detail?.engine || (h.ocr ? 'Windows WinRT 本地 OCR（中英文）' : 'OCR 不可用'),
+        profiles: h.ocr_detail?.profiles || null,
       },
       helper: { ready: !!h.helper },
       vision: h.vision || null,
+      readiness: h.readiness || null,
       ai: {
         mode: bridgeCfg.mode || 'local_agent',
         configured: (bridgeCfg.mode || 'local_agent') === 'local_agent' || llm.providerReady(provider),

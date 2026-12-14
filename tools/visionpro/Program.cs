@@ -118,10 +118,13 @@ namespace MeoVisionPro
                     {
                         { "ok", true },
                         { "engine", "meo-vision-pro" },
-                        { "version", "1.0.0" },
+                        { "version", "1.1.0" },
                         { "opencv", Cv2.GetVersionString() },
                         { "onnxruntime", true },
-                        { "capabilities", new[] { "register_image", "match_template", "hsv_blob_analyze", "feature_match", "detect_onnx", "ocr_onnx", "ocr_onnx_status", "build_pyramid", "forward_probe", "estimate_ground_height", "vertical_motion_probe", "shm_frame" } },
+                        { "onnx_directml_compiled", true },
+                        { "onnx_provider_preference", GetOnnxEpPreference() },
+                        { "active_onnx_providers", GetActiveOnnxProvidersSnapshot() },
+                        { "capabilities", new[] { "register_image", "match_template", "hsv_blob_analyze", "feature_match", "detect_onnx", "ocr_onnx", "ocr_onnx_status", "build_pyramid", "forward_probe", "estimate_ground_height", "vertical_motion_probe", "shm_frame", "shm_ocr", "directml_gpu" } },
                     };
                 case "register_image": return RegisterImage(p);
                 case "match_template": return MatchTemplate(p);
@@ -199,7 +202,7 @@ namespace MeoVisionPro
             return new Rect(x, y, w, h);
         }
 
-        private static Mat DecodeShmMat(string shmName)
+        internal static Mat DecodeShmMat(string shmName)
         {
             if (string.IsNullOrWhiteSpace(shmName)) throw new Exception("shmName 为空");
             using var mmf = MemoryMappedFile.OpenExisting(shmName, MemoryMappedFileRights.Read);
@@ -1013,14 +1016,84 @@ namespace MeoVisionPro
 
         /* ───────────────────── ONNX Runtime YOLO Object Detection ───────────────────── */
 
+        private static readonly object OnnxProviderLock = new object();
+        private static readonly Dictionary<string, Dictionary<string, object>> ActiveOnnxProviders = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+
+        internal static string GetOnnxEpPreference()
+        {
+            string raw = (Environment.GetEnvironmentVariable("MEO_ONNX_EP") ?? "auto").Trim().ToLowerInvariant();
+            if (raw == "cpu" || raw == "dml" || raw == "directml" || raw == "auto") return raw == "directml" ? "dml" : raw;
+            return "auto";
+        }
+
+        internal static Dictionary<string, object> GetActiveOnnxProvidersSnapshot()
+        {
+            lock (OnnxProviderLock)
+            {
+                var snap = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in ActiveOnnxProviders) snap[kv.Key] = kv.Value;
+                return snap;
+            }
+        }
+
+        internal static (InferenceSession session, string provider, string fallbackReason) CreateOnnxSession(string modelPath, bool preferGpu = true)
+        {
+            string pref = GetOnnxEpPreference();
+            string dmlErr = "";
+            if (preferGpu && pref != "cpu")
+            {
+                try
+                {
+                    var dmlOpts = new SessionOptions
+                    {
+                        GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                        EnableMemoryPattern = false,
+                        ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+                    };
+                    dmlOpts.AppendExecutionProvider_DML(0);
+                    var dmlSess = new InferenceSession(modelPath, dmlOpts);
+                    lock (OnnxProviderLock)
+                    {
+                        ActiveOnnxProviders[Path.GetFileName(modelPath)] = new Dictionary<string, object>
+                        {
+                            { "provider", "DirectML" },
+                            { "path", modelPath },
+                            { "fallbackReason", "" },
+                        };
+                    }
+                    return (dmlSess, "DirectML", "");
+                }
+                catch (Exception ex)
+                {
+                    dmlErr = ex.Message;
+                    if (pref == "dml") throw new Exception("DirectML GPU 初始化失败（MEO_ONNX_EP=dml）: " + ex.Message, ex);
+                }
+            }
+
+            var cpuOpts = new SessionOptions
+            {
+                GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                IntraOpNumThreads = Math.Max(1, Math.Min(6, Environment.ProcessorCount / 2)),
+            };
+            var cpuSess = new InferenceSession(modelPath, cpuOpts);
+            lock (OnnxProviderLock)
+            {
+                ActiveOnnxProviders[Path.GetFileName(modelPath)] = new Dictionary<string, object>
+                {
+                    { "provider", "CPU" },
+                    { "path", modelPath },
+                    { "fallbackReason", dmlErr },
+                };
+            }
+            return (cpuSess, "CPU", dmlErr);
+        }
+
         private static InferenceSession GetOrLoadOnnx(string modelPath)
         {
             if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
                 throw new Exception("ONNX 模型文件不存在: " + modelPath);
             if (OnnxCache.TryGetValue(modelPath, out var existing)) return existing;
-            var opts = new SessionOptions();
-            opts.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
-            var sess = new InferenceSession(modelPath, opts);
+            var (sess, _, _) = CreateOnnxSession(modelPath, true);
             OnnxCache[modelPath] = sess;
             OnnxOrder.Enqueue(modelPath);
             while (OnnxOrder.Count > 6)

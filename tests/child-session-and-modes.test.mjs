@@ -410,7 +410,7 @@ test('GAP-23 & GAP-24: child_session routes runProgram to agent, promotes legacy
     assert.equal(fin1.variables.is_cs, true);
     assert.equal(fin1.variables.rp_out, 'child-ok');
     assert.ok(calls.some((c) => c[0] === 'runProgram' && c[1] === 'echo hello-child' && c[2] === true), 'meo.runProgram must route via Child Session agent');
-    assert.ok(calls.some((c) => c[0] === 'capture' && c[1] === 'auto'), 'capture_mode=background must auto-upgrade to auto inside Child Session');
+    assert.ok(calls.some((c) => c[0] === 'capture' && c[1] === 'fast_screen'), 'capture_mode=background/auto must auto-upgrade to fast_screen inside unobstructed Child Session (GAP-95)');
     assert.ok(calls.some((c) => c[0] === 'click' && c[1] === 12 && c[2] === 18), 'legacy background_msg click must auto-promote to foreground click inside Child Session');
     assert.equal(calls.some((c) => c[0] === 'bgClick'), false, 'must NOT downgrade to bgClick inside Child Session');
 

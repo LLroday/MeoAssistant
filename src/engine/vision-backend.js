@@ -48,7 +48,18 @@ function resolveProExePath(customPath = '') {
   if (process.env.MEO_NATIVE_DIR) {
     candidates.push(path.join(path.resolve(process.env.MEO_NATIVE_DIR), 'visionpro', 'meo-vision-pro.exe'));
   }
-  candidates.push(path.join(__dirname, '../../native/visionpro/meo-vision-pro.exe'));
+  // In dev mode, prefer whichever of dist/visionpro (latest build) and native/visionpro is newer,
+  // so builds made while an elevated instance locks native/visionpro take effect on next restart automatically.
+  const devPair = [
+    path.join(__dirname, '../../dist/visionpro/meo-vision-pro.exe'),
+    path.join(__dirname, '../../native/visionpro/meo-vision-pro.exe'),
+  ].filter((p) => {
+    try { return fs.existsSync(p) && fs.statSync(p).isFile(); } catch { return false; }
+  });
+  devPair.sort((a, b) => {
+    try { return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs; } catch { return 0; }
+  });
+  candidates.push(...devPair);
   for (const c of candidates) {
     try {
       if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
@@ -202,11 +213,9 @@ async function getStatus({ mode = 'auto', customPath = '' } = {}) {
 function shouldUseProForMatch(params, mode, customPath) {
   if (mode === 'builtin') return false;
   if (!isProAvailable(customPath)) return false;
-  if (mode === 'pro') return true;
-  // In 'auto' mode: prefer Tier 1 Pro (OpenCV AVX2/FFT) for offline map / cross-image / gradient / autoMask / masked matching
-  if (params?.sourceKey || params?.sourceImage || params?.sourcePath) return true;
-  if (params?.feature === 'gradient' || params?.autoMask || params?.mask || params?.maskKey) return true;
-  return false;
+  // GAP-95: In both 'pro' and 'auto' modes, route match_template to Tier 1 OpenCV Pro
+  // (AVX2/SIMD + zero-copy SHM) whenever available; 'auto' retains safe fallback to Tier 0 on error.
+  return true;
 }
 
 async function exportCaptureRegionBase64(captureId, region = '') {
@@ -548,4 +557,5 @@ module.exports = {
   verticalMotionProbe,
   ocrOnnxStatus,
   ocrOnnx,
+  exportCaptureToProFrame,
 };

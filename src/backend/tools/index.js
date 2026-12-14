@@ -1268,6 +1268,11 @@ function createToolkit({
           gridOverlay: Boolean(a.grid_overlay),
           gridStep: a.grid_step,
           allowIdeWindows: Boolean(a.allow_ide_windows),
+          includeOcr: Boolean(a.include_ocr),
+          ocrProfile: a.ocr_profile || 'auto',
+          vlmPrompt: a.vlm_prompt || '',
+          strictProfile: Boolean(a.strict_profile),
+          needCleanForOcr: Boolean(a.include_ocr),
         });
       }
 
@@ -1295,7 +1300,14 @@ function createToolkit({
             default_delivery: bridgeCfg.default_delivery || 'window_paste',
             pending_tasks: pendingTasks,
           },
-          ocr: { ready: !!h.ocr, engine: 'Windows 本地 OCR（中英文）' },
+          ocr: {
+            ready: Boolean(h.ocr_detail ? h.ocr_detail.ok : h.ocr),
+            effective_backend: h.ocr_detail?.effective_backend || (h.ocr ? 'winrt' : 'unavailable'),
+            engine: h.ocr_detail?.engine || (h.ocr ? 'Windows WinRT 本地 OCR（中英文）' : 'OCR 不可用'),
+            profiles: h.ocr_detail?.profiles || null,
+          },
+          vision: h.vision || null,
+          readiness: h.readiness || null,
         };
       }
 

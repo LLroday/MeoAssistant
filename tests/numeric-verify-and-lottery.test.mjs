@@ -171,6 +171,8 @@ test('GAP-28 (SDK Bugfix): meo.readNumber forwards custom pattern and min/max op
 
 async function simulateHeroLotteryFlow({
   startCoins = 746,
+  startSlots = 1,
+  reloadResetsSlots = true,
   pullOutcomes = ['miss', 'miss', 'miss'], // 'miss' | 'great'
   swallowClicks = [], // 1-based click indices that are swallowed (no coin deduction)
   flashPollsOnPull = {}, // 1-based pull index -> number of empty OCR frames before coin appears
@@ -192,7 +194,7 @@ async function simulateHeroLotteryFlow({
   }
 
   let coins = startCoins;
-  let slots2to10Yellow = false;
+  let yellowSlots = startSlots;
   let enhancementClicks = 0;
   let actualPulls = 0;
   let flashRemaining = 0;
@@ -216,11 +218,20 @@ async function simulateHeroLotteryFlow({
     async checkPixels() { return { matched: true, matchedCount: 4, totalCount: 4, samples: [] }; },
     async colorRatio(_capId, _color, _tol, region) {
       const reg = String(region);
+      const slots2to10Yellow = yellowSlots >= 2;
       if (reg === '778,638,354,32' || reg === '788,650,357,26') {
         return { found: slots2to10Yellow, ratio: slots2to10Yellow ? 0.15 : 0, count: slots2to10Yellow ? 600 : 0 };
       }
       if (reg === '1044,446,38,32') {
         return { found: true, ratio: 0.18, count: 180 };
+      }
+      // Individual probability slot ROI from n_45aa_187: `${Math.round(746 + i * 40.5)},636,24,32`
+      const m = /^(\d+),636,24,32$/.exec(reg);
+      if (m) {
+        const rx = Number(m[1]);
+        const idx = Math.round((rx - 746) / 40.5);
+        const active = idx >= 0 && idx < yellowSlots;
+        return { found: active, ratio: active ? 0.55 : 0.01, count: active ? 420 : 5 };
       }
       return { found: false, ratio: 0, count: 0 };
     },
@@ -232,7 +243,7 @@ async function simulateHeroLotteryFlow({
           actualPulls += 1;
           coins = Math.max(0, coins - 2);
           const outcome = pullOutcomes[actualPulls - 1] || 'miss';
-          slots2to10Yellow = outcome !== 'great';
+          yellowSlots = outcome === 'great' ? 1 : Math.min(10, yellowSlots + 1);
           flashRemaining = Number(flashPollsOnPull[actualPulls] || 0);
         }
       }
@@ -240,24 +251,35 @@ async function simulateHeroLotteryFlow({
     },
     async ocrCapture(_capId, region) {
       const reg = String(region);
-      if (reg === '1098,86,98,42' || reg === '1080,92,110,45') {
-        if (flashRemaining > 0) {
-          flashRemaining -= 1;
-          return { ok: true, lines: [] };
+      // Match all coin ROIs (borderless inner ROI 1104,95,77,20 + padded/legacy fallback ROIs)
+      const rm = /^(\d+),(\d+),(\d+),(\d+)$/.exec(reg);
+      if (rm) {
+        const rx = Number(rm[1]);
+        const ry = Number(rm[2]);
+        if (rx >= 1070 && rx <= 1120 && ry >= 80 && ry <= 105) {
+          if (flashRemaining > 0) {
+            flashRemaining -= 1;
+            return { ok: true, lines: [] };
+          }
+          return { ok: true, lines: [{ text: String(coins), x: 1120, y: 110, left: 1090, top: 96, width: 55, height: 28, score: 1 }] };
         }
-        return { ok: true, lines: [{ text: String(coins), x: 1120, y: 110, left: 1090, top: 96, width: 55, height: 28, score: 1 }] };
+        if (reg === '726,722,124,38') {
+          return { ok: true, lines: [{ text: `${yellowSlots * 10}%`, x: 780, y: 740, left: 730, top: 724, width: 80, height: 30, score: 1 }] };
+        }
       }
       return { ok: true, lines: [] };
     },
     async loadFlow(flowId) {
       subflowCalls.push(flowId);
-      // Initial baseline save (`flow_6aa47df411` before any pulls) returns success.
+      // Initial baseline save (`flow_6aa47df411` before any pulls) or pre-pull reload returns success.
       // After at least 1 pull, record the save or reload subflow call and drop coins to 0
       // so the outer loop terminates cleanly after 1 full round.
       if (actualPulls > 0) {
         roundFinishedBySubflow = true;
         coins = 0;
-        slots2to10Yellow = false;
+        yellowSlots = 1;
+      } else if (flowId === 'flow_4a50102b35' && reloadResetsSlots) {
+        yellowSlots = 1;
       }
       return {
         schema_version: 2,

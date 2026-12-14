@@ -6,7 +6,10 @@ const { NodeError, StopRun } = require('./primitives');
 const { num, integer, boolean, text } = require('../shared/util');
 const { buildScanChecks, evalWhen, scaleScanResults } = require('./scan-utils');
 const {
+  normalizeOcrProfile,
   extractNumber,
+  matchFuzzyNumber,
+  defaultPadForRegion,
   extractRatio,
   extractRatiosByDenoms,
   stripWhitespace,
@@ -25,6 +28,7 @@ const {
 const { createMapTracker } = require('./map-tracker');
 const { findEmptyRegion } = require('./vision-utils');
 const { findIconVerified, findRingVerifiedBlob } = require('./vision-verify');
+const { countSlots } = require('./slot-bar');
 const { panAndFind } = require('./ui-canvas');
 const { runStateMachine, clickUntilChanged, reachState } = require('./ui-state-machine');
 const { createGridBoard } = require('./ui-grid-board');
@@ -881,19 +885,37 @@ function createMeoSdk(ctx, nodeId = null) {
       const scale = num(o.scale, 0);
       const lang = text(o.lang, '');
       const pp = text(o.preprocess, '').trim().toLowerCase();
+      const profile = text(o.profile || o.ocrProfile, '').trim().toLowerCase();
+      const prompt = text(o.prompt || o.vlmPrompt, '').trim();
+      const strictProfile = Boolean(o.strictProfile);
+      const baseExtra = (profile || prompt || strictProfile)
+        ? { ...(profile ? { profile } : {}), ...(prompt ? { prompt } : {}), ...(strictProfile ? { strictProfile: true } : {}) }
+        : null;
       try {
-        if (pp === 'auto') {
-          const lines = await ctx.ocr(cap, reg, scale, o.pad, lang, null);
+        if (pp === 'auto' && profile !== 'vlm') {
+          const lines = await ctx.ocr(cap, reg, scale, o.pad, lang, baseExtra);
           if (lines.length > 0) return wrapOcr(lines);
           const altScale = reg && scale <= 1 ? 2 : scale;
-          return wrapOcr(await ctx.ocr(cap, reg, altScale, o.pad, lang, { preprocess: 'invert_contrast' }));
+          return wrapOcr(await ctx.ocr(cap, reg, altScale, o.pad, lang, { ...(baseExtra || {}), preprocess: 'invert_contrast' }));
         }
-        const ppOpts = (pp || o.invert || Number(o.contrast) > 0)
-          ? { preprocess: pp, invert: Boolean(o.invert), contrast: num(o.contrast, 0) }
+        const ppOpts = (pp || o.invert || Number(o.contrast) > 0 || baseExtra)
+          ? { ...(baseExtra || {}), ...(pp ? { preprocess: pp } : {}), ...(o.invert ? { invert: true } : {}), ...(Number(o.contrast) > 0 ? { contrast: num(o.contrast, 0) } : {}) }
           : null;
         return wrapOcr(await ctx.ocr(cap, reg, scale, o.pad, lang, ppOpts));
       } finally {
         recordMetric('ocr', t0);
+      }
+    },
+    withOcrProfile: async (profile, fn) => {
+      await guard();
+      if (typeof fn !== 'function') throw new NodeError('meo.withOcrProfile(profile, fn) 需要异步回调函数');
+      const normalized = normalizeOcrProfile(profile, { strict: true });
+      const prev = ctx.activeOcrProfile || '';
+      ctx.activeOcrProfile = normalized === 'auto' ? '' : normalized;
+      try {
+        return await fn();
+      } finally {
+        ctx.activeOcrProfile = prev;
       }
     },
     ocrBatch: async (regions = {}, opts = {}) => {
@@ -951,6 +973,10 @@ function createMeoSdk(ctx, nodeId = null) {
         recordMetric('ocr', t0);
         return out;
       }
+      const batchProfile = text(o.profile || o.ocrProfile, '').trim().toLowerCase();
+      const batchExtra = (batchProfile || o.strictProfile)
+        ? { ...(batchProfile ? { profile: batchProfile } : {}), ...(o.strictProfile ? { strictProfile: true } : {}) }
+        : null;
       try {
         const canSinglePass = o.singlePass !== false
           && entries.length > 1
@@ -966,7 +992,7 @@ function createMeoSdk(ctx, nodeId = null) {
             const y2 = Math.max(...parsedRects.map((p) => p.rect.y2));
             unionReg = `${x1},${y1},${x2 - x1},${y2 - y1}`;
           }
-          const allLines = await ctx.ocr(cap, unionReg, entries[0].scale || 0, o.pad, entries[0].lang || '', null);
+          const allLines = await ctx.ocr(cap, unionReg, entries[0].scale || 0, o.pad, entries[0].lang || '', batchExtra);
           const regionMap = {};
           for (const e of entries) regionMap[e.id] = e.region;
           const sliced = sliceLinesByRegions(allLines, regionMap);
@@ -976,11 +1002,13 @@ function createMeoSdk(ctx, nodeId = null) {
         // Per-region OCR reusing the single shared captureId
         for (const e of entries) {
           const pp = text(e.preprocess, '').trim().toLowerCase();
-          const ppOpts = (pp && pp !== 'auto') ? { preprocess: pp } : null;
+          const ppOpts = ((pp && pp !== 'auto') || batchExtra)
+            ? { ...(batchExtra || {}), ...(pp && pp !== 'auto' ? { preprocess: pp } : {}) }
+            : null;
           let lines = await ctx.ocr(cap, e.region, e.scale || 0, e.pad, e.lang || '', ppOpts);
           if (!lines.length && pp === 'auto') {
             const altScale = e.region && (e.scale || 0) <= 1 ? 2 : (e.scale || 0);
-            lines = await ctx.ocr(cap, e.region, altScale, e.pad, e.lang || '', { preprocess: 'invert_contrast' });
+            lines = await ctx.ocr(cap, e.region, altScale, e.pad, e.lang || '', { ...(batchExtra || {}), preprocess: 'invert_contrast' });
           }
           out[e.id] = wrapOcr(lines);
         }
@@ -1046,13 +1074,21 @@ function createMeoSdk(ctx, nodeId = null) {
         return null;
       };
 
+      const ftProfile = text(o.profile || o.ocrProfile, '').trim().toLowerCase();
+      const ftPrompt = text(o.prompt || o.vlmPrompt, '').trim();
+      const ftExtra = (ftProfile || ftPrompt || o.strictProfile)
+        ? { ...(ftProfile ? { profile: ftProfile } : {}), ...(ftPrompt ? { prompt: ftPrompt } : {}), ...(o.strictProfile ? { strictProfile: true } : {}) }
+        : null;
       try {
-        let lines = await ctx.ocr(cap, reg, scale, o.pad, lang, (pp && pp !== 'auto') ? { preprocess: pp } : null);
+        const initOpts = ((pp && pp !== 'auto') || ftExtra)
+          ? { ...(ftExtra || {}), ...(pp && pp !== 'auto' ? { preprocess: pp } : {}) }
+          : null;
+        let lines = await ctx.ocr(cap, reg, scale, o.pad, lang, initOpts);
         let matched = matchLines(lines);
-        if (!matched && pp === 'auto') {
+        if (!matched && pp === 'auto' && ftProfile !== 'vlm') {
           const altScale = reg && scale <= 1 ? 2 : scale;
           for (const fallbackPp of ['invert_contrast', 'contrast']) {
-            const altLines = await ctx.ocr(cap, reg, altScale, o.pad, lang, { preprocess: fallbackPp });
+            const altLines = await ctx.ocr(cap, reg, altScale, o.pad, lang, { ...(ftExtra || {}), preprocess: fallbackPp });
             const altMatched = matchLines(altLines);
             if (altMatched) {
               lines = altLines;
@@ -1091,34 +1127,73 @@ function createMeoSdk(ctx, nodeId = null) {
         recordMetric('ocr', t0);
         return o.defaultValue !== undefined ? o.defaultValue : null;
       }
-      const tryRead = async (ppOpts, sc) => {
-        const lines = await ctx.ocr(cap, text(region, ''), sc, o.pad, lang, ppOpts);
+      const hasExpected = o.expected !== undefined && o.expected !== null && o.expected !== '' && Number.isFinite(Number(o.expected));
+      const expectedNum = hasExpected ? Number(o.expected) : null;
+      const hasMaxDelta = o.maxDelta !== undefined && o.maxDelta !== null && o.maxDelta !== '' && Number.isFinite(Number(o.maxDelta)) && Number(o.maxDelta) > 0;
+      const maxDeltaNum = hasMaxDelta ? Number(o.maxDelta) : null;
+      let effMin = (o.min !== undefined && o.min !== null && o.min !== '' && Number.isFinite(Number(o.min))) ? Number(o.min) : -Infinity;
+      let effMax = (o.max !== undefined && o.max !== null && o.max !== '' && Number.isFinite(Number(o.max))) ? Number(o.max) : Infinity;
+      if (hasExpected && hasMaxDelta) {
+        effMin = Math.max(effMin, expectedNum - maxDeltaNum);
+        effMax = Math.min(effMax, expectedNum + maxDeltaNum);
+      }
+      const regionsToTry = [text(region, '')];
+      if (Array.isArray(o.fallbackRegions)) {
+        for (const r of o.fallbackRegions) {
+          const rs = text(r, '').trim();
+          if (rs && !regionsToTry.includes(rs)) regionsToTry.push(rs);
+        }
+      }
+      const rnProfile = text(o.profile || o.ocrProfile, '').trim().toLowerCase();
+      const rnExtra = (rnProfile || o.strictProfile)
+        ? { ...(rnProfile ? { profile: rnProfile } : {}), ...(o.strictProfile ? { strictProfile: true } : {}) }
+        : null;
+      const observedAll = [];
+      const tryReadRegion = async (regStr, ppOpts, sc) => {
+        const pad = (o.pad !== undefined && o.pad !== null && o.pad !== '')
+          ? Number(o.pad)
+          : (defaultPadForRegion(regStr) || undefined);
+        const merged = (ppOpts || rnExtra) ? { ...(rnExtra || {}), ...(ppOpts || {}) } : null;
+        const lines = await ctx.ocr(cap, regStr, sc, pad, lang, merged);
         const res = extractNumber(lines, {
           pattern,
-          minValue: o.min,
-          maxValue: o.max,
+          minValue: Number.isFinite(effMin) ? effMin : undefined,
+          maxValue: Number.isFinite(effMax) ? effMax : undefined,
           ignoreLeadingZeroIcon: o.ignoreLeadingZeroIcon !== false,
           minX: o.minX,
           preferLast: Boolean(o.preferLast),
+          preferLongest: Boolean(o.preferLongest),
         });
+        if (Array.isArray(res?.allCandidates)) {
+          for (const c of res.allCandidates) observedAll.push(c);
+        }
         return res && res.found ? res.value : null;
       };
       try {
         let val = null;
-        if (pp === 'auto') {
-          val = await tryRead(null, scale);
-          if (val === null) {
-            const altScale = region && scale <= 1 ? 2 : scale;
-            val = await tryRead({ preprocess: 'invert_contrast' }, altScale);
+        for (const regStr of regionsToTry) {
+          if (pp === 'auto') {
+            val = await tryReadRegion(regStr, null, scale);
+            if (val === null) {
+              const altScale = regStr && scale <= 1 ? 2 : scale;
+              val = await tryReadRegion(regStr, { preprocess: 'invert_contrast' }, altScale);
+            }
+          } else {
+            const ppOpts = pp && pp !== 'none' ? { preprocess: pp } : null;
+            val = await tryReadRegion(regStr, ppOpts, scale);
           }
-        } else {
-          const ppOpts = pp ? { preprocess: pp } : null;
-          val = await tryRead(ppOpts, scale);
+          if (val !== null) break;
+        }
+        if (val === null && o.fuzzyExpected && hasExpected && observedAll.length > 0) {
+          const hit = observedAll.find((c) => matchFuzzyNumber(c, expectedNum));
+          if (hit !== undefined) {
+            val = expectedNum;
+          }
         }
         if (val !== null) {
           if (o.integer) val = Math.round(val);
-          if (o.min !== undefined && val < Number(o.min)) val = null;
-          if (val !== null && o.max !== undefined && val > Number(o.max)) val = null;
+          if (Number.isFinite(effMin) && val < effMin) val = null;
+          if (val !== null && Number.isFinite(effMax) && val > effMax) val = null;
         }
         return val !== null ? val : (o.defaultValue !== undefined ? o.defaultValue : null);
       } finally {
@@ -1641,6 +1716,17 @@ function createMeoSdk(ctx, nodeId = null) {
     findIconVerified: (template, opts = {}) => findIconVerified(sdk, template, opts),
     findRingVerifiedBlob: (opts = {}) => findRingVerifiedBlob(sdk, opts),
     readNumber: (region = '', opts = {}) => sdk.readNumber(region, opts),
+    readText: async (region = '', opts = {}) => {
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const lines = await sdk.ocr(region, o);
+      return {
+        ok: true,
+        text: lines.text || lines.map((l) => String(l?.text || '')).join('\n'),
+        lines: Array.from(lines),
+        profile: text(o.profile || o.ocrProfile || ctx.activeOcrProfile || 'auto', 'auto'),
+      };
+    },
+    countSlots: (opts = {}) => countSlots(sdk, opts),
     readRatio: (region = '', opts = {}) => sdk.readRatio(region, opts),
     ocrBatch: (regions = {}, opts = {}) => sdk.ocrBatch(regions, opts),
     createOutlierFilter: (opts = {}) => createOutlierFilter(opts),

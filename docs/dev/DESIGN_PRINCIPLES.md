@@ -305,3 +305,20 @@
    - 许多 UI 的右侧货架列（如第 4 列 `sx=1072`）点击后浮窗依然**向右弹出**覆盖在右侧面板之上，而非像桌面右键菜单那样向左翻转。凡分列计算 `tipRegion`，必须对最左列与最右列各做一次 `probe_action_effect(click)` 实拍确认，否则会导致整列 25% 商品与词条 100% 漏检。
 3. **面对未完全解锁图鉴的随机词条/附加效果系统，采用「剥离已知本体文本 + 残余子句通用语义解析」**：
    - 当卡牌/装备除已知图鉴基础效果外还可能随机附带数十种（部分尚未解锁未知名称的）附加词条时，不要只硬编码已知的 2~3 个词条名：应先从浮窗 OCR 文本中剥离匹配到的图鉴基础描述与价格/稀有度字段，再对尾部**残余子句**做通用数值语义提取（`×N倍率` / `+N倍率` / `额外触发` / `上限增加N` / `转化率+N%` / `不占槽`），同时确保负面自杀陷阱卡黑名单优先级高于词条加分。
+
+---
+
+## 十六、满血度先验核查、零静默降级遥测与异构硬件实测铁律（2026-12 OCR/视觉体检复盘沉淀）
+
+> **根因复盘**：在多轮任务流排障中，由于本地 `native/ocr-models/` 未放置 ONNX 权重，引擎静默回退至弱识别率的 `Windows WinRT OCR`；而 `/api/health` 与 `get_ai_status` 仍返回笼统的 `ready: true`，导致开发者与 Agent 误以为“引擎已满血但 OCR 天生不准”，耗费大量工时在任务流里硬写多探针截断兜底。同期全栈体检又进一步发现：`vision_backend: "auto"` 下常规 `match_template` 静默绕过 OpenCV Pro、OCR 仍写临时 PNG 落盘未用 SHM、子会话 `auto` 捕获走 `PrintWindow` 而非 `fast_screen`；以及盲目给动态变宽 PP-OCR 套 DirectML GPU 反因每框触发 D3D12 算子重编译而比 CPU 慢 1.3×–5×。
+
+**四条不可违背的工程铁律**：
+
+1. **排障前先核验“引擎是否处于满血态”（Full-Power Readiness Check First）**：
+   - 凡遇到识别率低、帧率偏慢、找图延迟高等感知性能问题，**严禁直接默认引擎能力天花板就这么低并急于在任务流里堆胶水**；第一步必须先调用 `get_ai_status` / `get_ocr_status` / `/api/health` 核查 `readiness.status`（`full_power` vs `degraded`）与 `readiness.degradations` 清单，确认 OCR（ONNX fast/accurate）、OpenCV Pro、SHM 与捕获通道均未静默降级。
+2. **禁止“报喜不报忧”的健康接口（Zero Silent-Degradation Masks）**：
+   - 任何带可选高性能后端与基础兜底通道的模块（如 `ONNX → WinRT`、`OpenCV Pro → C#`、`DirectML → CPU`、`SHM → 磁盘 PNG`、`DXGI → PrintWindow`），健康接口与返回值**必须显式汇报 `effective_backend`、`actual_profile` 与 `degradations` 修复建议**，严禁在已降级状态下仅用笼统的 `ready: true` 掩盖真相。
+3. **热路径路由一致性（No Fake-Pro `auto` Routing）**：
+   - 只要高性能内核已安装并处于健康态，默认 `auto` 模式应让常规高频热路径真正吃到加速收益（如 `match_template` 默认走 OpenCV Pro + SHM、子会话无遮挡桌面默认走 `fast_screen`、ONNX OCR 优先走零拷贝 SHM），避免“状态页显示 Pro 已开启，实际 90% 调用仍在跑基础慢速路径”。
+4. **异构加速一切以实机基准为准，拒绝“上 GPU 就一定快”的教条（Benchmark Every Accelerator）**：
+   - 不同模型对硬件的亲和性完全不同：**固定静态输入尺寸**的模型（如 YOLO `640×640` `detect_onnx`）在 DirectML GPU 上编译一次即可获得数倍加速；而**动态变宽串行多框模型**（如每帧 40 个不同宽度裁剪框的 PP-OCR）在 DirectML 下会因频繁重编译算子与同步开销反而慢于多核 CPU，此时正确的满血方案是 **CPU 宽度分桶 Batch 推理（`batch=8` + 扁平张量，实测提速 ~3×）+ 零拷贝 SHM（端到端再降 ~24%）**。所有加速策略必须用真实样本跑完 A/B 实测再定默认路由。
