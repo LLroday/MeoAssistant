@@ -11,6 +11,95 @@
  *   verification (retrying on missed drags and cleanly stopping at end-of-list)
  */
 
+const { isStopError, sdkSleep } = require('./primitives');
+
+/**
+ * Execute one page-advance input gesture (custom callback, click, scroll, or exact linear drag).
+ * Shared by `scanPaginatedList` and `sweepGridShop` so linear-drag holdEndMs / settle semantics
+ * live in one place.
+ */
+async function performPageAdvance(sdk, advance, attemptIdx = 0, settleSec = 0.65) {
+  const wait = Math.max(0.05, Number(settleSec ?? 0.65));
+  if (typeof advance === 'function') {
+    await advance(attemptIdx);
+    return;
+  }
+  if (!advance || typeof advance !== 'object') return;
+  const type = String(advance.type || 'drag').toLowerCase();
+  if (type === 'click') {
+    await sdk.click(Number(advance.x || 0), Number(advance.y || 0), { after: wait });
+    return;
+  }
+  if (type === 'scroll') {
+    await sdk.scroll(
+      Number(advance.amount ?? -5),
+      Boolean(advance.horizontal),
+      advance.x ?? null,
+      advance.y ?? null,
+    );
+    await sdkSleep(sdk, wait);
+    return;
+  }
+  // Default: exact linear drag with holdEndMs so UI carousels/shelves snap cleanly without inertia misfires
+  const boost = Number.isFinite(Number(advance.retryDurationBoost)) ? Number(advance.retryDurationBoost) : 0.15;
+  const dur = Math.max(0.2, Number(advance.duration ?? 0.55) + attemptIdx * boost);
+  await sdk.drag(
+    Number(advance.x1 ?? 1300),
+    Number(advance.y1 ?? 450),
+    Number(advance.x2 ?? 280),
+    Number(advance.y2 ?? 450),
+    dur,
+    'left',
+    {
+      linear: true,
+      jitterPx: 0,
+      holdEndMs: Math.max(60, Number(advance.holdEndMs ?? 120)),
+      ...(advance.mode ? { mode: String(advance.mode) } : {}),
+    },
+  );
+  await sdkSleep(sdk, wait);
+}
+
+/**
+ * Advance a paginated UI and verify visual screen change via `sdk.regionDiff` (retrying swallowed drags).
+ * Shared by `scanPaginatedList` and `sweepGridShop`.
+ */
+async function advancePageVerified(sdk, opts = {}) {
+  const advance = opts.advance;
+  if (!advance) return { advanced: false, attempts: 0, lastDiff: null };
+  const settleSec = Math.max(0.05, Number(opts.settleSec ?? 0.65));
+  const retryAdvance = Math.max(0, Math.min(3, Math.round(Number(opts.retryAdvance ?? 1))));
+  const verifyRegion = String(opts.verifyRegion || '');
+  const minAdvanceDiff = Math.max(0.2, Number(opts.minAdvanceDiff ?? 1.5));
+  const onRetry = typeof opts.onRetry === 'function' ? opts.onRetry : null;
+  const canDiff = typeof sdk?.capture === 'function' && typeof sdk?.regionDiff === 'function';
+
+  let lastDiff = null;
+  for (let attempt = 0; attempt <= retryAdvance; attempt += 1) {
+    if (typeof sdk?.checkStop === 'function') sdk.checkStop();
+    const beforeCap = canDiff
+      ? await sdk.capture(true).catch((e) => { if (isStopError(e)) throw e; return null; })
+      : null;
+    await performPageAdvance(sdk, advance, attempt, settleSec);
+    if (!beforeCap?.captureId) {
+      return { advanced: true, attempts: attempt + 1, lastDiff: null };
+    }
+    const afterCap = await sdk.capture(true).catch((e) => { if (isStopError(e)) throw e; return null; });
+    if (!afterCap?.captureId) {
+      return { advanced: true, attempts: attempt + 1, lastDiff: null };
+    }
+    const diff = await sdk.regionDiff(beforeCap.captureId, afterCap.captureId, verifyRegion)
+      .catch((e) => { if (isStopError(e)) throw e; return { meanDiff: 99 }; });
+    const meanDiff = Number(diff?.meanDiff ?? 99);
+    lastDiff = Number.isFinite(meanDiff) ? meanDiff : 99;
+    if (lastDiff >= minAdvanceDiff) {
+      return { advanced: true, attempts: attempt + 1, lastDiff };
+    }
+    if (onRetry) onRetry({ attempt: attempt + 1, meanDiff: lastDiff });
+  }
+  return { advanced: false, attempts: retryAdvance + 1, lastDiff };
+}
+
 async function scanPaginatedList(sdk, opts = {}) {
   const readPage = opts?.readPage;
   if (typeof readPage !== 'function') {
@@ -40,45 +129,6 @@ async function scanPaginatedList(sdk, opts = {}) {
   const pageSignatureOf = (items) => (
     (Array.isArray(items) ? items : []).map((it, idx) => itemKeyOf(it, idx)).join('|')
   );
-
-  const performAdvance = async (attemptIdx) => {
-    if (typeof advance === 'function') {
-      await advance(attemptIdx);
-      return;
-    }
-    if (!advance || typeof advance !== 'object') return;
-    const type = String(advance.type || 'drag').toLowerCase();
-    if (type === 'click') {
-      await sdk.click(Number(advance.x || 0), Number(advance.y || 0), { after: settleSec });
-      return;
-    }
-    if (type === 'scroll') {
-      await sdk.scroll(
-        Number(advance.amount ?? -5),
-        Boolean(advance.horizontal),
-        advance.x ?? null,
-        advance.y ?? null,
-      );
-      await sdk.sleep(settleSec);
-      return;
-    }
-    // Default: exact linear drag with holdEndMs so UI carousels snap cleanly without inertia misfires
-    const dur = Math.max(0.25, Number(advance.duration ?? 0.55) + attemptIdx * 0.15);
-    await sdk.drag(
-      Number(advance.x1 ?? 1300),
-      Number(advance.y1 ?? 450),
-      Number(advance.x2 ?? 280),
-      Number(advance.y2 ?? 450),
-      dur,
-      'left',
-      {
-        linear: true,
-        jitterPx: 0,
-        holdEndMs: Math.max(80, Number(advance.holdEndMs ?? 120)),
-      },
-    );
-    await sdk.sleep(settleSec);
-  };
 
   let prevSig = '';
   let noNewStreak = 0;
@@ -127,30 +177,17 @@ async function scanPaginatedList(sdk, opts = {}) {
       break;
     }
 
-    // Verified page advance: check visual diff before/after if available
-    let advancedOk = false;
-    for (let attempt = 0; attempt <= retryAdvance; attempt += 1) {
-      const beforeCap = (typeof sdk.capture === 'function' && typeof sdk.regionDiff === 'function')
-        ? await sdk.capture(true).catch(() => null)
-        : null;
-      await performAdvance(attempt);
-      if (!beforeCap?.captureId) {
-        advancedOk = true;
-        break;
-      }
-      const afterCap = await sdk.capture(true).catch(() => null);
-      if (!afterCap?.captureId) {
-        advancedOk = true;
-        break;
-      }
-      const diff = await sdk.regionDiff(beforeCap.captureId, afterCap.captureId, verifyRegion).catch(() => ({ meanDiff: 99 }));
-      if (Number(diff?.meanDiff ?? 99) >= minAdvanceDiff) {
-        advancedOk = true;
-        break;
-      }
-      sdk.log?.(`[PaginatedList] 第 ${page} 页翻页画面变化微弱(diff=${Number(diff?.meanDiff || 0).toFixed(2)})，重试翻页 #${attempt + 1}`, 'warn');
-    }
-    if (!advancedOk) {
+    const advRes = await advancePageVerified(sdk, {
+      advance,
+      settleSec,
+      retryAdvance,
+      verifyRegion,
+      minAdvanceDiff,
+      onRetry: ({ attempt, meanDiff }) => {
+        sdk.log?.(`[PaginatedList] 第 ${page} 页翻页画面变化微弱(diff=${Number(meanDiff || 0).toFixed(2)})，重试翻页 #${attempt}`, 'warn');
+      },
+    });
+    if (!advRes.advanced) {
       endReason = 'advance_stalled';
       break;
     }
@@ -169,4 +206,6 @@ async function scanPaginatedList(sdk, opts = {}) {
 
 module.exports = {
   scanPaginatedList,
+  performPageAdvance,
+  advancePageVerified,
 };

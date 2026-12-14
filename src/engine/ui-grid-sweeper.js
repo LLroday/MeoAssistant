@@ -22,11 +22,8 @@
  * unverifiable budgets all throw explicit errors instead of silently skipping work.
  */
 
-const { StopRun } = require('./primitives');
-
-function isStopError(err) {
-  return Boolean(err && (err instanceof StopRun || err.name === 'StopRun'));
-}
+const { isStopError, sdkSleep } = require('./primitives');
+const { advancePageVerified } = require('./ui-paginated-list');
 
 const DEFAULT_SKIP_STATUSES = ['sold_out', 'locked', 'empty', 'skip'];
 const VALID_STATUSES = new Set(['available', 'sold_out', 'locked', 'empty', 'skip']);
@@ -217,9 +214,6 @@ async function sweepGridShop(sdk, opts = {}) {
     if (typeof sdk?.log === 'function') sdk.log(`[GridSweeper] ${msg}`, level);
   };
   const checkStop = () => { if (typeof sdk?.checkStop === 'function') sdk.checkStop(); };
-  const sleep = async (sec) => {
-    if (typeof sdk?.sleep === 'function') await sdk.sleep(sec);
-  };
 
   // ── Optional batch-mode toggle guard (Fail-Loud when it cannot be turned on) ──
   let batchEnabled = null;
@@ -233,7 +227,7 @@ async function sweepGridShop(sdk, opts = {}) {
       if (!on && enable) {
         log('批量模式未开启，正在尝试开启…', 'info');
         await enable();
-        await sleep(Math.max(0.1, finiteOr(bt.afterSec, 0.5)));
+        await sdkSleep(sdk, Math.max(0.1, finiteOr(bt.afterSec, 0.5)));
         on = Boolean(await isOn());
       }
       batchEnabled = on;
@@ -246,40 +240,6 @@ async function sweepGridShop(sdk, opts = {}) {
       }
     }
   }
-
-  const performAdvance = async (attemptIdx) => {
-    const adv = options.advance;
-    if (typeof adv === 'function') { await adv(attemptIdx); return; }
-    if (!adv || typeof adv !== 'object') return;
-    const type = String(adv.type || 'drag').toLowerCase();
-    if (type === 'click') {
-      await sdk.click(finiteOr(adv.x, 0), finiteOr(adv.y, 0), { after: settleSec });
-      return;
-    }
-    if (type === 'scroll') {
-      await sdk.scroll(
-        finiteOr(adv.amount, -5),
-        Boolean(adv.horizontal),
-        adv.x ?? null,
-        adv.y ?? null,
-      );
-      await sleep(settleSec);
-      return;
-    }
-    const dur = Math.max(0.2, finiteOr(adv.duration, 0.5) + attemptIdx * 0.12);
-    await sdk.drag(
-      finiteOr(adv.x1, 1300), finiteOr(adv.y1, 450),
-      finiteOr(adv.x2, 300), finiteOr(adv.y2, 450),
-      dur, 'left',
-      {
-        linear: true,
-        jitterPx: 0,
-        holdEndMs: Math.max(60, finiteOr(adv.holdEndMs, 140)),
-        ...(adv.mode ? { mode: String(adv.mode) } : {}),
-      },
-    );
-    await sleep(settleSec);
-  };
 
   const runPurchase = async (cell, info) => {
     if (purchaseFn) {
@@ -530,29 +490,21 @@ async function sweepGridShop(sdk, opts = {}) {
       break;
     }
 
-    // Verified page advance (defeats swallowed drags / scroll inertia)
-    let advanced = false;
-    for (let attempt = 0; attempt <= retryAdvance; attempt += 1) {
-      const beforeCap = (typeof sdk?.capture === 'function') ? await sdk.capture(true).catch(() => null) : null;
-      await performAdvance(attempt);
-      if (!beforeCap?.captureId || typeof sdk?.regionDiff !== 'function') {
-        advanced = true;
-        break;
-      }
-      const afterCap = await sdk.capture(true).catch(() => null);
-      if (!afterCap?.captureId) {
-        advanced = true;
-        break;
-      }
-      const diff = await sdk.regionDiff(beforeCap.captureId, afterCap.captureId, pageDiffRegion)
-        .catch(() => ({ meanDiff: 99 }));
-      if (finiteOr(diff?.meanDiff, 99) >= minAdvanceDiff) {
-        advanced = true;
-        break;
-      }
-      log(`第 ${page} 页翻页画面变化微弱(diff=${finiteOr(diff?.meanDiff, 0).toFixed(2)})，重试翻页 #${attempt + 1}`, 'warn');
-    }
-    if (!advanced) {
+    // Verified page advance (reuses shared pagination kernel from ui-paginated-list.js)
+    const advConfig = (options.advance && typeof options.advance === 'object')
+      ? { duration: 0.5, retryDurationBoost: 0.12, holdEndMs: 140, x2: 300, ...options.advance }
+      : options.advance;
+    const advRes = await advancePageVerified(sdk, {
+      advance: advConfig,
+      settleSec,
+      retryAdvance,
+      verifyRegion: pageDiffRegion,
+      minAdvanceDiff,
+      onRetry: ({ attempt, meanDiff }) => {
+        log(`第 ${page} 页翻页画面变化微弱(diff=${finiteOr(meanDiff, 0).toFixed(2)})，重试翻页 #${attempt}`, 'warn');
+      },
+    });
+    if (!advRes.advanced) {
       endReason = 'advance_stalled';
       break;
     }

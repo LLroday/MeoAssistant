@@ -309,6 +309,35 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
     }
   }
 
+  const terrainPathArgs = findNavCallArgs(cleaned, 'planTerrainPath');
+  if (terrainPathArgs && /^\(\s*\{/.test(terrainPathArgs)) {
+    if (!/\bfrom\b/.test(terrainPathArgs) || !/\bto\b/.test(terrainPathArgs)) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.nav.planTerrainPath 必须提供 from 与 to 世界坐标，否则运行时直接 Fail-Loud 抛错`,
+        nodeId,
+      ));
+    }
+  }
+
+  const cheapestAnchorArgs = findNavCallArgs(cleaned, 'pickCheapestAnchor');
+  if (cheapestAnchorArgs && /^\(\s*\{/.test(cheapestAnchorArgs)) {
+    if (/\banchor\s*:/.test(cheapestAnchorArgs) && !/\banchors\s*:/.test(cheapestAnchorArgs)) {
+      issues.push(issue(
+        'error',
+        `${label}的 pickCheapestAnchor 候选数组参数名应为「anchors」（复数数组），不是「anchor」`,
+        nodeId,
+      ));
+    }
+    if (!/\banchors\b/.test(cheapestAnchorArgs) || !/\btarget\b/.test(cheapestAnchorArgs)) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.nav.pickCheapestAnchor 必须提供 anchors 数组与 target 坐标，否则运行时直接 Fail-Loud 抛错`,
+        nodeId,
+      ));
+    }
+  }
+
   const teleportArgs = findNavCallArgs(cleaned, 'teleportToCoord');
   if (teleportArgs) {
     // Inline object literal → lint the call itself. A variable / helper-factory reference

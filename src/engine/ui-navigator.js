@@ -24,11 +24,8 @@
  *         (`reason: 'unknown_stuck'`) instead of blindly hammering ESC.
  */
 
-const { StopRun } = require('./primitives');
-
-function isStopError(err) {
-  return Boolean(err && (err instanceof StopRun || err.name === 'StopRun'));
-}
+const { isStopError, sdkSleep } = require('./primitives');
+const { createTickFrame } = require('./ui-state-machine');
 
 const PSEUDO_UNKNOWN = 'unknown';
 const PSEUDO_LOADING = 'loading';
@@ -36,16 +33,6 @@ const PSEUDO_LOADING = 'loading';
 function finiteOr(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
-}
-
-async function sleepMs(sdk, ms) {
-  const wait = Math.max(0, Number(ms) || 0);
-  if (!(wait > 0)) return;
-  if (typeof sdk?.sleep === 'function') {
-    await sdk.sleep(wait / 1000);
-    return;
-  }
-  await new Promise((resolve) => setTimeout(resolve, wait));
 }
 
 function normalizeTargets(target) {
@@ -277,6 +264,7 @@ async function navigateTo(sdk, opts = {}) {
     step: 0,
     attempt: 0,
     phase: 'classify',
+    frame: null,
     current: null,
     from: null,
     to: null,
@@ -284,9 +272,10 @@ async function navigateTo(sdk, opts = {}) {
     log,
   };
 
-  /** Single classification pass. Honors `isLoading` first so cutscenes never look like "stuck". */
+  /** Single classification pass. Attaches a lazy shared `ctx.frame` per tick and honors `isLoading` first. */
   const classifyOnce = async (phase) => {
     ctx.phase = phase;
+    ctx.frame = createTickFrame(sdk);
     if (isLoading) {
       const loading = await isLoading(ctx);
       if (loading) return PSEUDO_LOADING;
@@ -369,13 +358,13 @@ async function navigateTo(sdk, opts = {}) {
         if (loadingWaits > loadingBudget) return { state: 'loading_timeout', seen };
         log(`检测到过场/加载态（第 ${loadingWaits} 次静候），继续等待而不消耗重试、不重发点击`, 'info');
         deadline = Date.now() + transitionTimeoutSec * 1000;
-        await sleepMs(sdk, pollIntervalMs);
+        await sdkSleep(sdk, pollIntervalMs / 1000);
         continue;
       }
       if (seen === expect) return { state: 'arrived', seen };
       if (seen !== prev) return { state: 'diverted', seen };
       if (Date.now() >= deadline) return { state: 'stuck', seen };
-      await sleepMs(sdk, pollIntervalMs);
+      await sdkSleep(sdk, pollIntervalMs / 1000);
     }
   };
 
@@ -406,7 +395,7 @@ async function navigateTo(sdk, opts = {}) {
         log(`过场/加载态等待超过预算 ${loadingBudget} 次，Fail-Loud 中止`, 'error');
         break;
       }
-      await sleepMs(sdk, pollIntervalMs);
+      await sdkSleep(sdk, pollIntervalMs / 1000);
       const next = await classifyOnce('classify');
       if (next !== current) {
         current = next;
@@ -433,7 +422,7 @@ async function navigateTo(sdk, opts = {}) {
           ctx.phase = 'unknown';
           await onUnknown(ctx);
         }
-        await sleepMs(sdk, pollIntervalMs);
+        await sdkSleep(sdk, pollIntervalMs / 1000);
         const next = await classifyOnce('classify');
         if (next !== current) {
           current = next;
@@ -476,7 +465,7 @@ async function navigateTo(sdk, opts = {}) {
       ctx.phase = 'transition';
       await edge.run(ctx);
       const settleSec = screens[expect].settleSec;
-      if (settleSec > 0) await sleepMs(sdk, settleSec * 1000);
+      if (settleSec > 0) await sdkSleep(sdk, settleSec);
       const settled = await waitSettled(expect, current);
       if (settled.state === 'loading_timeout') {
         reason = 'loading_timeout';

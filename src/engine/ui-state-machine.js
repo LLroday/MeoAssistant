@@ -340,6 +340,7 @@ async function reachState(sdk, targetId, opts = {}) {
 }
 
 module.exports = {
+  createTickFrame,
   runStateMachine,
   clickUntilChanged,
   reachState,

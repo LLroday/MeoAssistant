@@ -212,11 +212,17 @@ function createGridRouter(grid, cfg) {
     return cellPx * (mx + (Math.SQRT2 - 1) * mn);
   };
 
+  let lastCost = Infinity;
+
   /** @returns {number[]|null} cell index path from a to b inclusive, or null when unreachable */
   function findPath(a, b) {
+    lastCost = Infinity;
     if (a < 0 || b < 0 || a >= total || b >= total) return null;
     if (walkable[a] !== 1 || walkable[b] !== 1) return null;
-    if (a === b) return [a];
+    if (a === b) {
+      lastCost = 0;
+      return [a];
+    }
 
     currentStamp += 1;
     const st = currentStamp;
@@ -234,6 +240,7 @@ function createGridRouter(grid, cfg) {
       closedStamp[u] = st;
       expanded += 1;
       if (u === b) {
+        lastCost = gScore[u];
         const path = [];
         let cur = u;
         while (cur >= 0) {
@@ -263,7 +270,7 @@ function createGridRouter(grid, cfg) {
     return null;
   }
 
-  return { findPath };
+  return { findPath, getLastCost: () => lastCost };
 }
 
 
@@ -856,11 +863,261 @@ function planFlatCoverageRoute(opts = {}) {
   return route;
 }
 
+function normalizePoint2d(raw) {
+  if (Array.isArray(raw) && raw.length >= 2) {
+    const x = Number(raw[0]);
+    const y = Number(raw[1]);
+    if (Number.isFinite(x) && Number.isFinite(y)) return { x, y };
+    return null;
+  }
+  if (raw && typeof raw === 'object') {
+    const x = Number(raw.x);
+    const y = Number(raw.y);
+    if (Number.isFinite(x) && Number.isFinite(y)) return { x, y };
+  }
+  return null;
+}
+
+/**
+ * Point-to-point terrain-cost weighted A* path planner (GAP-97 exposed kernel).
+ * Reuses `createGridRouter` + `flattenByFlatLineOfSight` + `roundAndSubdivide` +
+ * `enforceBoundaryInside` so flows never have to hand-write a binary heap or A* loop.
+ */
+function planTerrainPath(opts = {}) {
+  const o = (opts && typeof opts === 'object') ? opts : {};
+  const from = normalizePoint2d(o.from);
+  if (!from) {
+    throw new Error('meo.nav.planTerrainPath 需要合法起点 from（{ x, y } 或 [x, y]）');
+  }
+  const to = normalizePoint2d(o.to);
+  if (!to) {
+    throw new Error('meo.nav.planTerrainPath 需要合法终点 to（{ x, y } 或 [x, y]）');
+  }
+  const grid = isTerrainGrid(o.terrainGrid) ? o.terrainGrid : buildTerrainGrid(o);
+  const { cols, cells } = grid;
+  const cliffThresholdZ = Math.max(0.5, num(o.cliffThresholdZ, grid.cliffThresholdZ));
+  const snapMaxRing = Math.max(1, Math.min(20, Math.round(num(o.snapMaxRing, 4))));
+  const smoothPasses = clamp(Math.round(num(o.smoothPasses, DEFAULTS.smoothPasses)), 0, 3);
+  const maxSegmentPx = Math.max(0, num(o.maxSegmentPx, DEFAULTS.maxSegmentPx));
+  const cornerRoundDeg = clamp(num(o.cornerRoundDeg, DEFAULTS.cornerRoundDeg), 15, 170);
+  const mp = Number(o.metersPerPixel ?? grid.metersPerPixel);
+  const metersPerPixel = Number.isFinite(mp) && mp > 0 ? mp : null;
+
+  const startCell = snapToWalkableCell(grid, from.x, from.y, snapMaxRing);
+  const goalCell = snapToWalkableCell(grid, to.x, to.y, snapMaxRing);
+  if (startCell < 0 || goalCell < 0) {
+    return {
+      ok: false,
+      reachable: false,
+      reason: 'no_walkable_cell',
+      totalCost: Infinity,
+      cellCount: 0,
+      cliffCells: 0,
+      points: [],
+      stats: null,
+    };
+  }
+
+  if (startCell === goalCell) {
+    const p0 = { x: round1(from.x), y: round1(from.y), z: round1(grid.zAt(from.x, from.y)) };
+    const p1 = { x: round1(to.x), y: round1(to.y), z: round1(grid.zAt(to.x, to.y)) };
+    const pts = dist2d(p0.x, p0.y, p1.x, p1.y) > 0.5 ? [p0, p1] : [p0, { ...p1 }];
+    const st = computePathStats(pts, grid, { cliffThresholdZ, metersPerPixel, boundaryPolygon: grid.boundaryPolygon });
+    return {
+      ok: true,
+      reachable: true,
+      reason: 'ok',
+      totalCost: 0,
+      cellCount: 1,
+      cliffCells: cells.isCliff[startCell] === 1 ? 1 : 0,
+      points: pts,
+      stats: {
+        waypointCount: st.waypointCount,
+        totalLengthPx: round1(st.totalLengthPx),
+        totalLengthMeters: st.totalLengthMeters === null ? null : round1(st.totalLengthMeters),
+        meanAbsDeltaZ: round1(st.meanAbsDeltaZ),
+        p95AbsDeltaZ: round1(st.p95AbsDeltaZ),
+        maxAbsDeltaZ: round1(st.maxAbsDeltaZ),
+        steepSegmentCount: st.steepSegmentCount,
+        outOfBoundsCount: st.outOfBoundsCount,
+      },
+    };
+  }
+
+  const router = (o.router && typeof o.router.findPath === 'function')
+    ? o.router
+    : createGridRouter(grid, {
+        cliffThresholdZ,
+        slopeWeight: num(o.slopeWeight, DEFAULTS.slopeWeight),
+        cliffPenalty: num(o.cliffPenalty, DEFAULTS.cliffPenalty),
+        cliffHeightWeight: num(o.cliffHeightWeight, DEFAULTS.cliffHeightWeight),
+        maxNodes: num(o.maxNodes, 60000),
+      });
+
+  const cellPath = router.findPath(startCell, goalCell);
+  if (!cellPath || cellPath.length === 0) {
+    return {
+      ok: false,
+      reachable: false,
+      reason: 'unreachable',
+      totalCost: Infinity,
+      cellCount: 0,
+      cliffCells: 0,
+      points: [],
+      stats: null,
+    };
+  }
+
+  let cliffCells = 0;
+  const rawPts = [];
+  for (let i = 0; i < cellPath.length; i += 1) {
+    const idx = cellPath[i];
+    if (cells.isCliff[idx] === 1) cliffCells += 1;
+    const gx = idx % cols;
+    const gy = (idx - gx) / cols;
+    const center = grid.cellCenter(gx, gy);
+    rawPts.push({ x: center.x, y: center.y });
+  }
+  rawPts[0] = { x: from.x, y: from.y };
+  rawPts[rawPts.length - 1] = { x: to.x, y: to.y };
+
+  const segmentFlatSafe = makeSegmentFlatSafe(grid, cliffThresholdZ);
+  let pts = flattenByFlatLineOfSight(rawPts, segmentFlatSafe);
+  pts = roundAndSubdivide(pts, { passes: smoothPasses, maxSegmentPx, cornerRoundDeg });
+  pts = enforceBoundaryInside(pts, grid, maxSegmentPx);
+  pts = pts.map((p) => ({
+    x: round1(p.x),
+    y: round1(p.y),
+    z: round1(grid.zAt(p.x, p.y)),
+  }));
+  // Ensure at least 2 waypoints for downstream route followers even on very short hops
+  if (pts.length === 1) pts.push({ x: round1(to.x), y: round1(to.y), z: round1(grid.zAt(to.x, to.y)) });
+
+  const totalCost = typeof router.getLastCost === 'function' ? router.getLastCost() : 0;
+  const st = computePathStats(pts, grid, { cliffThresholdZ, metersPerPixel, boundaryPolygon: grid.boundaryPolygon });
+
+  return {
+    ok: true,
+    reachable: true,
+    reason: 'ok',
+    totalCost: round1(totalCost),
+    cellCount: cellPath.length,
+    cliffCells,
+    points: pts,
+    stats: {
+      waypointCount: st.waypointCount,
+      totalLengthPx: round1(st.totalLengthPx),
+      totalLengthMeters: st.totalLengthMeters === null ? null : round1(st.totalLengthMeters),
+      meanAbsDeltaZ: round1(st.meanAbsDeltaZ),
+      p95AbsDeltaZ: round1(st.p95AbsDeltaZ),
+      maxAbsDeltaZ: round1(st.maxAbsDeltaZ),
+      steepSegmentCount: st.steepSegmentCount,
+      outOfBoundsCount: st.outOfBoundsCount,
+    },
+  };
+}
+
+/**
+ * Pick the terrain-cost-cheapest anchor (e.g. teleport / spawn / base) to reach a target point,
+ * comparing the top-K Euclidean-nearest candidates via a single reusable A* router.
+ */
+function pickCheapestAnchor(opts = {}) {
+  const o = (opts && typeof opts === 'object') ? opts : {};
+  if (!Array.isArray(o.anchors) || o.anchors.length === 0) {
+    throw new Error('meo.nav.pickCheapestAnchor 需要非空 anchors 数组（每项至少包含 { x, y }）');
+  }
+  const target = normalizePoint2d(o.target);
+  if (!target) {
+    throw new Error('meo.nav.pickCheapestAnchor 需要合法目标坐标 target（{ x, y } 或 [x, y]）');
+  }
+  const grid = isTerrainGrid(o.terrainGrid) ? o.terrainGrid : buildTerrainGrid(o);
+  const topK = clamp(Math.round(num(o.topK, 8)), 1, 64);
+  const cliffThresholdZ = Math.max(0.5, num(o.cliffThresholdZ, grid.cliffThresholdZ));
+
+  const validCandidates = [];
+  for (const raw of o.anchors) {
+    const pt = normalizePoint2d(raw);
+    if (!pt) continue;
+    validCandidates.push({
+      anchor: raw,
+      x: pt.x,
+      y: pt.y,
+      euclidPx: dist2d(target.x, target.y, pt.x, pt.y),
+    });
+  }
+  if (validCandidates.length === 0) {
+    throw new Error('meo.nav.pickCheapestAnchor 的 anchors 中没有包含有效 { x, y } 坐标的项');
+  }
+  validCandidates.sort((a, b) => a.euclidPx - b.euclidPx);
+  const pool = validCandidates.slice(0, topK);
+
+  // Share one A* scratch-buffer router across all K anchor evaluations (zero repeated TypedArray allocs)
+  const router = createGridRouter(grid, {
+    cliffThresholdZ,
+    slopeWeight: num(o.slopeWeight, DEFAULTS.slopeWeight),
+    cliffPenalty: num(o.cliffPenalty, DEFAULTS.cliffPenalty),
+    cliffHeightWeight: num(o.cliffHeightWeight, DEFAULTS.cliffHeightWeight),
+    maxNodes: num(o.maxNodes, 60000),
+  });
+
+  let best = null;
+  const candidates = [];
+  for (const cand of pool) {
+    const route = planTerrainPath({
+      ...o,
+      terrainGrid: grid,
+      from: { x: cand.x, y: cand.y },
+      to: target,
+      cliffThresholdZ,
+      router,
+    });
+    candidates.push({
+      id: cand.anchor?.id ?? null,
+      name: cand.anchor?.name ?? null,
+      x: cand.x,
+      y: cand.y,
+      euclidPx: round1(cand.euclidPx),
+      reachable: route.ok,
+      totalCost: route.ok ? route.totalCost : null,
+      lengthPx: route.ok ? route.stats.totalLengthPx : null,
+      maxAbsDeltaZ: route.ok ? route.stats.maxAbsDeltaZ : null,
+      cliffCells: route.ok ? route.cliffCells : null,
+    });
+    if (!route.ok) continue;
+    if (
+      !best
+      || route.totalCost < best.route.totalCost - 1e-6
+      || (Math.abs(route.totalCost - best.route.totalCost) <= 1e-6 && cand.euclidPx < best.euclidPx)
+    ) {
+      best = { cand, route };
+    }
+  }
+
+  const euclideanNearest = pool[0]?.anchor || null;
+  return {
+    ok: Boolean(best),
+    reason: best ? 'ok' : 'no_reachable_anchor',
+    anchor: best ? best.cand.anchor : null,
+    euclidPx: best ? round1(best.cand.euclidPx) : null,
+    totalCost: best ? best.route.totalCost : Infinity,
+    points: best ? best.route.points : [],
+    cliffCells: best ? best.route.cliffCells : 0,
+    stats: best ? best.route.stats : null,
+    euclideanNearest,
+    changedFromEuclidean: Boolean(best && euclideanNearest && best.cand.anchor !== euclideanNearest),
+    candidates,
+  };
+}
+
 module.exports = {
   buildTerrainGrid,
   planFlatCoverageRoute,
   evaluateRouteTerrain,
-  // exported internals (unit-testable pure helpers)
+  planTerrainPath,
+  pickCheapestAnchor,
+  // exported internals (unit-testable & internally reusable kernels)
+  createGridRouter,
+  multiSourceDijkstra,
   normalizeWorldSize,
   normalizePolygon,
   snapToWalkableCell,

@@ -35,12 +35,13 @@
  *     `max_total_runs` / `dry_run`) plus a full per-target report.
  */
 
-const { cycleKeyFor } = require('./pipeline');
-const { StopRun } = require('./primitives');
-
-function isStopError(err) {
-  return Boolean(err && (err instanceof StopRun || err.name === 'StopRun'));
-}
+const {
+  cycleKeyFor,
+  safeCheckpointName,
+  loadCheckpointJson,
+  saveCheckpointJson,
+} = require('./checkpoint');
+const { isStopError, sdkSleep } = require('./primitives');
 
 const REASON = {
   COMPLETED: 'completed',
@@ -53,17 +54,6 @@ const REASON = {
 function finiteOr(v, fallback) {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
-}
-
-function safeName(name) {
-  return String(name || 'target_farm').replace(/[^A-Za-z0-9_.\u4e00-\u9fa5-]/g, '_').slice(0, 64) || 'target_farm';
-}
-
-function defaultSleep(ms) {
-  return new Promise((resolve) => {
-    const t = setTimeout(resolve, Math.max(0, ms));
-    if (typeof t.unref === 'function') t.unref();
-  });
 }
 
 /**
@@ -101,28 +91,6 @@ function normalizeTargets(targetsIn) {
       index: i,
     };
   });
-}
-
-function loadCheckpoint(sdk, checkpointPath) {
-  if (typeof sdk?.readDataFile !== 'function') return null;
-  try {
-    const raw = sdk.readDataFile(checkpointPath);
-    if (!raw) return null;
-    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    return (parsed && typeof parsed === 'object') ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveCheckpoint(sdk, checkpointPath, state) {
-  if (typeof sdk?.writeDataFile !== 'function') return { ok: false, error: 'sdk.writeDataFile 不可用' };
-  try {
-    sdk.writeDataFile(checkpointPath, JSON.stringify(state, null, 2));
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: String(e?.message || e) };
-  }
 }
 
 function distOf(a, b) {
@@ -198,7 +166,7 @@ async function runTargetFarm(sdk, opts = {}) {
   const readQuota = typeof options.readQuota === 'function' ? options.readQuota : null;
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const checkpointPath = String(
-    options.checkpointPath || `pipeline/${safeName(name)}.json`,
+    options.checkpointPath || `pipeline/${safeCheckpointName(name, 'target_farm')}.json`,
   ).trim();
   const persistEnabled = options.persist !== false;
 
@@ -207,7 +175,7 @@ async function runTargetFarm(sdk, opts = {}) {
     : () => Date.now();
   const sleepFn = typeof options.sleep === 'function'
     ? options.sleep
-    : defaultSleep;
+    : (ms) => sdkSleep(sdk, ms / 1000);
   const log = (msg, level = 'info') => {
     if (typeof sdk?.log === 'function') sdk.log(`[TargetFarm:${name}] ${msg}`, level);
   };
@@ -216,7 +184,7 @@ async function runTargetFarm(sdk, opts = {}) {
   const cycleKey = String(options.cycleKey || cycleKeyFor(startedAt, resetHour));
 
   // ── 1. Per-target ledger (restored from the checkpoint of the same daily cycle) ──
-  const loaded = (persistEnabled || resume) ? loadCheckpoint(sdk, checkpointPath) : null;
+  const loaded = (persistEnabled || resume) ? loadCheckpointJson(sdk, checkpointPath) : null;
   const sameCycle = Boolean(loaded && String(loaded.cycleKey || '') === cycleKey);
   const checkpointValid = Boolean(loaded && typeof loaded.targets === 'object' && loaded.targets);
   const restore = (resume && sameCycle && checkpointValid) ? loaded.targets : {};
@@ -276,7 +244,7 @@ async function runTargetFarm(sdk, opts = {}) {
         lastError: row.lastError,
       };
     }
-    const res = saveCheckpoint(sdk, checkpointPath, state);
+    const res = saveCheckpointJson(sdk, checkpointPath, state);
     if (!res.ok) {
       checkpointError = res.error || 'unknown';
       log(`断点写入失败：${checkpointError}`, 'warn');

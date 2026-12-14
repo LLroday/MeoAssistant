@@ -324,3 +324,28 @@
    - 只要高性能内核已安装并处于健康态，默认 `auto` 模式应让常规高频热路径真正吃到加速收益（如 `match_template` 默认走 OpenCV Pro + SHM、子会话无遮挡桌面默认走 `fast_screen`、ONNX OCR 优先走零拷贝 SHM），避免“状态页显示 Pro 已开启，实际 90% 调用仍在跑基础慢速路径”。
 4. **异构加速一切以实机基准为准，拒绝“上 GPU 就一定快”的教条（Benchmark Every Accelerator）**：
    - 不同模型对硬件的亲和性完全不同：**固定静态输入尺寸**的模型（如 YOLO `640×640` `detect_onnx`）在 DirectML GPU 上编译一次即可获得数倍加速；而**动态变宽串行多框模型**（如每帧 40 个不同宽度裁剪框的 PP-OCR）在 DirectML 下会因频繁重编译算子与同步开销反而慢于多核 CPU，此时正确的满血方案是 **CPU 宽度分桶 Batch 推理（`batch=8` + 扁平张量，实测提速 ~3×）+ 零拷贝 SHM（端到端再降 ~24%）**。所有加速策略必须用真实样本跑完 A/B 实测再定默认路由。
+
+---
+
+## 十七、引擎防杂糅收敛铁律、零私有埋藏内核与 `StopRun` 透传红线（2026-12 GAP-96~101 架构复盘沉淀）
+
+> **根因复盘**：GAP-96 ~ GAP-101 集中落地了 6 项完全通用的引擎原语后，源码审计揭示了一类极易在高速迭代中滋生的“隐性技术债”：① 看似零游戏污染，但内部实现却在 5~6 个模块里各自复制粘贴 `isStopError` / `sleep` / `loadCheckpoint` / `regionDiff` 翻页校验；② 高价值核心算法（如 `coverage-planner.js` 里的地形加权 A* `createGridRouter`、`ui-state-machine.js` 里的单帧懒缓存 `createTickFrame`）被当成文件私有函数埋藏起来，导致下游任务流被迫重新手写 180 行二叉堆 A*、同域新模块重复截图；③ 若干新模块的 `catch` 块漏掉了 `StopRun` 透传或直接使用裸 `setTimeout`，导致用户点击“停止”时被误判为业务失败或卡住冷却休眠；④ `SDK_CATALOG` 突破 100+ 后，若不加节制地把“顺序拼接回调”的薄壳都提升成顶层 API，引擎表面积会快速膨胀杂糅。
+
+**四条架构收敛与工程卫生铁律**：
+
+1. **严守「算法/状态机不可替代性」准入门槛（Anti-Bloat Gate）**：
+   - 新增顶层 `meo.*` 原语前，必须先检索 `SDK_CATALOG` 与现有 `src/engine/*`：如果某能力只是把 3~5 个用户回调串成直线模板（如固定步骤的重试包装），优先收口为 `FLOW_RECIPES` 配方或作为现有原语的可选策略；只有真正封装了**不可替代的核心算法、图/状态机调度、跨帧融合或容错闭环**（如多源 Dijkstra/加权 A*、有向图 BFS 过场导航、多目标冷却轮转调度器）的能力，才配占用新的顶层 API。
+2. **零私有埋藏内核（Zero Hidden Kernels）**：
+   - 引擎内部一旦提炼出高复用的纯内核算法或通用原语，必须同步导出并上下贯通，严禁“关在文件里自己用”：
+     - 地形寻路：`createGridRouter` / `multiSourceDijkstra` 必须向上暴露为 `meo.nav.planTerrainPath` 与 `meo.nav.pickCheapestAnchor`，杜绝任何任务流或上层模块手写二叉堆 A*；
+     - UI 单帧共享：`ui-state-machine.js` 的 `createTickFrame` 导出并接入 `ui-navigator.js` 的每轮 `classifyOnce`（通过 `ctx.frame` 共享一次懒截图与 OCR 缓存）；
+     - 翻页差分校验：`ui-paginated-list.js` 的 `performPageAdvance` / `advancePageVerified` 导出并由 `ui-grid-sweeper.js` 直接复用。
+3. **跨模块基础件单源归口（Single-Source Shared Primitives）**：
+   - 协作中止判定 `isStopError(err)` 与可中断休眠 `sdkSleep(sdk, sec)` 统一归口 `src/engine/primitives.js`；
+   - 每日重置周期 `cycleKeyFor(now, resetHour)` 与 JSON 断点读写 `loadCheckpointJson` / `saveCheckpointJson` / `safeCheckpointName` 统一归口 `src/engine/checkpoint.js`；
+   - 禁止任何新模块在文件头重复内联 `isStopError` / `sleepMs` / `loadCheckpoint` 副本。
+4. **协作中止必透传 + 拒绝裸 `setTimeout` + 子流程共享 `ctx.vars` 必清零**：
+   - `src/engine/*` 内**每一处** `catch (e)` 与 `.catch((e) => ...)` 必须以 `if (isStopError(e)) throw e;` 开头，确保用户点“停止”瞬间穿透退出而不是被计入失败重试；
+   - 引擎内所有冷却等待、重试退避与轮询节拍一律调用 `sdkSleep(sdk, sec)`（优先 `sdk.sleep`），严禁裸用 `setTimeout` 屏蔽暂停/停止；
+   - `executor.runtime.variables`（`ctx.vars`）在父流程与 `runSubflow` 间共享是既有契约，凡在循环中多次调用同一子流程并读取其写入的变量（如 `stop_reason` / `efficacy_rate`），每次调用前**必须**显式重置这些变量，杜绝上次结果串味到本次判定。
+

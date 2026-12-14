@@ -23,13 +23,14 @@
 - **合理归属边界**：只有真正属于单一游戏/应用的数据与配置（按键映射、界面坐标比例、素材模板、路线坐标、业务规则）才留在用户本地 `data/` 或外部任务流包中。
 
 ### 2. 戴「引擎侧 · 通用平台架构师帽」时
-在修改 `src/` 或 `tools/` 下任何代码前，先通过 **「通用平台五问门禁（5-Question Gate）」**：
+在修改 `src/` 或 `tools/` 下任何代码前，先通过 **「通用平台六问门禁（6-Question Gate）」**：
 
 1. **三类异构场景检验（Cross-Genre Test）**：把触发本次需求的场景替换成另外 3 种完全不同的场景（如 *3D 开放世界 / 2D 策略卡牌 / 竞速或桌面办公软件*），这套 API 名称、参数模型与行为语义是否依然自然成立？
 2. **职能分层与解耦检验（Separation of Concerns）**：是否清晰分离了 **感知（Perception）**、**策略/控制律（Policy）**、**输入执行（Actuator）**、**状态持久化（Persistence）** 与 **导入/导出适配（Adapter）**？严禁把单一场景的键位、像素坐标或颜色先验写死在通用引擎算法中。
 3. **零游戏特化红线（Zero Game-Specific Pollution）**：`src/engine/`、`src/backend/`、`src/shared/`、`src/ui/` 与 `tools/` 内严禁出现任何具体游戏名称、专有玩法术语、第三方单一游戏格式或单项目 ID 特判分支。
 4. **终端用户简洁度检验（User Ergonomics）**：不接触源码的用户，能否只靠公开 SDK / 蓝图节点与少量声明式高层预设，简洁可靠地完成同类任务？
 5. **可发现性与防呆检验（Discoverability & Weak-Agent Proofing）**：UI 节点说明、内置引擎手册、MCP 工具/资源与 `validate_flow` 静态校验是否同步覆盖该能力？
+6. **非冗余与内核收敛检验（Anti-Bloat & Kernel Consolidation Gate）**：动手前先盘点现有 `SDK_CATALOG` 与 `src/engine/*` 内部模块——① 能否通过给现有原语补少量正交选项或沉淀为 `FLOW_RECIPES` 配方解决？② 若确需新增公开 API，必须封装**不可替代的真实算法/状态机/调度/感知内核**，严禁把几段用户回调简单串成顺序模板就占用新顶层 API；③ 内部沉淀出的通用子算法（如加权 A*、单帧缓存、差分翻页校验、周期断点持久化）必须**导出并被同域模块复用（Zero Hidden Kernels）**，禁止私有埋藏导致下游或兄弟模块重复造轮子。
 
 ---
 
@@ -53,4 +54,8 @@
 2. **复用成熟内核，不重复造轮子**：已有实机验证稳固的控制与感知内核（如 `RouteFollower`、统一坐标映射、`RealtimeController`）应抽离复用，避免在子模块里重写降级控制循环。
 3. **离线量化验证优先**：新增视觉/朝向/状态锚点算法优先在离线真实正负样本上验证精度与误报率后再做实机集成。
 4. **满血度先验核查与零静默降级遥测**：带可选高性能内核与基础回退通道的能力（ONNX OCR / OpenCV Pro / DirectML GPU / SHM / DXGI）必须在 `/api/health` 与状态接口中显式披露 `effective_backend`、`readiness.status`（`full_power` / `degraded`）及缺失项修复提示，严禁用笼统 `ready: true` 掩盖降级；任何 GPU/批处理加速策略必须经真实样本 A/B 基准验证后再确定默认路由。
-5. **持续沉淀文档**：非显而易见的根因定位与通用工程反模式及时沉淀至 `docs/dev/DESIGN_PRINCIPLES.md`，通用能力演进记录至 `docs/dev/ENGINE_GAPS.md`。
+5. **协作中止透传、可中断休眠与共享变量卫生（`StopRun` / `sdkSleep` / `ctx.vars` 铁律）**：
+   - `src/engine/*` 内所有 `try/catch` 与 `.catch()` 必须优先 `if (isStopError(e)) throw e;`（统一复用 `src/engine/primitives.js`），严禁将用户暂停/停止信号吞成普通重试或失败；
+   - 引擎内部所有轮询、重试退避与冷却等待必须统一走 `sdkSleep(sdk, sec)`（优先 `sdk.sleep`），严禁裸用 `setTimeout` 阻塞暂停/停止；
+   - `ctx.vars`（`executor.runtime.variables`）在父子流程间共享，循环调用同一子流程前必须显式清零输出变量，防止上轮结果串味。
+6. **持续沉淀文档**：非显而易见的根因定位与通用工程反模式及时沉淀至 `docs/dev/DESIGN_PRINCIPLES.md`，通用能力演进记录至 `docs/dev/ENGINE_GAPS.md`。

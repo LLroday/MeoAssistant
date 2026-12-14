@@ -1,10 +1,12 @@
 'use strict';
 
-const { StopRun } = require('./primitives');
-
-function isStopError(err) {
-  return Boolean(err && (err instanceof StopRun || err.name === 'StopRun'));
-}
+const { isStopError } = require('./primitives');
+const {
+  cycleKeyFor,
+  safeCheckpointName,
+  loadCheckpointJson,
+  saveCheckpointJson,
+} = require('./checkpoint');
 
 /**
  * GAP-98: Universal Resumable Multi-Stage Pipeline & Quota Loop (`meo.pipeline.run` /
@@ -28,25 +30,6 @@ function isStopError(err) {
 function finiteOr(v, fallback) {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
-}
-
-function pad2(n) {
-  return String(n).padStart(2, '0');
-}
-
-/**
- * Compute the cycle key for a daily reset point.
- * With `resetHour = 4`, timestamps between 00:00 and 03:59 still belong to the previous day.
- */
-function cycleKeyFor(now, resetHour = 4) {
-  const d = new Date(now);
-  const hour = Math.max(0, Math.min(23, Math.floor(finiteOr(resetHour, 0))));
-  if (d.getHours() < hour) d.setDate(d.getDate() - 1);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-}
-
-function safeName(name) {
-  return String(name || 'pipeline').replace(/[^A-Za-z0-9_.\u4e00-\u9fa5-]/g, '_').slice(0, 64) || 'pipeline';
 }
 
 function stableSignature(value) {
@@ -89,28 +72,6 @@ function withTimeout(promise, timeoutSec, label = 'stage') {
   return Promise.race([promise, timeout]).finally(() => {
     if (timer) clearTimeout(timer);
   });
-}
-
-function loadCheckpoint(sdk, checkpointPath) {
-  if (typeof sdk?.readDataFile !== 'function') return null;
-  try {
-    const raw = sdk.readDataFile(checkpointPath);
-    if (!raw) return null;
-    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    return (parsed && typeof parsed === 'object') ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveCheckpoint(sdk, checkpointPath, state) {
-  if (typeof sdk?.writeDataFile !== 'function') return { ok: false, error: 'sdk.writeDataFile 不可用' };
-  try {
-    sdk.writeDataFile(checkpointPath, JSON.stringify(state, null, 2));
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: String(e?.message || e) };
-  }
 }
 
 /**
@@ -164,7 +125,7 @@ async function runPipeline(sdk, opts = {}) {
   const now = finiteOr(options.now, Date.now());
   const cycleKey = String(options.cycleKey || cycleKeyFor(now, resetHour));
   const checkpointPath = String(
-    options.checkpointPath || `pipeline/${safeName(name)}.json`,
+    options.checkpointPath || `pipeline/${safeCheckpointName(name, 'pipeline')}.json`,
   ).trim();
   const persistEnabled = options.persist !== false;
   const onStageStart = typeof options.onStageStart === 'function' ? options.onStageStart : null;
@@ -174,7 +135,7 @@ async function runPipeline(sdk, opts = {}) {
   };
 
   const startedAt = Date.now();
-  const loaded = (persistEnabled || resume) ? loadCheckpoint(sdk, checkpointPath) : null;
+  const loaded = (persistEnabled || resume) ? loadCheckpointJson(sdk, checkpointPath) : null;
   const sameCycle = Boolean(loaded && String(loaded.cycleKey || '') === cycleKey);
   const state = {
     version: 1,
@@ -194,7 +155,7 @@ async function runPipeline(sdk, opts = {}) {
   const persist = () => {
     if (!persistEnabled) return;
     state.updatedAt = new Date().toISOString();
-    const res = saveCheckpoint(sdk, checkpointPath, state);
+    const res = saveCheckpointJson(sdk, checkpointPath, state);
     if (!res.ok) {
       checkpointError = res.error || 'unknown';
       log(`断点写入失败：${checkpointError}`, 'warn');

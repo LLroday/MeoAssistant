@@ -15,11 +15,7 @@
  */
 
 const { selectNearestMapPin } = require('../ui-map-pin');
-const { StopRun } = require('../primitives');
-
-function isStopError(err) {
-  return Boolean(err && (err instanceof StopRun || err.name === 'StopRun'));
-}
+const { isStopError, sdkSleep } = require('../primitives');
 
 function num(value, fallback) {
   const n = Number(value);
@@ -153,7 +149,7 @@ async function teleportToCoord(sdk, opts = {}) {
         if (sw === false) {
           lastResult = { ok: false, reason: 'switch_region_failed', attempt };
           log(`[Teleport] 第 ${attempt} 次切区 ${ctx.region} 失败`);
-          if (attempt < maxAttempts) await sleepSec(sdk, betweenAttemptsSec);
+          if (attempt < maxAttempts) await sdkSleep(sdk, betweenAttemptsSec);
           continue;
         }
       }
@@ -164,7 +160,7 @@ async function teleportToCoord(sdk, opts = {}) {
         if (fr === false) {
           lastResult = { ok: false, reason: 'focus_target_failed', attempt };
           log(`[Teleport] 第 ${attempt} 次无法把地图聚焦到目标坐标`);
-          if (attempt < maxAttempts) await sleepSec(sdk, betweenAttemptsSec);
+          if (attempt < maxAttempts) await sdkSleep(sdk, betweenAttemptsSec);
           continue;
         }
       } else if (usePinSelect) {
@@ -177,20 +173,20 @@ async function teleportToCoord(sdk, opts = {}) {
         if (!pin || pin.ok !== true) {
           lastResult = { ok: false, reason: 'pin_not_found', attempt, pin };
           log(`[Teleport] 第 ${attempt} 次未找到可点击的传送针（${pin?.reason || 'no_valid_pin'}）`);
-          if (attempt < maxAttempts) await sleepSec(sdk, betweenAttemptsSec);
+          if (attempt < maxAttempts) await sdkSleep(sdk, betweenAttemptsSec);
           continue;
         }
         ctx.pin = pin;
       }
 
-      if (settleMs > 0) await sleepSec(sdk, settleMs / 1000);
+      if (settleMs > 0) await sdkSleep(sdk, settleMs / 1000);
 
       // 4) Confirm teleport (button / popup)
       const confirmed = await confirmTeleport(ctx);
       if (confirmed === false) {
         lastResult = { ok: false, reason: 'confirm_failed', attempt, pin };
         log(`[Teleport] 第 ${attempt} 次点击确认传送未生效`);
-        if (attempt < maxAttempts) await sleepSec(sdk, betweenAttemptsSec);
+        if (attempt < maxAttempts) await sdkSleep(sdk, betweenAttemptsSec);
         continue;
       }
 
@@ -206,7 +202,7 @@ async function teleportToCoord(sdk, opts = {}) {
           arrival: arrival && typeof arrival === 'object' ? arrival : null,
         };
         log(`[Teleport] 第 ${attempt} 次等待落地超时或被中断`);
-        if (attempt < maxAttempts) await sleepSec(sdk, betweenAttemptsSec);
+        if (attempt < maxAttempts) await sdkSleep(sdk, betweenAttemptsSec);
         continue;
       }
 
@@ -218,7 +214,7 @@ async function teleportToCoord(sdk, opts = {}) {
         if (!found) {
           lastResult = { ok: false, reason: 'arrival_pose_lost', attempt, pin, arrival: pose || null };
           log(`[Teleport] 第 ${attempt} 次落地后无法定位当前坐标`);
-          if (attempt < maxAttempts) await sleepSec(sdk, betweenAttemptsSec);
+          if (attempt < maxAttempts) await sdkSleep(sdk, betweenAttemptsSec);
           continue;
         }
         const landed = { x: Number(pose.x), y: Number(pose.y) };
@@ -234,7 +230,7 @@ async function teleportToCoord(sdk, opts = {}) {
             arrivalTolerancePx,
           };
           log(`[Teleport] 第 ${attempt} 次落地坐标偏差 ${Math.round(distPx)}px > 容差 ${arrivalTolerancePx}px`);
-          if (attempt < maxAttempts) await sleepSec(sdk, betweenAttemptsSec);
+          if (attempt < maxAttempts) await sdkSleep(sdk, betweenAttemptsSec);
           continue;
         }
         return {
@@ -274,7 +270,7 @@ async function teleportToCoord(sdk, opts = {}) {
         error: e?.message || String(e),
       };
       log(`[Teleport] 第 ${attempt} 次传送抛错：${e?.message || e}`);
-      if (attempt < maxAttempts) await sleepSec(sdk, betweenAttemptsSec);
+      if (attempt < maxAttempts) await sdkSleep(sdk, betweenAttemptsSec);
     }
   }
 
@@ -285,15 +281,6 @@ async function teleportToCoord(sdk, opts = {}) {
   err.result = lastResult || { ok: false, reason: 'unknown', attempts };
   err.logs = logs;
   throw err;
-}
-
-async function sleepSec(sdk, sec) {
-  if (!(sec > 0)) return;
-  if (typeof sdk?.sleep === 'function') {
-    await sdk.sleep(sec);
-    return;
-  }
-  await new Promise((resolve) => setTimeout(resolve, sec * 1000));
 }
 
 module.exports = {
