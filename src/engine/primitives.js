@@ -37,7 +37,7 @@ function isStopError(err) {
 
 /**
  * Pause/stop-aware sleep helper shared across all engine modules.
- * Prefers `sdk.sleep(sec)` so Pause/Stop cancels promptly; falls back to an unref'd timer.
+ * Prefers `sdk.sleep(sec)` so Pause/Stop cancels promptly; falls back to a standard timer.
  */
 async function sdkSleep(sdk, sec) {
   const waitSec = Number(sec);
@@ -47,8 +47,7 @@ async function sdkSleep(sdk, sec) {
     return;
   }
   await new Promise((resolve) => {
-    const t = setTimeout(resolve, waitSec * 1000);
-    if (typeof t.unref === 'function') t.unref();
+    setTimeout(resolve, waitSec * 1000);
   });
 }
 
