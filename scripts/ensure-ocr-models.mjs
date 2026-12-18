@@ -79,17 +79,20 @@ async function downloadWithSha256(url, destPath) {
 function extractZip(zipPath, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   if (process.platform === 'win32') {
-    const ps = spawnSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-Command',
-        `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
-      ],
-      { stdio: 'inherit' },
-    );
-    if (ps.status !== 0) {
-      throw new Error(`Expand-Archive failed with exit code ${ps.status}`);
+    // Prefer built-in bsdtar (C:\Windows\System32\tar.exe) — avoids PowerShell 5.1/7 PSModulePath
+    // conflicts with Expand-Archive on GitHub Actions windows-latest and extracts ~5x faster.
+    const tarRes = spawnSync('tar.exe', ['-xf', zipPath, '-C', destDir], { stdio: 'inherit' });
+    if (tarRes.status === 0) return;
+
+    // Fallback: PowerShell 7 (pwsh) or .NET ZipFile via Windows PowerShell (no Archive module)
+    const psCmd = `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${zipPath.replace(/'/g, "''")}', '${destDir.replace(/'/g, "''")}', $true)`;
+    const pwsh = spawnSync('pwsh', ['-NoProfile', '-Command', psCmd], { stdio: 'inherit' });
+    if (pwsh.status === 0) return;
+
+    const ps5Cmd = `Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [System.IO.Compression.ZipFile]::OpenRead('${zipPath.replace(/'/g, "''")}'); try { foreach ($e in $z.Entries) { $out = Join-Path '${destDir.replace(/'/g, "''")}' $e.FullName; if (-not $e.Name) { New-Item -ItemType Directory -Force -Path $out | Out-Null } else { New-Item -ItemType Directory -Force -Path (Split-Path $out -Parent) | Out-Null; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $out, $true) } } } finally { $z.Dispose() }`;
+    const ps5 = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps5Cmd], { stdio: 'inherit' });
+    if (ps5.status !== 0) {
+      throw new Error(`Zip extraction failed (tar=${tarRes.status}, pwsh=${pwsh.status}, ps5=${ps5.status})`);
     }
     return;
   }

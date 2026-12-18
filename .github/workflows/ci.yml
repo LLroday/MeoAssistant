@@ -33,6 +33,11 @@ jobs:
       - name: Build native helpers, MCP bundle, and UI
         run: npm run build:all
 
+      - name: Fetch pinned ONNX PP-OCRv4 & PP-OCRv5 weights
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm run fetch:ocr-models
+
       - name: Verify release package prerequisites
         run: npm run dist:verify
 
