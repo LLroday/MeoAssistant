@@ -83,9 +83,12 @@ async function buildScanChecks(ctx, items) {
       if (when.direction) chk.direction = text(when.direction, 'ltr');
       if (when.fillMode) chk.fillMode = text(when.fillMode, 'extent');
       if (when.minSliceCoverage !== undefined) chk.minSliceCoverage = num(when.minSliceCoverage, 0.3);
-      if (when.minFillRatio !== undefined) chk.minFillRatio = num(when.minFillRatio, 0.02);
-      if (when.maxFillRatio !== undefined) chk.maxFillRatio = num(when.maxFillRatio, 1.0);
-      if (when.gapTolerance !== undefined) chk.gapTolerance = Math.max(0, Math.round(num(when.gapTolerance, 8) * rScale));
+      const minFillVal = when.minFillRatio !== undefined ? when.minFillRatio : when.minFill;
+      if (minFillVal !== undefined) chk.minFillRatio = num(minFillVal, 0.02);
+      const maxFillVal = when.maxFillRatio !== undefined ? when.maxFillRatio : when.maxFill;
+      if (maxFillVal !== undefined) chk.maxFillRatio = num(maxFillVal, 1.0);
+      const gapVal = when.gapTolerance !== undefined ? when.gapTolerance : when.maxGapCols;
+      if (gapVal !== undefined) chk.gapTolerance = Math.max(0, Math.round(num(gapVal, 8) * rScale));
     } else if (kind === 'radial_fill') {
       copyColorPredParams(when, chk);
       if (when.cx !== undefined && when.cy !== undefined) {
@@ -97,11 +100,14 @@ async function buildScanChecks(ctx, items) {
       }
       if (when.rInner !== undefined) chk.rInner = Math.max(1, Math.round(num(when.rInner, 24) * rScale));
       if (when.rOuter !== undefined) chk.rOuter = Math.max(2, Math.round(num(when.rOuter, 34) * rScale));
-      if (when.sectors !== undefined) chk.sectors = integer(when.sectors, 36);
+      const sectorsVal = when.sectors !== undefined ? when.sectors : when.samples;
+      if (sectorsVal !== undefined) chk.sectors = integer(sectorsVal, 36);
       if (when.startAngleDeg !== undefined) chk.startAngleDeg = num(when.startAngleDeg, -90);
       if (when.clockwise !== undefined) chk.clockwise = boolean(when.clockwise, true);
-      if (when.minFillRatio !== undefined) chk.minFillRatio = num(when.minFillRatio, 0.85);
-      if (when.maxFillRatio !== undefined) chk.maxFillRatio = num(when.maxFillRatio, 1.0);
+      const rMinFill = when.minFillRatio !== undefined ? when.minFillRatio : when.minFill;
+      if (rMinFill !== undefined) chk.minFillRatio = num(rMinFill, 0.85);
+      const rMaxFill = when.maxFillRatio !== undefined ? when.maxFillRatio : when.maxFill;
+      if (rMaxFill !== undefined) chk.maxFillRatio = num(rMaxFill, 1.0);
       if (when.minInnerV !== undefined) chk.minInnerV = num(when.minInnerV, 0);
       if (when.maxInnerV !== undefined) chk.maxInnerV = num(when.maxInnerV, 100);
     } else if (kind === 'hsv_ratio') {

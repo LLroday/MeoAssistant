@@ -215,21 +215,89 @@ internal static partial class Program
         return img;
     }
 
+    private static void RemoveCaptureLocked(int id)
+    {
+        Bitmap oldBmp;
+        if (Captures.TryGetValue(id, out oldBmp))
+        {
+            try { oldBmp.Dispose(); } catch { }
+            Captures.Remove(id);
+        }
+        CaptureBgra.Remove(id);
+        long bytes;
+        if (CaptureBytes.TryGetValue(id, out bytes))
+        {
+            _totalCaptureBytes = Math.Max(0, _totalCaptureBytes - bytes);
+            CaptureBytes.Remove(id);
+        }
+    }
+
+    private static void EnforceCaptureBudgetLocked()
+    {
+        while (CaptureOrder.Count > 0 && !Captures.ContainsKey(CaptureOrder.Peek()))
+            CaptureOrder.Dequeue();
+
+        while (Captures.Count > MaxCaptureCount || (Captures.Count > MinCaptureKeep && _totalCaptureBytes > MaxCaptureBudgetBytes))
+        {
+            if (CaptureOrder.Count == 0) break;
+            int old = CaptureOrder.Dequeue();
+            if (!Captures.ContainsKey(old)) continue;
+            RemoveCaptureLocked(old);
+        }
+    }
+
     private static int StoreCapture(Bitmap bmp)
     {
         lock (CaptureLock)
         {
             int id = _nextCapture++;
+            long bmpBytes = Math.Max(0L, (long)bmp.Width * bmp.Height * 4L);
             Captures[id] = bmp;
+            CaptureBytes[id] = bmpBytes;
+            _totalCaptureBytes += bmpBytes;
             CaptureOrder.Enqueue(id);
-            while (CaptureOrder.Count > 64)
-            {
-                int old = CaptureOrder.Dequeue();
-                if (Captures.ContainsKey(old)) { Captures[old].Dispose(); Captures.Remove(old); }
-                if (CaptureBgra.ContainsKey(old)) CaptureBgra.Remove(old);
-            }
+            EnforceCaptureBudgetLocked();
             return id;
         }
+    }
+
+    private static void AttachCaptureBgraLocked(int id, ImageData data)
+    {
+        if (data == null || !Captures.ContainsKey(id)) return;
+        ImageData oldData;
+        long oldBgraBytes = (CaptureBgra.TryGetValue(id, out oldData) && oldData != null && oldData.Bgra != null)
+            ? oldData.Bgra.Length
+            : 0L;
+        long newBgraBytes = data.Bgra != null ? data.Bgra.Length : 0L;
+        CaptureBgra[id] = data;
+        long cur = CaptureBytes.ContainsKey(id) ? CaptureBytes[id] : 0L;
+        long delta = newBgraBytes - oldBgraBytes;
+        CaptureBytes[id] = Math.Max(0L, cur + delta);
+        _totalCaptureBytes = Math.Max(0L, _totalCaptureBytes + delta);
+        EnforceCaptureBudgetLocked();
+    }
+
+    private static int ClearCapturesLocked(int keepCount)
+    {
+        int keep = Math.Max(0, keepCount);
+        int cleared = 0;
+        while (CaptureOrder.Count > 0 && !Captures.ContainsKey(CaptureOrder.Peek()))
+            CaptureOrder.Dequeue();
+        while (Captures.Count > keep && CaptureOrder.Count > 0)
+        {
+            int old = CaptureOrder.Dequeue();
+            if (!Captures.ContainsKey(old)) continue;
+            RemoveCaptureLocked(old);
+            cleared++;
+        }
+        if (keep == 0 && Captures.Count > 0)
+        {
+            var ids = new List<int>(Captures.Keys);
+            foreach (int id in ids) { RemoveCaptureLocked(id); cleared++; }
+            CaptureOrder.Clear();
+            _totalCaptureBytes = 0;
+        }
+        return cleared;
     }
 
     private static ImageData GetCaptureBgra(int id)
@@ -241,7 +309,7 @@ internal static partial class Program
             Bitmap bmp;
             if (!Captures.TryGetValue(id, out bmp)) throw new Exception("截图已失效，请重新截取");
             var data = ToBgra(bmp);
-            CaptureBgra[id] = data;
+            AttachCaptureBgraLocked(id, data);
             return data;
         }
     }
@@ -572,6 +640,21 @@ internal static partial class Program
             }
         }
         return Ok("ok", true, "shmName", shmName, "width", rw, "height", rh, "offsetX", region.X, "offsetY", region.Y, "bytes", totalBytes);
+    }
+
+    private static int ReleaseIdleShmSlots()
+    {
+        lock (ShmLock)
+        {
+            int count = ShmSlots.Count;
+            foreach (var kv in ShmSlots)
+            {
+                try { kv.Value.Dispose(); } catch { }
+            }
+            ShmSlots.Clear();
+            ShmSlotSizes.Clear();
+            return count;
+        }
     }
 
 }

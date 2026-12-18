@@ -62,8 +62,9 @@ const ENGINE_GUIDE_SECTIONS = [
     summary: '严格区分策略项、校准常量与运行时变量，让运行台清爽易用。',
     content: [
       '1. options（运行策略 · 引用：=opt.key / {opt.key} / meo.opt.key）：',
-      '   - 仅放每次运行前用户需要确认的高频策略（如运行分支、执行次数、阶段开关、优先级列表 priority_list、策略表 strategy_list）。',
-      '   - 会直接醒目展示在运行台卡片顶部，建议主任务流保持 0–5 项。',
+      '   - 仅放每次运行前用户需要确认的高频策略（如运行分支、执行次数、阶段开关、优先级列表 priority_list、策略表 strategy_list、通用排班队列 plan_list）。',
+      '   - 当需要配置“多目标排序 + 勾选启用 + 每行自定义配额/策略列 + 分组筛选/目录添加/动态绑定路线库（source: { kind: "routes", project: "$current" }）”时，优先使用声明式 type: "plan_list"（GAP-120），杜绝堆砌 5~6 个互相冲突的筛选下拉框与逗号文本。',
+      '   - 会直接醒目展示在运行台卡片顶部，建议主任务流保持 0–5 项（或用 group 分 2~3 个干净标签页）。',
       '2. params（流程参数 · 引用：=param.key / {param.key} / meo.param.key）：',
       '   - 放低频校准常量与子流程入参：窗口标题、启动命令、OCR 关键词、识别区域 region、固定按钮坐标、相似度阈值、超时秒数。',
       '   - 运行台默认折叠，修改不影响高频策略面板。',
@@ -107,9 +108,10 @@ const ENGINE_GUIDE_SECTIONS = [
       '- 创建或修改任务流策略后，务必通过 create_flow(spec) / build_flow(spec) / set_flow_spec 写入需求契约，这样后续陌生审查 Agent 也能准确判断“策略有没有写歪、红线有没有被破坏、速度是否达标”。',
       '- 审查老任务流若缺失 flow.spec 且模式非 unblock，应先结合现有流程向用户确认核心策略/红线/速度要求并调用 set_flow_spec 补全，切忌盲猜。',
       '',
-      '一点五、项目级目标环境机制知识库（project.knowledge · 跨任务流共享的破局关键）',
-      '- 目标应用/游戏的底层操控机制（如长按触发自动续跑、视角锁定特性）、界面/DPI 渲染特性、加载节奏与已知避雷属于全项目共享资产，存放在 project.knowledge（分类：controls / ui_quirks / timing / pitfalls / workflow）。',
-      '- 创建或审查前先调 list_project_knowledge({ project_id }) 阅读已知机制；若同一奇怪物理/交互现象连续修 2 轮仍未破局，必须暂停并向用户请教是否存在特殊机制，确认后立即调用 upsert_project_knowledge 沉淀供全项目复用！',
+      '一点五、项目级目标环境机制知识库（GAP-123 · 人机并行单一事实源）',
+      '- 目标应用/游戏的底层操控机制、核心规则、界面/DPI 标定、加载节奏与踩坑均以独立文件存放在 data/knowledge/<project>.json，同时面向用户可视化编辑与 Agent 精准检索。',
+      '- 渐进式省 Token 读取：先用 list_project_knowledge({ project_id, summary_only: true }) 浏览目录索引，再用 search_project_knowledge({ project_id, query, linked_screen, linked_flow, tags }) 基于本地 BM25 精准召回 Top-K，或用 get_project_knowledge({ project_id, ids }) 精读全文。',
+      '- 跨模块关联与用户锁定保护：沉淀新机制时推荐同时填写 tags 与 links（{ screens, flows, assets, configs }）便于按界面/任务流反查；若目标条目已被用户锁定（locked=true），Agent 写入不会静默覆写而是自动转为待审修订建议等待用户确认。',
       '',
       '二、三种实机盯屏审查模式（start_live_debug({ review_mode })）',
       '- full（全面四维验收 · 默认）：同时核对 ①需求策略对齐 ②实机视觉跑通 ③性能与速度画像（watch_run.perf_summary / get_run_perf）④健壮性与引擎原语利用率；若策略写歪必须结构修正，若速度明显低效必须做一轮实机提速对比。',
@@ -189,8 +191,8 @@ const ENGINE_GUIDE_SECTIONS = [
       '   - 渠道 A（应用内文档/设置页）：必要时先用 explore_action 打开目标应用的设置/键位说明/教学页 OCR 读取真实定义。',
       '   - 渠道 B（高频动作-效果因果探针）：用 probe_action_effect({ window_title, action, key, watch_regions, sensors }) 1 秒实测某个按键/长按/点击是否真的产生画面或状态变化，过滤无效键。',
       '   - 渠道 C（音画同步示教录帧 + 自动信号挖掘 + 离线 Precision/Recall 标定）：用户可直接在桌面端顶栏「示教」工坊或任意游戏内按全局热键 F8（可在设置修改）一键启停多模态示教录制，无需反复喊 Agent；录制完成后用 analyze_demo_triggers({ demo_id, target_key }) 反向自动挖掘 Top-K 视觉变化区域与音频飙升频段，再用 evaluate_sensors_on_demo({ demo_id, sensors, fusions, positive_keys }) 离线算出纯视觉/纯声音/音画融合的精确 Precision/Recall，再上线实测！',
-      '3. 【知识库证据分级、冲突清理与基准对照（project.knowledge + benchmarks）】：',
-      '   - 用户口述机制、应用内文档或探针实测结果，应立即通过 upsert_project_knowledge（支持 supersedes 自动替换旧假设，并自动返回 potential_conflicts 提醒）逐条结构化沉淀。',
+      '3. 【知识库证据分级、BM25 精准检索、锁定保护与基准对照（GAP-123 + benchmarks）】：',
+      '   - 优先通过 list_project_knowledge({ project_id, summary_only: true }) + search_project_knowledge({ project_id, query, linked_screen, linked_flow }) 按需精准查知识，避免全量倾倒稀释注意力；用户口述机制、应用内文档或探针实测结果应立即通过 upsert_project_knowledge（支持 tags / links / supersedes / potential_conflicts；遇 locked=true 条目自动转待审修订建议）结构化沉淀。',
       '   - 用 save_baseline_benchmark / compare_run_with_baseline 把人类手操或目标自带自动模式存为基准，每次迭代客观量化对比而非只看帧率。',
     ].join('\n'),
   },
@@ -326,8 +328,8 @@ const SDK_CATALOG = [
       { name: 'overrides', type: 'object', desc: '覆写子流程的 options / params 键值对' },
       { name: 'runOpts', type: '{ executionMode?: "inherit"|"local"|"child_session", throwOnFail?: boolean }', desc: 'throwOnFail 默认 true（子流程失败立即抛错）；传 false 时返回 { ok: false, status, error, vars }' },
     ],
-    returns: 'Promise<{ ok, status, steps, vars, error? }>',
-    example: 'const res = await meo.runSubflow("flow_xxx", { retry_limit: 3 });\n// 显式容错调用：\nconst soft = await meo.runSubflow("flow_opt", {}, { throwOnFail: false });\nif (!soft.ok) meo.log(soft.error, "warn");',
+    returns: 'Promise<{ ok, status, steps, result, vars, error? }>',
+    example: 'const res = await meo.runSubflow("flow_xxx", { retry_limit: 3 });\n// 直接获取脚本子流程 return 返回值（向下兼容 res.vars）：\nconst payload = res.result;\n// 显式容错调用：\nconst soft = await meo.runSubflow("flow_opt", {}, { throwOnFail: false });\nif (!soft.ok) meo.log(soft.error, "warn");',
     gotchas: '默认 throwOnFail=true，子流程报错或缺失时会直接终止主流程；若需自行降级处理请显式传 { throwOnFail: false }。',
     tags: ['subflow', '子流程', '跨会话', '模块复用', 'fail-loud'],
   },
@@ -375,14 +377,14 @@ const SDK_CATALOG = [
     name: 'meo.click',
     category: 'input',
     signature: 'await meo.click(x, y, opts = {})',
-    summary: '在客户区参考坐标 (x, y) 执行鼠标点击（自动应用虚拟坐标缩放、防遮挡穿透与拟人化偏移）。',
+    summary: '在客户区参考坐标 (x, y) 执行鼠标点击（自动应用虚拟坐标缩放、防遮挡穿透与拟人化偏移；高频网格/连点场景可传 fast: true 跳过拟人前摇与 35ms 硬停顿，单次点击耗时由 ~80ms 降至 ~25ms，GAP-126）。',
     params: [
       { name: 'x, y', type: 'number', desc: '窗口客户区坐标（自动按 reference_width/height 换算）' },
-      { name: 'opts', type: '{ button?: "left"|"right"|"middle", double?: boolean, hold?: number, after?: number, jitterPx?: number }', desc: 'hold/after 单位为秒；jitterPx=0 精准像素不抖动' },
+      { name: 'opts', type: '{ button?: "left"|"right"|"middle", double?: boolean, hold?: number, after?: number, jitterPx?: number, fast?: boolean, settleMs?: number, doubleGapMs?: number }', desc: 'hold/after 单位为秒；jitterPx=0 精准像素不抖动；fast=true 开启极速确定性点击（默认 jitterPx=0, settleMs=8, hold=0.015）；settleMs 可手动覆盖移鼠后停顿毫秒数' },
     ],
     returns: 'Promise<{ ok, screenX, screenY, penetrated? }>',
-    example: 'await meo.click(960, 540, { button: "left", after: 0.25 });',
-    tags: ['click', '点击', '鼠标'],
+    example: 'await meo.click(960, 540, { button: "left", after: 0.25 });\nawait meo.click(783, 231, { fast: true, after: 0.05 });',
+    tags: ['click', '点击', '鼠标', 'fast', '极速点击'],
   },
   {
     name: 'meo.drag',
@@ -574,7 +576,7 @@ const SDK_CATALOG = [
     summary: '亚毫秒级线性进度条/状态条填充比例读取（自动穿透覆盖文字间隙，支持 RGB 或 HSV 颜色谓词与水平/垂直方向）。',
     params: [
       { name: 'region', type: 'string', desc: '进度条区域 "x,y,w,h"' },
-      { name: 'opts', type: '{ color?, tolerance?, hMin?, hMax?, sMin?, vMin?, orientation?: "horizontal"|"vertical", direction?: "ltr"|"rtl"|"btt"|"ttb", gapTolerance?: number }', desc: '填充色与方向参数' },
+      { name: 'opts', type: '{ color?, tolerance?, hMin?, hMax?, sMin?, vMin?, orientation?: "horizontal"|"vertical", direction?: "ltr"|"rtl"|"btt"|"ttb", minFillRatio?: number, maxFillRatio?: number, minSliceCoverage?: number, gapTolerance?: number }', desc: '填充色、方向与阈值参数（显式传低 minFillRatio 如 0.003 可追踪宽条至 <1% 残量，GAP-118）' },
     ],
     returns: 'Promise<{ found, matched, active, fillRatio, coverageRatio, filledSpan, totalSpan }>',
     example: 'const bar = await meo.vision.measureBar("840,1016,295,12", { color: "#ffffff", tolerance: 45 });\nmeo.log(`当前比例：${Math.round(bar.fillRatio * 100)}%`);',
@@ -722,6 +724,20 @@ const SDK_CATALOG = [
     example: 'const prog = await meo.readRatio("600,400,600,400", { denoms: [15, 30] });\nconst mainDone = (prog.byDenom?.[15]?.current || 0) >= 15;',
     tags: ['readRatio', '进度', '分母', 'ocr', '计数'],
   },
+  {
+    name: 'meo.vision.readKeyHint',
+    category: 'vision_ocr',
+    signature: 'await meo.vision.readKeyHint(labelPattern, opts = {})',
+    summary: '通用 HUD 按键提示自适应读取（GAP-102）：支持两种模式——① 传动作标签正则/字符串（如 "骑乘" / "交互"），自动识别行内、相邻或紧贴右侧/左侧亮色键帽；② 传 labelPattern=null 并指定 opts.region，直接对技能栏等固定键帽框做紧裁剪二次放大 OCR 识别，自动适配玩家改键。',
+    params: [
+      { name: 'labelPattern', type: 'string | RegExp | Array<string|RegExp> | null', desc: '动作标签匹配规则；传 null / "" 且提供 opts.region 时进入直接键帽框识别模式（direct_crop）' },
+      { name: 'opts', type: '{ region?: string, side?: "right"|"left"|"below"|"above"|"auto", fallbackKey?: string, scale?: number, minScore?: number, tightCrop?: boolean, badgeWidth?: number, badgeHeight?: number, maxGapPx?: number, fresh?: boolean, ocrProfile?: "fast"|"accurate"|"vlm", allowMouse?: boolean, guardConfusables?: boolean, confusableMinScore?: number, samples?: number, sampleIntervalMs?: number }', desc: '默认 side="right"、tightCrop=true、guardConfusables=true（提供 fallbackKey 时自动对 Q/O/0、I/L/1、S/5、Z/2 等视觉易混淆单字符做同帧反色/高精度复核，避免亮背景误读）；支持 samples(1~5) 多帧众数投票' },
+    ],
+    returns: 'Promise<{ found: boolean, key: string, source: "inline"|"neighbor"|"tight_crop"|"direct_crop"|"confusable_recheck"|"confusable_fallback"|"fallback"|"none"|"dry_run", labelMatched: string, rawText: string, score?: number, badgeRegion?: string, confusableGuarded?: boolean, recoveredFrom?: string, votes?: object }>',
+    example: 'const hint = await meo.vision.readKeyHint([/^骑乘$/, /开启骑乘轮盘/], { region: "1560,600,340,260", side: "right", fallbackKey: meo.param.mount_key || "v" });\nconst slotKey = await meo.vision.readKeyHint(null, { region: "1620,1024,48,34", fallbackKey: "q" });',
+    pitfalls: ['单字母亮底键帽（如 [T]/[Q]/[E]/[R]）在大区域 OCR 中常被漏检，直接键帽模式传紧凑 region + 同帧 fresh:false 批量读取可兼顾速度与准确率。'],
+    tags: ['readKeyHint', '改键', '按键提示', '键帽识别', '键位适配', 'HUD', 'keybind', 'ocr'],
+  },
 
   // ── vision_template ──
   {
@@ -741,14 +757,14 @@ const SDK_CATALOG = [
     name: 'meo.vision.findIconVerified',
     category: 'vision_template',
     signature: 'await meo.vision.findIconVerified(assetName, opts = {})',
-    summary: '多线索验证找图（模板匹配 + 多通道 HSV 颜色门控 + 可选附近 OCR 验证，大幅降低误报）。',
+    summary: '多线索验证找图（支持多候选遍历 / maskAsset 前景掩膜 / proposeByHsv 色彩优先提案 + 多通道 HSV 颜色门控 + 多预处理邻域 OCR 验证，自动对齐 coordRef 虚拟坐标空间，彻底消除背景误报与漏检）。',
     params: [
-      { name: 'assetName', type: 'string', desc: '素材库文件名' },
-      { name: 'opts', type: '{ region?, threshold?, colorGates?: Array<{ name, hMin, hMax, sMin, vMin, minRatio }>, ocrVerify?: { query, padPx? } }', desc: '多维验证条件' },
+      { name: 'assetName', type: 'string', desc: '素材库文件名（使用 proposeByHsv 色彩优先提案时可传 ""）' },
+      { name: 'opts', type: '{ region?, threshold?, scales?, maxResults?, maskAsset?, proposeByHsv?: { hMin, hMax, sMin, vMin, minArea, maxArea, minWidth, maxWidth, minHeight, maxHeight, maxBlobs }, colorGates?: Array<{ name, hMin, hMax, sMin, vMin, minRatio, minPixels }>, ocrCheck?: { regex, offsetX, offsetY, width, height, scale, pad, preprocess: string|string[], requireMatch, strongBypass }, excludeBoxes?: Array }', desc: '多维验证条件；多候选自动逐一验证直到首个通过全部门控；ocrCheck.preprocess 支持数组如 ["invert_contrast","auto"]' },
     ],
-    returns: 'Promise<{ found, x, y, score, gates }>',
-    example: 'const hit = await meo.vision.findIconVerified("icon_ready.png", { threshold: 0.7, colorGates: [{ name: "glow", hMin: 15, hMax: 45, sMin: 80, vMin: 150, minRatio: 0.04 }] });',
-    tags: ['findIconVerified', '多线索', '防误报', '找图'],
+    returns: 'Promise<{ found, x, y, centerX, centerY, score, gates, ocrText, ocrMatch, candidateCount, reason }>',
+    example: 'const hit = await meo.vision.findIconVerified("", { region: "192,65,1536,864", proposeByHsv: { hMin: 108, hMax: 162, sMin: 55, vMin: 135, minArea: 120, maxWidth: 64, maxHeight: 68 }, colorGates: [{ name: "warm", hMin: 8, hMax: 38, sMin: 85, vMin: 145, minRatio: 0.032 }], ocrCheck: { regex: /(\\d{1,3})\\s*m/i, preprocess: ["invert_contrast", "auto"], requireMatch: true, strongBypass: false } });',
+    tags: ['findIconVerified', '多线索', '防误报', '找图', 'proposeByHsv', '多候选'],
   },
   {
     name: 'meo.vision.findRingVerifiedBlob',
@@ -825,14 +841,14 @@ const SDK_CATALOG = [
   {
     name: 'meo.ui.createGridBoard',
     category: 'vision_template',
-    signature: 'const board = meo.ui.createGridBoard({ rows, cols, rect? | corners?: { topLeft, topRight, bottomRight, bottomLeft }, cellSampleSize? })',
-    summary: '通用 2D / 透视等距棋盘网格引擎（GAP-74/81/85）：支持轴对齐矩形与 4 角单应性透视/菱形棋盘的 (row,col)<->(x,y) 精确映射、多格占地中心换算、单帧全盘 scanCells 感知、带差分验证的 placeItem 精准落位，以及弹窗闭环选格 selectCell（逐候选点击并视觉校验确认键点亮，自动跳过已购/禁用格）。',
+    signature: 'const board = meo.ui.createGridBoard({ rows, cols, rect? | corners? | originX/originY/stepX/stepY, cellSampleSize? })',
+    summary: '通用 2D / 透视等距棋盘网格引擎（GAP-74/81/85/127）：支持轴对齐矩形（rect 或 originX/stepX）与 4 角单应性透视/菱形棋盘的 (row,col)<->(x,y) 精确映射、格内多子区 cellSubRegion 采样、单帧全盘多谓词 scanCells 感知（每条谓词独立支持 subRect/anchorX/anchorY/sampleSize）、带差分验证的 placeItem 落位、弹窗闭环选格 selectCell，以及「首击预览 → 次击确认」闭环二段点击 confirmCellClick。',
     params: [
-      { name: 'cfg', type: '{ rows, cols, rect?: { x, y, w, h }, corners?: { topLeft, topRight, bottomRight, bottomLeft }, cellSampleSize?: number }', desc: '棋盘行列数与屏幕几何标定' },
+      { name: 'cfg', type: '{ rows, cols, rect?: { x, y, w, h }, corners?: { topLeft, topRight, bottomRight, bottomLeft }, originX?, originY?, stepX?, stepY?, cellSampleSize?: number }', desc: '棋盘行列数与屏幕几何标定' },
     ],
-    returns: '{ cellToScreen, screenToCell, cellRegion, footprintToScreen, scanCells, placeItem, selectCell }',
-    example: 'const board = meo.ui.createGridBoard({ rows: 5, cols: 5, corners: { topLeft: [879, 239], topRight: [1221, 427], bottomRight: [879, 651], bottomLeft: [537, 427] } });\nawait board.placeItem({ fromX: 620, fromY: 790, cells: [[2, 2], [2, 3]], verify: true });\nconst pick = await board.selectCell({ candidates: [[0, 2], [4, 2]], verifySelected: async () => confirmLit() });',
-    tags: ['grid', 'board', 'isometric', 'homography', 'selectCell', '棋盘', '网格', '摆放', '选格'],
+    returns: '{ cellToScreen, screenToCell, cellRegion, cellSubRegion, footprintToScreen, scanCells, placeItem, selectCell, confirmCellClick }',
+    example: 'const board = meo.ui.createGridBoard({ rows: 7, cols: 7, originX: 755, originY: 203, stepX: 56.2, stepY: 56 });\nconst snap = await board.scanCells({\n  badge: { subRect: { dx: 5, dy: 5, w: 16, h: 14 }, hMin: 0, hMax: 360, sMin: 0, sMax: 100, vMin: 46, minRatio: 0.30 },\n  item:  { sampleSize: 40, hMin: 282, hMax: 332, sMin: 28, vMin: 48, minRatio: 0.025 },\n});\nawait board.confirmCellClick({ row: 2, col: 3, previewPredicate: { sampleSize: 52, hMin: 82, hMax: 155, sMin: 24, vMin: 48, minRatio: 0.05 } });',
+    tags: ['grid', 'board', 'isometric', 'homography', 'selectCell', 'confirmCellClick', 'cellSubRegion', '棋盘', '网格', '摆放', '选格', '二段确认'],
   },
   {
     name: 'meo.ui.scanPaginatedList',
@@ -873,23 +889,38 @@ const SDK_CATALOG = [
   {
     name: 'meo.ui.sweepGridShop',
     category: 'vision_template',
-    signature: 'await meo.ui.sweepGridShop({ grid, inspectCell, purchaseCell?, batchToggle?, advance?, budgetLimit?, maxPurchases?, maxPages?, filter?, skipStatuses?, verifyAfterPurchase?, dryRun?, pageDiffRegion?, minAdvanceDiff?, maxStallPages? })',
-    summary: '通用滚动网格商店/货架扫购原语（GAP-96）：按标定网格逐页巡检每个商品格，inspectCell 判定状态（available/sold_out/locked/empty/skip）并靠 key/label 跨页去重；一键统计批量模式、预算上限、购买次数上限与 filter 过滤，purchaseCell 可用函数或声明式（点格→最大数量→确认→关闭弹窗）；翻页同时做前后帧 regionDiff 与页面元素签名稳定性双校验，准确触底停止并返回结构化扫购报告。',
+    signature: 'await meo.ui.sweepGridShop({ grid, inspectCell?, inspectPage?, purchaseCell?, selectCell?, checkout?, maxCartSize?, onPageStart?, batchToggle?, advance?, budgetLimit?, maxPurchases?, maxPages?, filter?, skipStatuses?, unavailableStatuses?, stopAfterConsecutiveUnavailable?, stopOnAllSkippedPage?, verifyAfterPurchase?, verifyAfterSelect?, dryRun?, pageDiffRegion?, minAdvanceDiff?, maxStallPages? })',
+    summary: '通用滚动网格商店/货架扫购原语（GAP-96/119）：按标定网格逐页巡检每个商品格，支持单格 inspectCell 或整页单帧批扫 inspectPage(cells, ctx) 判定状态（available/sold_out/locked/empty/skip）并靠 key/label 跨页去重；同时支持两种商店范式：① 即时逐件购买（purchaseCell）；② 批量购物车结账模式（传入 checkout + selectCell/purchaseCell，跨页循环点选所有可购项并拉满数量，最后或达 maxCartSize 时统一执行一次 checkout 全部购买与关弹窗，车空自动跳过结账）；支持有序货架提前收尾（stopAfterConsecutiveUnavailable 连续 N 个售罄/空槽立即止步、stopOnAllSkippedPage 整页无可购立即停翻）、onPageStart 单帧预扫描、batchToggle、预算/次数上限与前后帧 regionDiff+元素签名双校验触底。',
     params: [
-      { name: 'opts', type: '{ grid: { cols, rows, originX, originY, cellW, cellH, gapX?, gapY? } | { cells: [{ x, y, w, h }] }, inspectCell: async (cellCtx) => { status, key?, label?, price?, meta? }, purchaseCell?: fn | { clickOffset?, maxButton?, confirmButton?, dismissPoint?, afterClickSec? }, batchToggle?: { isOn, enable, required?, afterSec? }, advance?: { type: "drag"|"scroll"|"click", ... }, budgetLimit?, maxPurchases?, maxPages?, filter?, skipStatuses?, verifyAfterPurchase?, dryRun?, pageDiffRegion?, minAdvanceDiff?, settleSec?, retryAdvance?, maxStallPages? }', desc: '网格几何、单格状态读取回调、购买动作、批量开关与预算/次数护栏' },
+      { name: 'opts', type: '{ grid: { cols, rows, originX, originY, cellW, cellH, gapX?, gapY? } | { cells: [{ x, y, w, h }] }, inspectCell?: async (cellCtx) => { status, key?, label?, price?, meta? }, inspectPage?: async (cells, ctx) => Array|MapObj, purchaseCell?: fn | { clickOffset?, maxButton?, confirmButton?, dismissPoint?, afterClickSec? }, selectCell?: fn | { clickOffset?, maxButton?, afterClickSec? }, checkout?: async (cartItems, ctx) => { ok?, spend?, reason? } | { clickPoint, afterSec?, dismissPoint?, dismissAfterSec? }, maxCartSize?: number, onPageStart?: async ({ page, cells }) => void, batchToggle?: { isOn, enable, required?, afterSec? }, advance?: { type: "drag"|"scroll"|"click", ... }, budgetLimit?, maxPurchases?, maxPages?, filter?, skipStatuses?, unavailableStatuses?, stopAfterConsecutiveUnavailable?: number, stopOnAllSkippedPage?: boolean, verifyAfterPurchase?, verifyAfterSelect?, dryRun?, pageDiffRegion?, minAdvanceDiff?, settleSec?, retryAdvance?, maxStallPages? }', desc: '网格几何、单格或整页批扫状态回调、逐件购买或批量加购+统一结账动作、有序货架提前收尾护栏、批量开关与预算/次数护栏' },
     ],
-    returns: 'Promise<{ ok, dryRun, pagesScanned, inspected, purchased, skipped, failed, unverified, duplicates, totalSpent, remainingBudget, batchEnabled, items, pages, endReason, elapsedMs }>',
-    example: 'const res = await meo.ui.sweepGridShop({\n  grid: { cols: 4, rows: 3, originX: 99, originY: 259, cellW: 155, cellH: 214, gapX: 24, gapY: 21 },\n  inspectCell: async (c) => { const t = (await meo.ocr(c.region)).map(l => l.text).join(" "); return /售罄/.test(t) ? { status: "sold_out" } : { status: "available", key: t.trim() }; },\n  purchaseCell: { maxButton: { x: 1500, y: 700 }, confirmButton: { x: 1150, y: 830 }, dismissPoint: { x: 960, y: 300 } },\n  budgetLimit: 50000, maxPages: 5, maxPurchases: 20,\n  advance: { type: "drag", x1: 900, y1: 900, x2: 900, y2: 400, duration: 0.5 },\n});',
-    tags: ['sweepGridShop', 'shop', 'shelf', 'grid', 'sweep', 'gridShopper', '商店', '货架', '扫购', '扫空', '翻页'],
+    returns: 'Promise<{ ok, mode: "immediate"|"cart", dryRun, pagesScanned, inspected, purchased, staged, checkouts, checkoutFailed, skipped, failed, unverified, duplicates, totalSpent, remainingBudget, batchEnabled, items, pages, endReason, elapsedMs }>',
+    example: 'const res = await meo.ui.sweepGridShop({\n  grid: { cols: 4, rows: 3, originX: 99, originY: 259, cellW: 155, cellH: 214, gapX: 24, gapY: 21 },\n  inspectCell: async (c) => { const t = (await meo.ocr(c.region)).map(l => l.text).join(" "); return /售罄/.test(t) ? { status: "sold_out" } : { status: "available", key: t.trim() }; },\n  selectCell: { maxButton: { x: 1728, y: 916 }, afterClickSec: 0.35 },\n  checkout: { clickPoint: { x: 1661, y: 1006 }, afterSec: 1.0, dismissPoint: { x: 960, y: 920 } },\n  maxPages: 5, advance: { type: "drag", x1: 266, y1: 900, x2: 266, y2: 420, duration: 0.45 },\n});',
+    tags: ['sweepGridShop', 'shop', 'shelf', 'grid', 'sweep', 'cart', 'checkout', 'batch', 'gridShopper', '商店', '货架', '扫购', '扫空', '购物车', '批量购买', '全部购买', '翻页'],
+  },
+  {
+    name: 'meo.ui.selectDropdown',
+    category: 'ui_automation',
+    signature: 'await meo.ui.selectDropdown({ trigger, menuRegion?, targetText?, targetIndex?, itemPattern?, optionPositions?, verifyRegion?, verifyPattern?, verifyFn?, openWaitSec?, settleSec?, retries?, accurateFallback?, throwOnFail?, dryRun? })',
+    summary: '通用下拉选单控件操作原语（GAP-110）：支持先读表头已命中直接零点击跳过、点击展开下拉后自动抗低对比灰字 OCR 误读（同帧反色 + accurate 复核 + 有序行索引兜底 + 几何位置兜底），点击选中后强制回读表头或联动数值二次核实，失败自动重试，适用于任意游戏与桌面应用的下拉选择框。',
+    params: [
+      { name: 'opts', type: '{ trigger: { x, y, button? } | async (ctx) => void, menuRegion?: string, targetText?: string|RegExp, targetIndex?: number, itemPattern?: string|RegExp, minItemsForIndex?: number, optionPositions?: Array<{ x, y }>, verifyRegion?: string, verifyPattern?: string|RegExp, verifyFn?: async (ctx) => boolean, skipIfMatched?: boolean, openWaitSec?: number, settleSec?: number, retries?: number, ocrScale?: number, accurateFallback?: boolean, throwOnFail?: boolean, dryRun?: boolean }', desc: '下拉触发点/回调、展开列表区域、目标文本或 0 基行索引、以及选中后核验规则' },
+    ],
+    returns: 'Promise<{ ok: boolean, changed: boolean, alreadySelected: boolean, selectedText: string, selectedVia: string, attempts: number, reason: string, dryRun?: boolean }>',
+    example: 'const dd = await meo.ui.selectDropdown({\n  trigger: { x: 1231, y: 416 },\n  menuRegion: "1120,445,280,270",\n  itemPattern: /Option|Item/i,\n  targetText: /Option 3/i,\n  targetIndex: 2,\n  verifyRegion: "1130,380,260,65",\n  verifyPattern: /Option 3/i,\n});',
+    tags: ['selectDropdown', 'dropdown', 'combobox', 'select', '下拉框', '下拉菜单', '选单', '倍率', '灰字OCR'],
   },
   {
     name: 'meo.ui.navigateTo',
     category: 'vision_template',
-    signature: 'await meo.ui.navigateTo({ target, screens, detectCurrent?, isLoading?, onUnknown?, maxSteps?, stepRetries?, transitionTimeoutSec?, pollIntervalMs?, dryRun? })',
-    summary: '通用有向图界面状态导航器（GAP-99）：声明 screens 有向图后自动 BFS 最短路径寻路并逐跳执行，每跳后轮询等待 2~4s 过场黑屏/渐变动画（isLoading 静候不消耗重试、不盲点），点击被吞自动重发验证离开原状态，意外弹窗自动基于新当前态重新寻路；未知界面仅在提供 onUnknown 时恢复，否则连续 maxUnknownStreak 次即 Fail-Loud（严禁无脑 ESC）。',
+    signature: 'await meo.ui.navigateTo({ target, graph?, screens?, globalTransitions?, keyMap?, detectCurrent?, isLoading?, onUnknown?, maxSteps?, stepRetries?, transitionTimeoutSec?, pollIntervalMs?, dryRun? })',
+    summary: '通用有向图界面状态导航器（GAP-99/108）：既支持直接引用项目级声明式 UI 路由图（graph: "default"）1 行完成全界面自动跳转，也支持代码声明 screens（或两者混合覆写）。内核支持带权 Dijkstra 最短路、运行时浏览栈 historyStack + 动态返回边 "$back"（解决同一关闭按钮在不同来源下回不同父页的问题）、全局快捷键边（from:"*"）、分层识别优先级（modal > transient > screen > base）、过场静候不消耗重试、吞点击重发与防乒乓环。',
     params: [
-      { name: 'target', type: 'string | string[]', desc: '目标界面 id（支持多个合法目标态，BFS 命中任意一个即成功）' },
-      { name: 'screens', type: '{ [screenId]: { detect: (ctx) => boolean|string, transitions?: { [nextId]: async (ctx) => void }, back?: async (ctx) => void | { to, run }, backTo?: string, settleSec?: number } }', desc: '界面有向图：detect 判定当前态，transitions 为逐条边(转到哪→怎么点)，back 为显式声明的兜底回退（配合 backTo 才算图上的边）' },
+      { name: 'target', type: 'string | string[]', desc: '目标界面 id（支持多个合法目标态，命中任意一个即成功）' },
+      { name: 'graph', type: 'string | UiGraphObject', desc: '可选（推荐）：项目级界面路由图 id（如 "default"）或图谱对象；传入后自动启用两级极速分类器（L1 批量 scan + L2 共用标题区 OCR）并自动绑定参考分辨率，可配合 screens/keyMap 做局部覆写' },
+      { name: 'screens', type: '{ [screenId]: { detect?: (ctx) => boolean|string, layer?: "base"|"screen"|"subscreen"|"modal"|"transient", transitions?: { [nextId]: async (ctx) => void | { run, cost?, possibleTargets? } }, back?: async (ctx) => void | { to, run, cost?, possibleTargets? }, backTo?: string, dismiss?: async (ctx) => void, settleSec?: number } }', desc: '界面有向图（使用 graph 时可省略或仅传入局部代码覆写）：支持 to:"$back" 动态栈返回与 cost 权重' },
+      { name: 'globalTransitions', type: '{ [nextId]: async (ctx) => void | { run, cost?, excludeFrom? } }', desc: '可选：任意非弹窗/非加载界面均可触发的全局快捷键/顶栏直达边（默认 cost=0.85）' },
+      { name: 'keyMap', type: '{ [keyRef]: string }', desc: '可选：运行时按键覆写表，解析图谱边动作里的 keyRef 适配用户改键' },
       { name: 'detectCurrent', type: '(ctx) => string', desc: '可选统一单帧多态分类器，返回当前 screenId 或 "unknown"/"loading"；优先级高于逐个 screens[id].detect，可做到单次截屏识别全图（零重复开销）' },
       { name: 'isLoading', type: '(ctx) => boolean', desc: '可选过场/黑屏/渐变动画判定：命中则自动静候，不消耗 stepRetries 也不重发点击' },
       { name: 'onUnknown', type: '(ctx) => void', desc: '可选未知界面恢复策略；不提供时连续 maxUnknownStreak 次未知即 Fail-Loud 返回 reason:"unknown_stuck"' },
@@ -898,19 +929,35 @@ const SDK_CATALOG = [
       { name: 'transitionTimeoutSec', type: 'number', desc: '单跳过场等待超时秒数（默认 8s）' },
       { name: 'pollIntervalMs', type: 'number', desc: '过场/分类轮询间隔毫秒（默认 250ms）' },
       { name: 'maxUnknownStreak', type: 'number', desc: '连续未知界面熔断阈值（默认 3）' },
+      { name: 'confirmFrames', type: 'number', desc: '可选（1~5，默认 1）：切页落稳与起点判定所需的连续一致帧数，传 2 可彻底防 1 帧瞬时闪烁/过场锁视角假落地' },
       { name: 'dryRun', type: 'boolean', desc: '仅校验图连通性并返回最短计划路径，不执行任何输入' },
     ],
     returns: 'Promise<{ ok, dryRun, target, targets, reached, startScreen, stepsTaken, path, retries, loadingWaits, reason, unreachableScreens?, elapsedMs }>（reason: reached | no_path | unknown_stuck | unknown_exhausted | loading_timeout | transition_failed | max_steps | dry_run | dry_run_unreachable）',
     example: 'const nav = await meo.ui.navigateTo({\n  target: "commission_home", detectCurrent: classifyScreen,\n  isLoading: () => isCutscene(),\n  screens: {\n    world: { detect: () => false, transitions: { esc_menu: async () => meo.key("esc", "tap", 60) } },\n    esc_menu: { transitions: { commission_home: async () => meo.click(1734, 885) } },\n    commission_home: { transitions: {} },\n  },\n  maxSteps: 8, stepRetries: 2, transitionTimeoutSec: 10,\n});\nif (!nav.ok) throw new Error("导航失败: " + nav.reason);',
-    tags: ['navigateTo', 'navigator', 'graph', 'bfs', 'menu', 'cutscene', 'loading', '界面导航', '状态图', '过场等待', '菜单切换', '寻路'],
+    tags: ['navigateTo', 'navigator', 'graph', 'bfs', 'dijkstra', 'back', 'menu', 'cutscene', 'loading', '界面导航', '界面路由', '路由图', '状态图', '过场等待', '菜单切换', '寻路'],
+  },
+  {
+    name: 'meo.ui.detectScreen',
+    category: 'ui_automation',
+    signature: 'await meo.ui.detectScreen({ graph?, project?, scanMode?, evalAll? })',
+    summary: '基于项目级 UI 路由图对当前单帧画面执行两级快速分类（L1 批量原生 scan + L2 共用锚点懒 OCR，严格按 modal > transient > screen > base 层级优先级判别），自动适配跨分辨率/跨宽高比（默认 edge_auto 九宫格贴边），并在退出时自动还原调用方 coordRef（GAP-108）。',
+    params: [
+      { name: 'graph', type: 'string | UiGraphObject', desc: '项目界面路由图 id（默认 "default"）或图谱对象' },
+      { name: 'project', type: 'string', desc: '可选：覆盖当前任务所属项目 id' },
+      { name: 'scanMode', type: 'string', desc: '可选：L1 截屏模式（默认 "fast_screen"）' },
+      { name: 'evalAll', type: 'boolean', desc: '可选：设为 true 时评估全图所有界面并返回多命中冲突列表 conflicts（默认 false，命中最高层即短路返回）' },
+    ],
+    returns: 'Promise<{ screenId: string, layer: string|null, matchedIds: string[], conflicts: string[], l1Ms: number, l2Ms: number }>',
+    example: 'const cur = await meo.ui.detectScreen({ graph: "default" });\nif (cur.screenId !== "shop") {\n  await meo.ui.navigateTo({ graph: "default", target: "shop" });\n}',
+    tags: ['detectScreen', 'ui_graph', 'classify', '界面识别', '界面路由', '当前界面'],
   },
   {
     name: 'meo.pipeline.run',
     category: 'timing_control',
-    signature: 'await meo.pipeline.run({ name, stages, checkpointPath?, resetHour?, resume?, stopOnError?, onStageStart?, onStageEnd? })',
-    summary: '通用多阶段可续跑任务管线（GAP-98）：按顺序执行阶段，支持每日刷新周期（resetHour，跨点自动开新周期）、断点持久化（已完成阶段自动跳过）、每阶段 enabled/retries/timeoutSec/onError(continue|abort)/verifyDone，并输出统一摘要报告，彻底取代手写断点 JSON 与阶段重试胶水。',
+    signature: 'await meo.pipeline.run({ name, stages, checkpointPath?, resetHour?, resume?, stopOnError?, throwOnFailure?, onStageStart?, onStageEnd? })',
+    summary: '通用多阶段可续跑任务管线（GAP-98/112）：按顺序执行阶段，支持每日刷新周期（resetHour，跨点自动开新周期）、断点持久化（已完成阶段自动跳过）、每阶段 enabled/retries/timeoutSec/onError(continue|abort)/dependsOn/verifyDone 与 throwOnFailure Fail-Loud 开关，前置依赖失败时自动跳过下游阶段且绝不写入脏完成断点。',
     params: [
-      { name: 'opts', type: '{ name: string, stages: Array<{ id?, name?, run: async (ctx) => any, enabled?, retries?, timeoutSec?, onError?: "continue"|"abort", verifyDone?: async () => boolean }>, checkpointPath?, resetHour?: number, resume?: boolean, stopOnError?: boolean, onStageStart?, onStageEnd? }', desc: '阶段表（run 回调必填）、周期刷新小时与断点路径' },
+      { name: 'opts', type: '{ name: string, stages: Array<{ id?, name?, run: async (ctx) => any, enabled?, retries?, timeoutSec?, onError?: "continue"|"abort", dependsOn?: string|string[], verifyDone?: async () => boolean }>, checkpointPath?, resetHour?: number, resume?: boolean, stopOnError?: boolean, throwOnFailure?: boolean, onStageStart?, onStageEnd? }', desc: '阶段表（run 回调必填，支持 dependsOn 声明前置依赖）、周期刷新小时、断点路径与 throwOnFailure 失败即抛错开关' },
     ],
     returns: 'Promise<{ ok, name, cycleKey, completed, skipped, failed, aborted, stages, results, durationMs, checkpointPath, checkpointError }>',
     example: 'const rep = await meo.pipeline.run({ name: "daily_homestead", resetHour: 4, stages: [\n  { id: "login", run: async () => meo.runSubflow("flow_login") },\n  { id: "harvest", run: async () => meo.runSubflow("flow_harvest"), retries: 1, timeoutSec: 180 },\n  { id: "seed", run: async (ctx) => meo.runSubflow("flow_seed"), onError: "continue" },\n  { id: "shop", run: async () => meo.runSubflow("flow_shop"), verifyDone: async () => false },\n]});',
@@ -931,21 +978,21 @@ const SDK_CATALOG = [
   {
     name: 'meo.pipeline.runTargetFarm',
     category: 'timing_control',
-    signature: 'await meo.pipeline.runTargetFarm({ name, targets, executeTarget, readQuota?, checkpointPath?, resetHour?, resume?, preferSameRegion?, maxTargetFailures?, maxCooldownDeferrals?, maxWaitCooldownSec?, maxTotalRuns?, onProgress?, dryRun? })',
-    summary: '通用多目标冷却/刷新轮转刷取调度器（GAP-101）：多个目标各有独立配额（如 5 次）与刷新冷却（如 60~180s）时，绝不在单个目标原地死等冷却——始终优先调度「同区域 + 距当前位置最近 + 高优先级」的就绪目标，仅在全部未完目标都冷却时才精确休眠 min(readyAt)-now（超 maxWaitCooldownSec 直接安全终止）；支持 readQuota 前置真实剩余次数探针与 executeTarget 返回 remaining 实时校准配额；executeTarget 返回 retryAfterCooldown:true 表示「目标本身没坏，只是暂未就绪（尚未刷新/正在冷却）」——调度器按 cooldownSec 重新排队但不累计 failures、不消耗配额与 maxTotalRuns，且有独立上限 maxCooldownDeferrals（默认 6）防无限延后；单目标连续失败 maxTargetFailures 熔断（标记 abandoned 继续刷其余目标）、按每日 cycleKeyFor 周期（resetHour 默认 4 点）断点续刷剩余目标与剩余次数，以及零副作用 dryRun 规划校验。',
+    signature: 'await meo.pipeline.runTargetFarm({ name, targets, executeTarget, readQuota?, probeMode?: "eager"|"lazy"|"per_region", checkpointPath?, resetHour?, resume?, preferSameRegion?, stayTravelRatio?, maxTargetFailures?, maxCooldownDeferrals?, maxWaitCooldownSec?, maxTotalRuns?, onProgress?, dryRun? })',
+    summary: '通用多目标冷却/刷新混合轮转与原地蹲守调度器（GAP-101/115/122）：支持逐目标声明 cooldownPolicy("rotate"冷却轮转 | "stay"原地蹲守打满 | "auto"按换场成本自动决策) 与 estimatedTravelSec（换场耗时）：低换场直达目标自动在彼此之间零等待轮刷，高换场寻路目标（estimatedTravelSec >= cooldownSec * stayTravelRatio）抵达一次后原地静候刷新打满全部次数再切换；在 executeTarget 的 ctx 中注入 sameAsLastTarget，原地续刷可直接跳过重复传送跑图。支持 probeMode("eager"|"lazy"|"per_region")、retryAfterCooldown、skipTarget 永久跳过、单目标失败熔断、每日周期断点续刷与零副作用 dryRun。',
     params: [
-      { name: 'name / targets', type: 'string, Array<{ id, name?, region?, x?, y?, quota?, cooldownSec?, priority?, enabled?, meta? }>', desc: '必填：任务名 + 非空目标表（id 必须唯一，重复直接 Fail-Loud；quota 默认 1、cooldownSec 默认 0、priority 默认 0、enabled 默认 true）' },
-      { name: 'executeTarget', type: 'async (target, ctx) => { ok, consumed?, remaining?, cooldownSec?, retryAfterCooldown?, reason?, meta? }', desc: '必填：执行单次目标任务；返回显式 remaining（如从界面实测读出 0/5）时调度器立即以真实剩余次数覆盖本地配额；ok !== true 计入连续失败；但只要返回 retryAfterCooldown: true（目标尚未刷新/暂时忙碌，通常写作 { ok: false, consumed: 0, retryAfterCooldown: true, cooldownSec, reason: "not_ready" }）就优先按「延后重试」处理：设置 readyAt = now + cooldownSec*1000、不累计 failures、不消耗配额与 totalRuns，只由 maxCooldownDeferrals 单独封顶' },
-      { name: 'readQuota', type: 'async (target, ctx) => { remaining, total? }', desc: '可选：开关任务前的一次性真实剩余次数探针；remaining <= 0 直接标记 completed 且完全不执行该目标（探针抛错/返回无效值只告警并按本地配额继续）' },
-      { name: 'checkpointPath / resetHour / resume', type: 'string, number(默认 4), boolean(默认 true)', desc: '每日周期断点：复用 pipeline.js 的 cycleKeyFor（04:00 起点周期），同周期续刷剩余目标与剩余次数，跨周期自动重置；中断或损坏的断点永远不会让任务崩掉' },
+      { name: 'name / targets', type: 'string, Array<{ id, name?, region?, x?, y?, quota?, cooldownSec?, cooldownPolicy?: "auto"|"rotate"|"stay", estimatedTravelSec?: number, priority?, enabled?, meta? }>', desc: '必填：任务名 + 非空目标表（id 必须唯一，重复直接 Fail-Loud；quota 默认 1、cooldownSec 默认 0、cooldownPolicy 默认 "rotate"（若显式给 estimatedTravelSec 则默认 "auto"）、priority 默认 0、enabled 默认 true）' },
+      { name: 'executeTarget', type: 'async (target, ctx) => { ok, consumed?, remaining?, cooldownSec?, retryAfterCooldown?, skipTarget?, reason?, meta? }', desc: '必填：执行单次目标任务（ctx 含 attempt / runIndex / remaining / consumed / sameAsLastTarget / lastTargetId）；返回 skipTarget: true 立即将目标标记为 skipped 并持久化跳过（零失败惩罚、零重试）；返回 retryAfterCooldown: true 延后重试且不计入失败；返回显式 remaining 以实测值校准配额' },
+      { name: 'readQuota / probeMode', type: 'async (target, ctx) => { remaining, total? }, "eager"|"lazy"|"per_region"（默认 "eager"）', desc: '可选真实剩余次数探针与探针调度策略："eager" 开局一次全查、"lazy" 首次访问该目标前即查（省去开局几分钟空扫）、"per_region" 进入某大区时一次性批量核验该区目标（ctx 含 regionBatch / batchIndex / batchTotal）' },
+      { name: 'checkpointPath / resetHour / resume', type: 'string, number(默认 4), boolean(默认 true)', desc: '每日周期断点：复用 pipeline.js 的 cycleKeyFor（04:00 起点周期），同周期续刷剩余目标与剩余次数并保留 skipped/abandoned 态，跨周期自动重置' },
       { name: 'preferSameRegion', type: 'boolean（默认 true）', desc: '调度序 = priority desc → 同区域优先 → 距当前位置最近 → 最早就绪 → 声明序；同区域优先能大幅减少跨图读条与长途奔波' },
-      { name: 'maxTargetFailures / maxCooldownDeferrals / maxWaitCooldownSec / maxTotalRuns', type: 'number（默认 3 / 6 / 600 / 500）', desc: '单目标连续失败熔断（标记 abandoned 并继续刷其余目标）/ 单目标「冷却延后（retryAfterCooldown）」独立上限（超过即标记 abandoned，与失败熔断互不干扰，防止目标永远未就绪把整批无限拖住）/ 全部目标冷却时的最大等待秒数（超过即 reason:"cooldown_exceeded" 安全终止）/ 全局执行次数硬上限（只统计真实消耗的执行次数，延后不计入）' },
-      { name: 'onProgress / dryRun', type: 'async (summary) => void, boolean', desc: '每次目标执行后的进度回调 / 零副作用干跑：校验目标表、区域分组、同区最近邻调度序与断点格式并返回规划摘要（沙箱在 dry_run 运行时自动强制开启）' },
-      { name: 'clock / sleep / origin / startRegion', type: 'clock?: () => epochMs, sleep?: async (ms) => void, origin?: { x, y }, startRegion?: string', desc: '可选注入：自定义时钟与休眠（离线与单元测试用，避免真实等待冷却）以及起始所在区域/坐标（用于同区最近邻排序）' },
+      { name: 'maxTargetFailures / maxCooldownDeferrals / maxWaitCooldownSec / maxTotalRuns', type: 'number（默认 3 / 6 / 600 / 500）', desc: '单目标连续失败熔断 / 单目标冷却延后独立上限 / 全部目标冷却时最大等待秒数 / 全局执行次数硬上限' },
+      { name: 'onProgress / dryRun', type: 'async (summary) => void, boolean', desc: '每次目标执行后的进度回调 / 零副作用干跑' },
+      { name: 'clock / sleep / origin / startRegion', type: 'clock?, sleep?, origin?: { x, y }, startRegion?: string', desc: '可选注入：自定义时钟与休眠（离线测试用）以及起始所在区域/坐标' },
     ],
-    returns: 'Promise<{ ok, dryRun, name, cycleKey, reason, totalTargets, completedTargets, abandonedTargets, pendingTargets, totalRuns, totalConsumed, totalDeferrals, totalCooldownWaitSec, targets: Array<{ id, status, quota, consumed, remaining, failures, deferrals, runs, readyAt, lastReason }>, plan?, checkpoint, elapsedMs, checkpointPath, checkpointError }>（reason: completed | partial | cooldown_exceeded | max_total_runs | dry_run；ok 表示是否跑到了合法终态，单个目标被熔断时 ok 仍为 true 且 abandonedTargets > 0）',
-    example: 'const farm = await meo.pipeline.runTargetFarm({\n  name: "world_nodes", resetHour: 4, checkpointPath: "pipeline/world_nodes.json",\n  targets: nodes.map((n) => ({ id: n.id, name: n.name, region: n.region, x: n.x, y: n.y, quota: 5, cooldownSec: 90, priority: n.priority || 0 })),\n  readQuota: async (t) => ({ remaining: await readPanelRemaining(t) }),\n  executeTarget: async (t, ctx) => {\n    const done = await runOneNode(t);\n    return { ok: done, consumed: 1, remaining: done.realRemaining, cooldownSec: 90, reason: done.reason };\n  },\n  maxTargetFailures: 3, maxWaitCooldownSec: 600, maxTotalRuns: 80,\n  onProgress: (s) => meo.log(`已完成 ${s.completedTargets}/${s.totalTargets} · 执行 ${s.totalRuns} 次`),\n});\nif (!farm.ok) throw new Error("多目标刷取失败: " + farm.reason);',
-    tags: ['targetFarm', 'farm', 'cooldown', 'respawn', 'rotation', 'quota', 'checkpoint', 'retryAfterCooldown', 'defer', 'not_ready', '多目标', '轮转', '冷却', '刷新', '延后', '未刷新', '暂未就绪', '断点续跑', '熔断'],
+    returns: 'Promise<{ ok, dryRun, name, cycleKey, reason, totalTargets, completedTargets, skippedTargets, abandonedTargets, pendingTargets, totalRuns, totalConsumed, totalDeferrals, totalCooldownWaitSec, targets, plan?, checkpoint, elapsedMs, checkpointPath, checkpointError }>',
+    example: 'const farm = await meo.pipeline.runTargetFarm({\n  name: "world_nodes", resetHour: 4, probeMode: "lazy", checkpointPath: "pipeline/world_nodes.json",\n  targets: nodes.map((n) => ({ id: n.id, name: n.name, region: n.region, x: n.x, y: n.y, quota: 5, cooldownSec: 60, priority: n.priority || 0 })),\n  readQuota: async (t) => ({ remaining: await readPanelRemaining(t) }),\n  executeTarget: async (t, ctx) => {\n    if (!ctx.sameAsLastTarget) await travelTo(t);\n    if (await detectProtectedRare()) return { ok: true, skipTarget: true, reason: "rare_preserved" };\n    const done = await runOneNode(t);\n    return { ok: done.ok, consumed: 1, cooldownSec: 60, reason: done.reason };\n  },\n  maxTargetFailures: 3, maxWaitCooldownSec: 600, maxTotalRuns: 150,\n});',
+    tags: ['targetFarm', 'farm', 'cooldown', 'respawn', 'rotation', 'quota', 'checkpoint', 'probeMode', 'skipTarget', 'sameAsLastTarget', '多目标', '轮转', '冷却', '刷新', '按需探针', '跳过保留'],
   },
   {
     name: 'meo.ui.clickUntilChanged / reachState',
@@ -1061,12 +1108,15 @@ const SDK_CATALOG = [
   {
     name: 'meo.window.setCoordReference',
     category: 'window_session',
-    signature: 'meo.window.setCoordReference(refWidth, refHeight)',
-    summary: '在脚本内动态声明基准参考分辨率，激活跨分辨率双向虚拟坐标空间（也可在流程 target.reference_width/height 静态配置）。',
-    params: [{ name: 'refWidth, refHeight', type: 'number', desc: '录制坐标时的参考客户区宽高（如 1920, 1080）' }],
+    signature: 'meo.window.setCoordReference(refWidth, refHeight, opts?)',
+    summary: '在脚本内动态声明基准参考分辨率与视口适配策略，激活跨分辨率/跨宽高比/含边框浏览器窗口的双向虚拟坐标空间（也可在流程 target.reference_width/height/coord_fit/coord_inset 静态配置）；同步覆盖点击、拖拽、OCR、模板找图、detectSlotOccupancy 与 detectCardStrip。',
+    params: [
+      { name: 'refWidth, refHeight', type: 'number', desc: '录制坐标时的参考游戏画布宽高（如 1920, 1080）' },
+      { name: 'opts', type: '{ fit?: "stretch"|"contain", inset?: { left?, top?, right?, bottom? } }', desc: '可选：fit="contain" 在 16:10 / 21:9 / 任意拉伸窗口中按等比居中映射画布防止纵横畸变；inset 裁去浏览器/模拟器顶部标题栏或侧边栏物理像素偏移' },
+    ],
     returns: 'CoordSpace 状态对象',
-    example: 'meo.window.setCoordReference(1920, 1080);',
-    tags: ['coord', '虚拟坐标', '分辨率', '缩放'],
+    example: 'meo.window.setCoordReference(1920, 1080, { fit: "contain" }); // 云游戏含38px顶栏可加 inset: { top: 38 }',
+    tags: ['coord', 'contain', 'inset', 'aspect', '虚拟坐标', '分辨率', '宽高比', '比例适配', '缩放'],
   },
   {
     name: 'meo.findWindow / meo.focusWindow / meo.resizeWindow',
@@ -1117,24 +1167,26 @@ const SDK_CATALOG = [
     name: 'meo.nav.followRoute',
     category: 'nav_3d',
     signature: 'await meo.nav.followRoute(routePoints, opts)',
-    summary: '通用闭环 3D/2D 航路跟随器（Pure-Pursuit + PD 转向 + 弯道降速 + 光流脱困 + 可插拔运动执行器）。',
+    summary: '通用闭环 3D/2D 航路跟随器（Pure-Pursuit + PD 转向 + GAP-114 灵敏度自动读档/在线标定 + checkInterrupt 途中提前接管 + 弯道降速 + 光流脱困 + DEM 地形高程前馈 + 视觉前瞻预爬升 + 可插拔运动执行器）。',
     params: [
       { name: 'routePoints', type: 'Array<{ x, y, z?, tag? }>', desc: '路线点数组' },
-      { name: 'opts', type: '{ getPose, actuator?, pxPerDeg?, headingSource?, flightMode?, onWaypoint? }', desc: '定位回调与执行器配置' },
+      { name: 'opts', type: '{ getPose, actuator?, pxPerDeg?, autoCalibrateYaw?, calibrationKey?, checkInterrupt?: async (ctx) => { stop, reason, data? }|null, interruptIntervalMs?, headingSource?, flightMode?, elevationSampler?, demTargetAglM?, demClimbMarginM?, demDescendMarginM?, demLookaheadPx?, initialAglM?, visualPreClimb?, visualPreClimbMs?, onAltitudeAdjust?, onWaypoint? }', desc: '定位回调、执行器、GAP-83/114 转向灵敏度持久化自校准、checkInterrupt 途中提前接管回调与 DEM 高程前馈配置' },
     ],
-    returns: 'Promise<{ ok, reached, visitedCount, elapsedSec }>',
-    example: 'const nav = await meo.nav.followRoute(points, { getPose: () => tracker.locate(), pxPerDeg: 4.0, headingSource: "velocity" });',
-    tags: ['followRoute', '导航', '寻路', '3D'],
+    returns: 'Promise<{ ok, interrupted, interruptData, reason, pxPerDeg, yawCalSamples, waypointIndex, totalWaypoints, elapsedSec, altitudeDescents, demClimbs, demDescents, visualPreClimbs, estWorldZ, groundZ }>',
+    example: 'const sampler = meo.nav.createElevationSampler(elevGrid);\nconst nav = await meo.nav.followRoute(points, { getPose: () => tracker.locate(), flightMode: true, autoCalibrateYaw: true, elevationSampler: sampler, visualPreClimb: true, checkInterrupt: async (ctx) => ctx.distToGoalPx < 120 ? { stop: true, reason: "target_in_sight" } : null });',
+    tags: ['followRoute', '导航', '寻路', '3D', 'DEM', '高程前馈', '预爬升', 'autoCalibrateYaw', 'checkInterrupt'],
   },
   {
     name: 'meo.nav.createActuator',
     category: 'nav_3d',
-    signature: 'meo.nav.createActuator({ preset, moveKey, ascendKey, descendKey, ... })',
-    summary: '创建与具体控制键位解耦的通用运动执行器（支持 ground / flight_3d / pitch_glide / keyboard_turn 预设与自定义回调）。',
-    params: [{ name: 'opts', type: 'object', desc: '预设与键位映射' }],
-    returns: 'Actuator 实例',
-    example: 'const act = meo.nav.createActuator({ preset: "flight_3d", moveKey: "w", ascendKey: "space", descendKey: "ctrl" });',
-    tags: ['createActuator', '执行器', '导航', '解耦'],
+    signature: 'meo.nav.createActuator({ preset, moveKey, ascendKey, descendKey, verticalProfile?, ... })',
+    summary: '创建与具体控制键位解耦的通用运动执行器（支持 ground / flight_3d / pitch_glide / keyboard_turn 预设、自定义回调，以及 GAP-104 多模式物理高度变化 changeAltitude(deltaMeters)：hold 连续飞行 / multi_jump 单多段跳 / skill_combo 技能组合 / pitch_glide 俯仰滑翔）。',
+    params: [
+      { name: 'opts', type: '{ preset?, moveKey?, ascendKey?, descendKey?, verticalProfile?: { mode: "hold"|"multi_jump"|"skill_combo"|"pitch_glide", upRateMps?, downRateMps?, forwardClimbGain?, jumpHeightM?, maxJumps?, climbSteps?, heightPerCycleM? } }', desc: '预设、键位映射与垂直运动学换算配置（路线只存物理 deltaZ 米，由执行器按本游戏方式换算）' },
+    ],
+    returns: 'Actuator 实例（含 changeAltitude(deltaMeters, opts) / verticalProfile）',
+    example: 'const act = meo.nav.createActuator({\n  preset: "flight_3d", moveKey: "w", ascendKey: "space", descendKey: "ctrl",\n  verticalProfile: { mode: "hold", upRateMps: 8, downRateMps: 8, forwardClimbGain: 1.5 },\n});\n// 多段跳游戏只需换成 verticalProfile: { mode: "multi_jump", jumpHeightM: 3.5, maxJumps: 3 }',
+    tags: ['createActuator', '执行器', '导航', '解耦', 'deltaZ', 'multi_jump', 'verticalProfile'],
   },
   {
     name: 'meo.nav.projectTarget / createSpatialDeduplicator',
@@ -1225,11 +1277,11 @@ const SDK_CATALOG = [
     name: 'meo.nav.followBeacon',
     category: 'nav_3d',
     signature: 'await meo.nav.followBeacon(opts)',
-    summary: '通用 3D 开放世界障碍感知信标与城市道路导航器（GAP-70/73/77/79/80/83/84）：三层防抢镜头滞回仲裁（实线 GPS 道路 1.8s 保持承诺 + Pure Pursuit + 弯道降速；虚线/无线时小地图 A* 2.2s 保持承诺 + EMA 航向平滑；近距 3D 信标按视场角度转换防像素过冲 + 低障翻越 + 360° 门洞扫描 + Bug2 沿墙寻门）。支持直读小地图半透明镜头视野扇形（cameraConeFound/cameraHeadingDeg）零滞后锚定镜头朝向；【GAP-83 零配置自动灵敏度标定】开启 autoCalibrateYaw:true 即可自动标定并持久化缓存，撞墙停滞自动冻结在线标定防漂移。',
+    summary: '通用 3D 开放世界障碍感知信标与高空直飞导航器（GAP-70/73/77/79/80/83/84/109/116/117）：支持三种范式——① 城市道路+小地图三层滞回仲裁；② 纯 3D 屏幕信标对齐直行预设（steeringPolicy: "align_first" + autoCalibrateScreenGain: true，IBVS 在线实测灵敏度）；③ 高空越障直飞模式（传 ascendKey + initialAscendMs + climbAboveBeaconY + cruiseAscendIntervalSec + dropBelowY/overheadGlideSec，先拉升越过树林/山崖再沿 3D 追踪标直线巡航，临近正上方标点跌出视口下沿时自动平滑过顶滑行不原地打转，配合 checkInterrupt 透传最新 beacon 即时交接下落）。',
     params: [
-      { name: 'opts', type: '{ findBeacon, readDistance?, readMinimapGuide?, autoCalibrateYaw?: boolean|object, calibrationKey?, forceRecalibrateYaw?, checkClimbing?, checkInterrupt?, onUnstuck?, readLocalPlan?, minimapPlanner?, planIntervalMs?, planMinDist?, pxPerDeg?, headingModel?: "auto"|"camera_led"|"body_direct", bodyLagTauMs?, calibrateYaw?, headingEstimator?, centerX?, arriveDistance?, jumpKey?, dropClimbKey?, forwardKey?, sprintKey?, useForwardProbe?, allowVault?, maxDurationSec? }', desc: '信标/路线/距离感知回调（readMinimapGuide 可返回 cameraConeFound/cameraHeadingDeg 半透明视野扇形与 targetWorldBearing 小地图真实目标方位角，自动剔除偏离 >=65° 的机动车道虚线反向吸附并在无道路海滩/草地直接追击目标）、零配置自动灵敏度标定(autoCalibrateYaw)、小地图局部规划、镜头朝向模型与分级脱困配置' },
+      { name: 'opts', type: '{ findBeacon, steeringPolicy?: "default"|"align_first", autoCalibrateScreenGain?: boolean, ascendKey?: string, initialAscendMs?: number, climbAboveBeaconY?: number, maxCruiseBeaconY?: number, cruiseAscendIntervalSec?: number, ascendPulseMs?: number, dropBelowY?: number, overheadGlideSec?: number, readDistance?, readMinimapGuide?, autoCalibrateYaw?: boolean|object, calibrationKey?, forceRecalibrateYaw?, checkClimbing?, checkInterrupt?, onUnstuck?, readLocalPlan?, minimapPlanner?, planIntervalMs?, planMinDist?, pxPerDeg?, maxStepDx?, walkMaxErrPx?, sweepStepDx?, headingModel?: "auto"|"camera_led"|"body_direct", bodyLagTauMs?, calibrateYaw?, headingEstimator?, centerX?, arriveDistance?, jumpKey?, dropClimbKey?, forwardKey?, sprintKey?, useForwardProbe?, allowVault?, maxDetours?, maxDurationSec? }', desc: '信标/路线/距离感知回调、纯 3D 屏幕信标 IBVS 自标定、高空越障爬升与过顶滑行参数(ascendKey/initialAscendMs/climbAboveBeaconY/cruiseAscendIntervalSec/dropBelowY/overheadGlideSec)、小地图自动灵敏度标定与分级脱困配置' },
     ],
-    returns: 'Promise<{ ok, arrived, reason, ticks, elapsedMs, distance, detourCount, vaultCount, wallFollowCount, solidRoadTicks, heading, calibration, interrupt }>',
+    returns: 'Promise<{ ok, arrived, reason, ticks, elapsedMs, distance, detourCount, vaultCount, wallFollowCount, solidRoadTicks, ascendTicks, overheadGlideTicks, heading, screenGain: { pxPerScreenPx, samples, steeringPolicy }, calibration, interrupt }>',
     example: 'const nav = await meo.nav.followBeacon({\n  autoCalibrateYaw: true,\n  findBeacon: async () => ({ found: true, x: beaconX, y: beaconY, dist: meters }),\n  readMinimapGuide: async () => ({ found: true, pathType: "solid", worldBearing: gps.stanleyBearingDeg, playerHeadingDeg: gps.playerHeadingDeg, headingValid: gps.headingValid, headingSource: gps.headingSource }),\n  minimapPlanner: { region: "40,26,168,168", centerX: 124, centerY: 110, radiusPx: 76 },\n  jumpKey: "space",\n  arriveDistance: 5,\n});',
     tags: ['followBeacon', '信标导航', '3D寻路', '绕障', '翻越', '沿墙寻门', 'Bug2', 'PD转向', '镜头朝向', '自动灵敏度校准', '小地图规划'],
   },
@@ -1317,6 +1369,20 @@ const SDK_CATALOG = [
     tags: ['terrain', 'grid', 'elevation', '高程', '陡崖', '地形栅格', 'GAP-97', '全覆盖'],
   },
   {
+    name: 'meo.nav.createElevationSampler',
+    category: 'nav_3d',
+    signature: 'meo.nav.createElevationSampler(source, { cellPx?, maxSearchRadiusCells? }?)',
+    summary: '通用 O(1) 数字高程模型（DEM）实时采样器（GAP-103）：支持 buildTerrainGrid 稠密栅格（双线性插值）、稀疏高程网格 { cellPx, cells: [{ x, y, z }] } 或普通 3D 点云数组 [{ x, y, z }]（空间哈希反距离加权 IDW 插值），提供单点 sample(x, y)/sampleZ(x, y) 与沿航路前瞻 sampleAlongPath(waypoints, startIdx, x, y, lookaheadPx)，可直接传入 meo.nav.followRoute({ elevationSampler, visualPreClimb: true }) 实现自动遇崖预爬升与下谷平顺下降，告别手调航点 climbMs/descendMs。数据源非法或为空直接 Fail-Loud 抛错。',
+    params: [
+      { name: 'source', type: 'terrainGrid | { cellPx?, cells: Array<{x,y,z}> } | Array<{x,y,z}>', desc: '高程数据源（支持稀疏网格 JSON、buildTerrainGrid 返回值或点云数组）' },
+      { name: 'opts', type: '{ cellPx?: number, maxSearchRadiusCells?: number }', desc: '可选网格边长（默认读 source.cellPx 或 64）与最大搜索环数（默认 3）' },
+    ],
+    returns: '{ sourceKind, cellPx, count, minZ, maxZ, sample(x, y), sampleZ(x, y), sampleAlongPath(waypoints, startIdx, posX, posY, lookaheadDistancesPx?) }',
+    example: 'const elev = meo.readDataFile("terrain/region_elevation_grid.json");\nconst sampler = meo.nav.createElevationSampler(elev);\nawait meo.nav.followRoute(points, {\n  getPose: () => tracker.locate(),\n  flightMode: true,\n  elevationSampler: sampler,\n  demTargetAglM: 22,\n  visualPreClimb: true,\n});',
+    gotchas: '传入无高程的 terrainGrid（hasElevation=false）或空点云会立即抛错；在 teleport / 卡死传送重置后，RouteFollower 会自动重置高程锚点并在新坐标重新同步。',
+    tags: ['elevation', 'DEM', '高程', '前馈', '地形跟随', '预爬升', 'GAP-103', 'followRoute'],
+  },
+  {
     name: 'meo.nav.planFlatCoverageRoute',
     category: 'nav_3d',
     signature: 'meo.nav.planFlatCoverageRoute({ terrainGrid | buildTerrainGrid 参数, anchors, scanRadiusPx?, coverageStepPx?, cliffThresholdZ?, slopeWeight?, cliffPenalty?, maxStrokeLengthPx?, minStrokeTargets?, smoothPasses?, maxSegmentPx?, cornerRoundDeg?, region?, name?, metersPerPixel? })',
@@ -1396,6 +1462,18 @@ const SDK_CATALOG = [
     tags: ['terrain', 'anchor', 'teleport', 'astar', '最优传送点', '选点', 'GAP-97'],
   },
   {
+    name: 'meo.nav.focusMapCoord',
+    category: 'nav_3d',
+    signature: 'await meo.nav.focusMapCoord({ target: { x, y }, mapKey?, dataPath?, downscaleFactor?, screenWidth?, screenHeight?, scales?, hintScale?, minScale?, maxScale?, safeZone?, maxSteps?, zoomWheelStep?, dragFn?, onLocateFailed?, dryRun? })',
+    summary: '通用大地图闭环缩放平移聚焦原语（GAP-113）：基于离线缩略底图配准当前地图视口，锁定缩放带仅搜邻近 3 尺度（提速 ~5×），缩放越界时自动发真实滚轮缩放（替代盲目横拖），每次拖拽后在线标定真实拖拽增益 dragGain 并在拖拽受阻时自动点空白消弹窗，1~2 步将任意世界坐标精准居中至可点击安全区。',
+    params: [
+      { name: 'opts', type: '{ target: { x, y }, mapKey?: string, dataPath?: string, downscaleFactor?: number, screenWidth?: number, screenHeight?: number, scales?: number[]|string, hintScale?: number, minScale?: number, maxScale?: number, safeZone?: { minX, maxX, minY, maxY }, maxSteps?: number, maxZoomSteps?: number, zoomWheelStep?: number, minAcceptScore?: number, dragFn?: Function, onLocateFailed?: Function, dryRun?: boolean }', desc: '目标世界坐标、大地图底图路径/键名、缩放区间与拖拽安全区' },
+    ],
+    returns: 'Promise<{ ok, mapKey, target, sx, sy, worldCx?, worldCy?, scale, score, steps, drags, zooms, dragGain, elapsedMs, reason? }>',
+    example: 'const loc = await meo.nav.focusMapCoord({\n  mapKey: "bigmap_region_a",\n  dataPath: "maps/region_a_d8.png",\n  downscaleFactor: 8,\n  target: { x: 3450, y: 5200 },\n  maxScale: 0.38,\n});\nif (loc.ok) await meo.click(loc.sx, loc.sy);',
+    tags: ['focusMapCoord', 'bigmap', 'pan', 'zoom', '大地图', '平移聚焦', '滚轮缩放', '底图配准', 'GAP-113'],
+  },
+  {
     name: 'meo.nav.teleportToCoord',
     category: 'nav_3d',
     signature: 'await meo.nav.teleportToCoord({ target?, region?, openMap, switchRegion?, focusTarget?, pinPreds?, verifyPin?, confirmTeleport, waitArrival, mapTracker?, arrivalTolerancePx?, maxAttempts?, betweenAttemptsSec?, dryRun? })',
@@ -1423,8 +1501,8 @@ const SDK_CATALOG = [
   {
     name: 'meo.rt.createController',
     category: 'realtime_control',
-    signature: 'const ctrl = meo.rt.createController({ hz, captureMode, sensors, signals, probes, gcdMs, rules, onTick, stopWhen, hud, maxDurationSec }); await ctrl.run();',
-    summary: '通用实时可打断抢占式动作调度器与优先级策略引擎：单帧高速多维感知 + 信号防抖 + 异步低频探针 + 非阻塞动作序列步进 + 高优规则毫秒级抢占并自动释放全部键鼠 + 实时性能与战术 HUD 遥测。',
+    signature: 'const ctrl = meo.rt.createController({ hz, captureMode, sensors, signals, fusions, probes, gcdMs, rules: [{ id, when, steps, verifyEffect, verifyAfterMs, verifyWindowMs, verifyMode, maxVerifyStaleMs, onReceipt }], plan, onTick, stopWhen, hud, maxTicks, maxDurationSec }); const stats = await ctrl.run(initialContext);',
+    summary: '通用实时可打断抢占式动作调度器与优先级策略引擎：单帧高速多维感知 + 信号防抖 + 异步低频探针 + 非阻塞动作序列步进 + 高优规则毫秒级抢占并自动释放全部键鼠 + 实时性能与战术 HUD 遥测。支持逐次动作回执与可暂停恢复的条件排轴，等待确认时轨道可复用。',
     params: [
       { name: 'hz', type: 'number', desc: '目标控制频率（默认 30，支持 1~120Hz）' },
       { name: 'captureMode', type: '"fast_screen" | "dxgi" | "screen" | "auto"', desc: '默认 "fast_screen"（优先原生 DXGI 零阻塞抓帧，自动回退 Pinned DIBSection）' },
@@ -1432,14 +1510,38 @@ const SDK_CATALOG = [
       { name: 'signals', type: 'Record<sensorId, { sustainTicks?, releaseTicks?, emaAlpha? }>', desc: '传感器防抖/滤波配置' },
       { name: 'fusions', type: 'Array<{ id, sensors, mode?: "coincide"|"sequence"|"all"|"any", windowMs?, minCount? }>', desc: '跨模态时间窗联合融合配置（输出至 state.fusions[id].active）' },
       { name: 'probes', type: 'Array<{ id, intervalMs, run: async (state) => any }>', desc: '非阻塞低频异步探针（如 OCR/结算检查）' },
-      { name: 'rules', type: 'Array<{ id, track?, priority, cooldownMs?, group?, groupCooldownMs?, ignoreGcd?, interrupt?, interruptible?, interruptTracks?, confidence?, verifyAfterMs?, verifyEffect?, when, steps }>', desc: '多轨并行优先级动作规则（默认 track="action"，可并设 "movement"/"camera" 并行执行）；interruptTracks 支持 "self"|"all"|string[]；可选 confidence 与 verifyEffect 自动审计规则有效率' },
+      { name: 'rules', type: 'Array<{ id, track?, priority?, cooldownMs?, group?, groupCooldownMs?, ignoreGcd?, interrupt?, interruptible?, interruptTracks?, confidence?, verifyAfterMs?, verifyWindowMs?, verifyMode?, maxVerifyStaleMs?, verifyEffect?, onReceipt?, when, steps }>', desc: '按优先级独立仲裁，默认 action 轨，可并设 movement / camera。interruptTracks 为 "self"、"all" 或轨道数组。when(state) 同步判断，steps 为动作数组或 (state) => 数组，支持多步和前置 wait。' },
+      { name: 'rules[].verifyEffect', type: '(before, after) => boolean', desc: '计划成员和 onReceipt 必填。快照含 scan、signals、context（浅拷贝）、nowMs。回执模式在首个非等待动作（含 fn）执行前取 before，最后一个动作完成后从下一帧验效。末尾 wait 继续占轨，抢占或遮挡不会中断已完成的输入。仅配置验效的旧规则沿用触发基准。confirmed/timeout 各计一个样本，中断或取消不计。' },
+      { name: 'rules[].verifyAfterMs', type: 'number', desc: '单点延迟，默认 280ms，取到期后的首个新鲜帧。' },
+      { name: 'rules[].verifyWindowMs', type: '[number, number]', desc: '非负毫秒区间 [起点, 终点]，优先于 verifyAfterMs。' },
+      { name: 'rules[].verifyMode', type: '"any" | "hold"', desc: '默认 any 首次命中确认。hold 要求每次采样均命中直到尾帧，首次不符即失败。' },
+      { name: 'rules[].maxVerifyStaleMs', type: 'number', desc: '可容忍的采样间隔（毫秒），默认 Math.max(250, 4 * 1000 / hz)。过期不采信，回执 timeout / stale_frame。' },
+      { name: 'rules[].onReceipt', type: '(receipt, state) => void', desc: '每次尝试仅一次，只读 { attemptId, ruleId, track, status, reason, requestedAt, dispatchedAt, inputCompletedAt, resolvedAt, elapsedMs }。status 为 confirmed / timeout / interrupted（未播完被抢占或遮挡）/ cancelled（退出）。时间取同一帧时钟，未发出或未播完对应时间为 null，elapsedMs 自请求起算。' },
+      { name: 'plan', type: '{ steps: (string | { id?, ruleId, optional?, skipWhen?, timeoutMs?, maxRetries? })[], loop?, defaultTimeoutMs?, maxRetries?, pauseWhen?, resumeWhen?, onFailure? }', desc: '可选非空步骤表，字符串即 ruleId，默认单轮。只约束表内规则，确认后推进。skipWhen(state) 为真时同帧跳到下一步。optional 在 when 为假时继续等待，达到 timeoutMs 或重试耗尽才跳过。默认等待 5000ms，超时须为正数，逐步重试默认 2 次，可用非负整数覆盖。pauseWhen(state) 为真时暂停派发计划、冻结等待，已启动输入和验效仍独立完成。' },
+      { name: 'plan.onFailure', type: '"retry" | "skip" | "restart" | "pause" | "suspend" | "abort" | (state, failure) => decision', desc: 'failure 含 reason（condition_timeout / verify_timeout / interrupted）、stepIndex、stepId、ruleId、retries、maxRetries、waitingMs、receipt。默认 retry 重新观察，耗尽后必选步中止、可选步跳过。restart 从头开始。pause/suspend 暂停计划，resumeWhen(state) 为真时恢复，未传则下一有效帧恢复。abort 返回 ok:false、reason:plan_aborted。' },
+      { name: 'stopWhen', type: '(state) => boolean | string', desc: '返回真值结束控制器。非循环计划完成后其他规则仍运行，可用 s => s.plan.status === "completed" 退出。' },
+      { name: 'maxTicks', type: 'number', desc: '最大有效帧数，默认 0 不限。' },
       { name: 'maxDurationSec', type: 'number', desc: '最长运行时长保护（秒，强烈建议显式配置）' },
       { name: 'hud', type: '{ enabled?, title?, intervalMs?, formatLines?, overlayBoxes? }', desc: '可选节流战术 HUD 与匹配框叠层' },
     ],
-    returns: 'Promise<{ ok, reason, ticks, elapsedSec, actualHz, captureMs, tickMs, ruleHits, ruleEfficacy, maturity, preemptions, probes, context }>',
-    example: 'const ctrl = meo.rt.createController({\n  hz: 30,\n  maxDurationSec: 60,\n  sensors: [{ id: "alert", kind: "flash_spike", slot: "ev", region: "400,200,1120,640", hMin: 35, hMax: 58, sMin: 40, vMin: 80 }],\n  rules: [\n    { id: "evade", priority: 100, interrupt: true, ignoreGcd: true, cooldownMs: 700, when: (s) => s.signals.alert.active, steps: [{ type: "key", key: "shift", holdMs: 45 }] },\n    { id: "primary", priority: 10, cooldownMs: 120, when: () => true, steps: [{ type: "mouse_button", button: "left", holdMs: 40 }, { type: "wait", ms: 160 }] },\n  ],\n});\nconst stats = await ctrl.run();',
-    gotchas: '规则 steps 中使用 { type: "wait", ms: 180 } 而非 await meo.sleep，才能在等待期间保持 30–60Hz 感知并支持高优抢占！',
-    tags: ['rt', 'createController', '调度器', '抢占', '实时', '连招', '闪避', '状态机'],
+    returns: '控制器 { run(initialContext?), releaseAllInputs() }。run 返回 Promise<{ ok, reason, ticks, elapsedSec, actualHz, captureMs, tickMs, ruleHits, ruleEfficacy, maturity, preemptions, occludedTicks, probes, context, plan? }>。启用时 state.plan 与结果 plan 为只读 { status, stepIndex, stepId, ruleId, cycles, retries, failures, lastFailure, waitingMs }，状态 waiting / dispatching / verifying / paused / suspended / completed / aborted / cancelled。',
+    example: `const ctrl = meo.rt.createController({
+  hz: 30, maxDurationSec: 15,
+  sensors: [{ id: "pointer", kind: "cursor_state" }],
+  // 示例假定已实测 F2 可隐藏光标，接入时替换为目标应用的输入和信号。
+  plan: { steps: ["hidePointer"], maxRetries: 2 },
+  rules: [{
+    id: "hidePointer", when: s => s.scan.pointer.showing === true,
+    steps: [{ type: "key", key: "f2", holdMs: 40 }],
+    verifyWindowMs: [40, 400], verifyMode: "any",
+    verifyEffect: (before, after) => before.scan.pointer.showing && after.scan.pointer.showing === false,
+    onReceipt: r => meo.log(r.ruleId + " " + r.status),
+  }],
+  stopWhen: s => s.plan.status === "completed",
+});
+const stats = await ctrl.run();`,
+    gotchas: '请按目标应用实测配置输入与验效条件。用 { type: "wait", ms: 180 } 保持非阻塞步进，回调应简短。plan 的步骤引用规则 id，动作序列仍放在 rules[].steps 内。',
+    tags: ['rt', 'createController', '调度器', '抢占', '实时', '连招', '闪避', '状态机', 'plan', '排轴', '回执', 'onReceipt', 'verifyEffect', 'verifyWindowMs', 'verifyMode', 'maxVerifyStaleMs', 'resumeWhen'],
   },
   {
     name: 'meo.rt.createTargetTracker',
@@ -1464,6 +1566,23 @@ const SDK_CATALOG = [
     returns: '{ sync(nowMs, { activeSlot, visibleReady, hpBySlot, forceSlotSwitch? }), reportCast(slot, abilityId, nowMs, explicitCdMs?), reportCooldownMs(slot, abilityId, remainingMs, nowMs), hasUnspentAbilities(nowMs), recommendSwap(nowMs, { respectUnspent?, ignoreUnspentAbilities?, preferredIdleSlot?, slotPriority?, minFieldMs?, maxFieldMs?, lowHpRatio?, excludeSlots? }?), getSlotState(slot, nowMs), getAllSlots(nowMs), snapshot(nowMs) }',
     example: 'const slots = meo.rt.createSlotTracker({ slots: [1, 2, 3], abilities: [{ id: "skill", defaultCooldownMs: 12000 }, { id: "aux", defaultCooldownMs: 16000 }, { id: "ult", defaultCooldownMs: 25000, assumeReadyOffField: false }] });\nslots.sync(now, { activeSlot, visibleReady: { skill: eReady, aux: kiboReady, ult: ultReady }, hpBySlot });\nconst rec = slots.recommendSwap(now);\nif (rec.shouldSwap) press(String(rec.targetSlot));',
     tags: ['rt', 'createSlotTracker', '后台冷却', '切人', '轮换', '多槽位', '技能管理'],
+  },
+  {
+    name: 'meo.rt.runOnDemand',
+    category: 'realtime_control',
+    signature: 'const res = await meo.rt.runOnDemand({ name?, shouldEngage, onEngage, onDisengage?, onStateChange?, idlePollMs?, backoffPollMs?, sustainHits?, cooldownMs?, maxSessions?, maxDurationSec?, continueOnError?, dryRun? })',
+    summary: '通用低占静默值守与按需自动接管原语（GAP-106）：空闲期以只读低频退避巡检保持极低资源占用（零输入、零焦点抢占、零音频采集），连续 sustainHits 帧命中触发条件后自动调用 onEngage 拉起高频控制会话，结束后在 finally 中通过 onDisengage 强制释放设备与高耗通道并返回静默待机。',
+    params: [
+      { name: 'shouldEngage', type: 'async (ctx) => boolean | { engage: boolean, backedOff?: boolean, detail?: any }', desc: '必填：待机期只读判定函数；返回 { engage: false, backedOff: true } 时自动拉长至 backoffPollMs 进一步降耗' },
+      { name: 'onEngage', type: 'async (ctx) => any', desc: '必填：连续 sustainHits 帧命中后执行的接管逻辑（如启动音频 + createController().run()）' },
+      { name: 'onDisengage', type: 'async (ctx, result, error) => void', desc: '可选：每次接管结束后在 finally 必然执行的资源释放钩子（停音频、隐 HUD、松键）' },
+      { name: 'idlePollMs / backoffPollMs / sustainHits / cooldownMs', type: 'number', desc: '待机巡检间隔（默认 800ms）/ 退避间隔（默认 2500ms）/ 连续确认帧数（默认 2）/ 结束后静默冷却（默认 2500ms）' },
+      { name: 'maxSessions / maxDurationSec', type: 'number', desc: '最大接管次数与最长值守时长（均默认 0=持续值守直到用户停止；配合 flow.settings.script_timeout=0 可无限驻留）' },
+    ],
+    returns: 'Promise<{ ok, dryRun, name, reason, sessions, succeededSessions, failedSessions, standbyPolls, falseAlarms, totalStandbyMs, totalActiveMs, elapsedMs, lastSession }>',
+    example: 'await meo.rt.runOnDemand({\n  name: "auto_engage_standby",\n  idlePollMs: 800, backoffPollMs: 2500, sustainHits: 2, cooldownMs: 2500,\n  shouldEngage: async () => {\n    const s = await meo.scan([{ id: "cur", kind: "cursor_state" }, { id: "target", kind: "hsv_blobs", region: "100,65,1680,760", hMin: 345, hMax: 15, sMin: 58, vMin: 60, minArea: 10 }], { fresh: true, mode: "fast_screen", ephemeral: true });\n    if (!s.results.cur?.isForeground) return { engage: false, backedOff: true };\n    return { engage: Boolean(s.results.cur?.pointerLocked && (s.results.target?.blobs?.length > 0)) };\n  },\n  onEngage: async () => await runActiveSession(),\n  onDisengage: async () => { await meo.audio.stop().catch(() => {}); },\n});',
+    gotchas: 'shouldEngage 内严禁发送任何键鼠或调用 focusWindow；长时间挂载值守时请将流程 settings.script_timeout 设为 0。',
+    tags: ['rt', 'runOnDemand', '值守', '异步挂载', '按需接管', '静默待机', '低占用', 'GAP-106'],
   },
   {
     name: 'meo.cursorState',
@@ -1627,22 +1746,22 @@ const VALID_MEO_SUB_PROPS = {
   device: new Set(['createBackend', 'probeBackends']),
   nav: new Set([
     'analyzeGuideGrid', 'analyzeOdometryShift', 'angleDiffDeg', 'bearingDeg', 'buildTerrainGrid', 'calibrateTurnSensitivity', 'createActuator',
-    'createCoverageLedger', 'createNoGoField', 'createOutlierFilter', 'createRecoveryPlanner',
+    'createCoverageLedger', 'createElevationSampler', 'createNoGoField', 'createOutlierFilter', 'createRecoveryPlanner',
     'createSpatialDeduplicator', 'createPathSteerer', 'createHeadingEstimator', 'dist2d', 'ensureYawCalibration', 'evaluateRouteTerrain', 'extractMinimapHeading', 'findLookaheadTarget',
-    'followBeacon', 'followRoute', 'loadYawProfile', 'optimizeRoute', 'pickCheapestAnchor', 'planFlatCoverageRoute', 'planMinimapPath', 'planOnOccupancy', 'planTerrainPath', 'probeYawProfile', 'projectTarget', 'resetGuideOdometry', 'saveYawProfile', 'scanOpenCorridor', 'smoothRoutePoints',
+    'followBeacon', 'followRoute', 'focusMapCoord', 'loadYawProfile', 'optimizeRoute', 'pickCheapestAnchor', 'planFlatCoverageRoute', 'planMinimapPath', 'planOnOccupancy', 'planTerrainPath', 'probeYawProfile', 'projectTarget', 'resetGuideOdometry', 'saveYawProfile', 'scanOpenCorridor', 'smoothRoutePoints',
     'teleportToCoord', 'traceGuidePath',
   ]),
   pipeline: new Set(['run', 'runTargetFarm', 'runUntilQuota']),
-  rt: new Set(['createController', 'createSlotTracker', 'createTargetTracker']),
+  rt: new Set(['createController', 'createSlotTracker', 'createTargetTracker', 'runOnDemand']),
   session: new Set(['current', 'isChildSession', 'withMode']),
   sidecar: new Set(['ensure', 'health', 'list', 'logs', 'start', 'status', 'stop']),
   solver: new Set(['anneal', 'beamSearch', 'optimizePolyomino', 'rankCandidates']),
-  ui: new Set(['clickUntilChanged', 'createGridBoard', 'inspectSelectableCards', 'navigateTo', 'panAndFind', 'reachState', 'runStateMachine', 'scanPaginatedList', 'selectNearestMapPin', 'sweepGridShop']),
+  ui: new Set(['clickUntilChanged', 'createGridBoard', 'detectScreen', 'inspectSelectableCards', 'navigateTo', 'panAndFind', 'reachState', 'runStateMachine', 'scanPaginatedList', 'selectDropdown', 'selectNearestMapPin', 'sweepGridShop']),
   vision: new Set([
     'countSlots', 'createMapTracker', 'createOutlierFilter', 'detectCardStrip', 'detectSlotOccupancy',
     'estimateGroundHeight', 'findEmptyRegion', 'findIconVerified', 'findRingVerifiedBlob',
     'flashSpikeReset', 'forwardProbe', 'forwardProbeReset', 'hsvRatio',
-    'measureBar', 'measureRadial', 'ocrBatch', 'readNumber', 'readRatio', 'readText',
+    'measureBar', 'measureRadial', 'ocrBatch', 'readKeyHint', 'readNumber', 'readRatio', 'readText',
     'roiDiffReset', 'status', 'verticalMotionProbe',
   ]),
   window: new Set([
@@ -2618,16 +2737,46 @@ function getEngineGuide(topic = '') {
 function searchSdk(query = '', category = '') {
   const q = String(query || '').trim().toLowerCase();
   const cat = String(category || '').trim().toLowerCase();
-  const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
-  const list = SDK_CATALOG.filter((item) => {
-    if (cat && item.category.toLowerCase() !== cat) return false;
-    if (!tokens.length) return true;
-    const hay = `${item.name} ${item.signature} ${item.summary} ${(item.tags || []).join(' ')} ${(item.params || []).map((p) => `${p.name} ${p.desc}`).join(' ')} ${item.gotchas || ''}`.toLowerCase();
-    return tokens.every((tok) => hay.includes(tok));
-  });
+  const tokens = q ? q.split(/[\s,，、/|+]+/).filter(Boolean) : [];
+  const scoped = SDK_CATALOG.filter((item) => !cat || item.category.toLowerCase() === cat);
+  const hayOf = (item) => `${item.name} ${item.signature} ${item.summary} ${(item.tags || []).join(' ')} ${(item.params || []).map((p) => `${p.name} ${p.desc}`).join(' ')} ${item.gotchas || ''}`.toLowerCase();
+
+  let matchMode = 'exact';
+  let list = tokens.length
+    ? scoped.filter((item) => {
+        const hay = hayOf(item);
+        return tokens.every((tok) => hay.includes(tok));
+      })
+    : scoped;
+
+  // Multi-keyword queries from LLMs (e.g. "ocr region scale findText") often combine terms across
+  // multiple methods; fall back to ranked OR scoring instead of returning an unhelpful empty list.
+  if (list.length === 0 && tokens.length > 1) {
+    matchMode = 'relaxed_or';
+    const scored = [];
+    for (const item of scoped) {
+      const nameSig = `${item.name} ${item.signature}`.toLowerCase();
+      const tagsStr = (item.tags || []).join(' ').toLowerCase();
+      const bodyStr = `${item.summary} ${(item.params || []).map((p) => `${p.name} ${p.desc}`).join(' ')} ${item.gotchas || ''}`.toLowerCase();
+      let score = 0;
+      let matchedTokens = 0;
+      for (const tok of tokens) {
+        let hit = false;
+        if (nameSig.includes(tok)) { score += 4; hit = true; }
+        if (tagsStr.includes(tok)) { score += 2; hit = true; }
+        if (bodyStr.includes(tok)) { score += 1; hit = true; }
+        if (hit) matchedTokens += 1;
+      }
+      if (score > 0) scored.push({ item, score, matchedTokens });
+    }
+    scored.sort((a, b) => (b.matchedTokens - a.matchedTokens) || (b.score - a.score));
+    list = scored.slice(0, 12).map((x) => x.item);
+  }
+
   return {
     ok: true,
     total: list.length,
+    match_mode: matchMode,
     categories: SDK_CATEGORIES,
     items: list,
   };
@@ -2651,12 +2800,28 @@ function getSdkDoc(name) {
 function listRecipes(query = '', mode = '') {
   const q = String(query || '').trim().toLowerCase();
   const m = String(mode || '').trim().toLowerCase();
-  const items = FLOW_RECIPES.filter((r) => {
-    if (m && r.mode !== m) return false;
-    if (!q) return true;
-    const hay = `${r.id} ${r.title} ${r.category} ${r.summary} ${r.when_to_use} ${(r.tags || []).join(' ')}`.toLowerCase();
-    return hay.includes(q);
-  }).map((r) => ({
+  const tokens = q ? q.split(/[\s,，、/|+]+/).filter(Boolean) : [];
+  const scoped = FLOW_RECIPES.filter((r) => !m || r.mode === m);
+  const hayOf = (r) => `${r.id} ${r.title} ${r.category} ${r.summary} ${r.when_to_use} ${(r.tags || []).join(' ')}`.toLowerCase();
+
+  let matched = tokens.length
+    ? scoped.filter((r) => {
+        const hay = hayOf(r);
+        return tokens.every((tok) => hay.includes(tok));
+      })
+    : scoped;
+  if (matched.length === 0 && tokens.length > 1) {
+    const scored = scoped
+      .map((r) => {
+        const hay = hayOf(r);
+        const hits = tokens.filter((tok) => hay.includes(tok)).length;
+        return { r, hits };
+      })
+      .filter((x) => x.hits > 0)
+      .sort((a, b) => b.hits - a.hits);
+    matched = scored.map((x) => x.r);
+  }
+  const items = matched.map((r) => ({
     id: r.id,
     title: r.title,
     mode: r.mode,

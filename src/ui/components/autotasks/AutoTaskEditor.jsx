@@ -4,7 +4,7 @@ import {
   Clock, Power, ArrowLeft, ChevronDown, ChevronRight,
   CheckCircle2, XCircle, AlertTriangle, Loader2, Timer, Layers,
   Workflow, Search, ShieldAlert, FolderTree, CornerDownRight,
-  Eye, EyeOff,
+  Eye, EyeOff, RotateCcw,
 } from 'lucide-react';
 import { formatDuration } from '../../helpers.js';
 import { Select } from '../common/Select.jsx';
@@ -82,11 +82,19 @@ export default function AutoTaskEditor({
   removeStep,
   toggleStepExpand,
   ensureFlowLoaded,
+  handleResetCheckpoint = null,
+  selectedServerTask = null,
+  toggleCollapseParent = null,
+  onSaveFlowOptions = null,
+  onOpenRouteStudio = null,
   onOpenRunLogs,
   onToggleChildPreview,
 }) {
   const draftPlan = inspectTaskExecPlan(draft);
   const draftModeMeta = formatExecModeMeta(draftPlan.effectiveMode, draft.execution_mode || 'local');
+  const cpCfg = draft.checkpoint || { enabled: false, reset_hour: 4 };
+  const serverCp = selectedServerTask?.cycle_progress || null;
+  const completedTodaySet = new Set(serverCp?.completed_step_ids || []);
 
   return (
     <div className="at-layout">
@@ -118,7 +126,7 @@ export default function AutoTaskEditor({
         </div>
 
         <div className="at-task-list">
-          {treeItems.map(({ task, depth }) => {
+          {treeItems.map(({ task, depth, childCount = 0, isCollapsed = false }) => {
             const isSelected = task.id === editingId;
             const exec = activeExecutions.find((e) => e.task_id === task.id);
             const nextAt = task.enabled ? task.state?.next_run_at : null;
@@ -132,7 +140,18 @@ export default function AutoTaskEditor({
               >
                 <div className="at-task-item-top">
                   <div className="row gap-6 min-w-0 flex-1">
-                    {depth > 0 && <CornerDownRight size={12} className="muted-icon" />}
+                    {childCount > 0 && toggleCollapseParent ? (
+                      <button
+                        type="button"
+                        className="at-collapse-btn sm"
+                        onClick={(e) => toggleCollapseParent(task.id, e)}
+                        title={isCollapsed ? `展开 ${childCount} 个子任务` : `折叠 ${childCount} 个子任务`}
+                      >
+                        {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                      </button>
+                    ) : depth > 0 ? (
+                      <CornerDownRight size={12} className="muted-icon" />
+                    ) : null}
                     <span className="at-color-dot" style={{ background: task.color || '#6d4aff' }} />
                     <span className="at-task-name" title={task.name}>{task.name}</span>
                     <span className={`at-kind-tag ${task.kind}`}>{task.kind === 'sub' ? '子' : '主'}</span>
@@ -216,7 +235,18 @@ export default function AutoTaskEditor({
               <div className="at-tier-row">
                 <Select
                   className="tiny"
-                  style={{ width: 112 }}
+                  style={{ width: 136 }}
+                  value={draft.project || ''}
+                  onChange={(e) => patchDraft({ project: e.target.value })}
+                  title="归属项目 / 游戏（便于自动任务总览分组筛选）"
+                  options={[
+                    { value: '', label: '项目：自动/通用' },
+                    ...projects.filter((p) => p.id !== 'global').map((p) => ({ value: p.id, label: p.name, color: p.color })),
+                  ]}
+                />
+                <Select
+                  className="tiny"
+                  style={{ width: 108 }}
                   value={draft.kind}
                   onChange={(e) => patchDraft({ kind: e.target.value })}
                   options={[
@@ -603,7 +633,7 @@ export default function AutoTaskEditor({
                 <span className="at-card-icon"><Layers size={15} /></span>
                 <div>
                   <h3 className="at-card-title">2. 任务流运行队列 ({(draft.steps || []).length})</h3>
-                  <div className="at-card-sub">按从上到下的顺序依次执行；默认独立配置且初始沿用任务流默认值，修改仅影响本步骤</div>
+                  <div className="at-card-sub">按从上到下的顺序依次执行；新步骤默认动态沿用各任务流在运行台的最新策略，展开后也可按需独立覆写</div>
                 </div>
               </div>
               <div className="row gap-6">
@@ -617,6 +647,70 @@ export default function AutoTaskEditor({
                   <Timer size={13} /> 添加等待
                 </button>
               </div>
+            </div>
+
+            {/* Daily Cycle Checkpoint & Resume Bar */}
+            <div className={`at-checkpoint-bar ${cpCfg.enabled ? 'is-on' : ''}`}>
+              <div className="row gap-8 flex-wrap">
+                <label className="meo-switch sm">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(cpCfg.enabled)}
+                    onChange={(e) => patchDraft((prev) => ({
+                      ...prev,
+                      checkpoint: {
+                        enabled: e.target.checked,
+                        reset_hour: prev.checkpoint?.reset_hour ?? 4,
+                      },
+                    }))}
+                  />
+                  <span className="meo-switch-track" />
+                </label>
+                <span className="at-checkpoint-title">每日周期断点续跑</span>
+                <span className="muted-sm">
+                  {cpCfg.enabled
+                    ? '本周期已成功步骤自动记录，中断后再次运行自动跳过已完成步骤'
+                    : '开启后支持每日断点续跑，避免重复执行已完成的日常项'}
+                </span>
+              </div>
+              {cpCfg.enabled && (
+                <div className="row gap-8 flex-wrap">
+                  <label className="at-inline-field" title="每日几点刷新为新周期（默认 04:00，对应常见游戏日常刷新点）">
+                    <span>日切时间</span>
+                    <Select
+                      className="tiny"
+                      style={{ width: 84 }}
+                      value={String(cpCfg.reset_hour ?? 4)}
+                      onChange={(e) => patchDraft((prev) => ({
+                        ...prev,
+                        checkpoint: {
+                          enabled: true,
+                          reset_hour: Number(e.target.value),
+                        },
+                      }))}
+                      options={Array.from({ length: 24 }, (_, h) => ({
+                        value: String(h),
+                        label: `${String(h).padStart(2, '0')}:00`,
+                      }))}
+                    />
+                  </label>
+                  {serverCp && (
+                    <span className={`at-meta-chip ${serverCp.completed_count >= serverCp.total_count && serverCp.total_count > 0 ? 'status-success' : 'countdown'}`}>
+                      <CheckCircle2 size={11} /> 周期 {serverCp.cycle_key} · 已完成 {serverCp.completed_count} / {serverCp.total_count} 步
+                    </span>
+                  )}
+                  {serverCp && serverCp.completed_count > 0 && handleResetCheckpoint && (
+                    <button
+                      type="button"
+                      className="btn tiny ghost"
+                      disabled={Boolean(activeExecForSelected)}
+                      onClick={(e) => handleResetCheckpoint(draft.id, e)}
+                    >
+                      <RotateCcw size={11} /> 重置今日进度
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Inline Grouped Flow Picker */}
@@ -710,6 +804,7 @@ export default function AutoTaskEditor({
                       loadErr={loadErr}
                       isOpen={isOpen}
                       liveStep={liveStep}
+                      isCompletedToday={Boolean(cpCfg.enabled && completedTodaySet.has(step.id))}
                       isOver={isOver}
                       dragIdx={dragIdx}
                       otherAutoTasks={otherAutoTasks}
@@ -723,6 +818,8 @@ export default function AutoTaskEditor({
                       duplicateStep={duplicateStep}
                       removeStep={removeStep}
                       ensureFlowLoaded={ensureFlowLoaded}
+                      onSaveFlowOptions={onSaveFlowOptions}
+                      onOpenRouteStudio={onOpenRouteStudio}
                     />
                   );
                 })}

@@ -87,19 +87,200 @@ function pruneEmptyParents(startDir, stopDir) {
   }
 }
 
+function classifyUserDataFile(relPath, ext) {
+  const low = String(relPath || '').toLowerCase();
+  const e = String(ext || '').toLowerCase();
+  if (/route\.json$/i.test(low) || /(?:^|\/)routes\//.test(low)) {
+    return { category: 'routes', category_label: '路线轨迹' };
+  }
+  if (/(?:^|\/)(?:pipeline|nav_calibration)\//.test(low) || /checkpoint/i.test(low)) {
+    return { category: 'runtime', category_label: '断点与校准缓存' };
+  }
+  if (
+    /(?:^|\/)(?:maps|terrain)\//.test(low)
+    || /\.(png|jpg|jpeg|webp|bmp)$/i.test(e)
+    || /(?:elevation|teleport|boundary|pyramid)/i.test(low)
+  ) {
+    return { category: 'maps', category_label: '地图与地形底图' };
+  }
+  return { category: 'reports', category_label: '报告与数据表' };
+}
+
+function scanFlowReferencesForUserData(storage, projectStore) {
+  const flows = [];
+  try {
+    const dir = storage?.FLOWS_DIR;
+    if (dir && fs.existsSync(dir)) {
+      for (const f of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!f.isFile() || !f.name.endsWith('.json')) continue;
+        try {
+          const txt = fs.readFileSync(path.join(dir, f.name), 'utf8');
+          const j = JSON.parse(txt);
+          flows.push({
+            id: j.id || f.name.replace(/\.json$/i, ''),
+            name: j.name || f.name,
+            project: j.project || 'global',
+            txt,
+          });
+        } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
+  const projectIds = new Set(
+    (projectStore && typeof projectStore.list === 'function' ? projectStore.list() : [])
+      .map((p) => p.id)
+      .filter((id) => id && id !== 'global' && id !== 'tools'),
+  );
+  return { flows, projectIds };
+}
+
+function enrichUserDataFiles(files, { flows, projectIds }) {
+  // First pass: direct path matches & folder-level project ownership
+  const topDirProjects = new Map();
+  const initial = files.map((f) => {
+    const cls = classifyUserDataFile(f.path, f.ext);
+    const refs = [];
+    for (const fl of flows) {
+      if (fl.txt.includes(f.path) || (f.name.length >= 10 && !/^checkpoint\.json$/i.test(f.name) && fl.txt.includes(f.name))) {
+        refs.push({ id: fl.id, name: fl.name, project: fl.project });
+      }
+    }
+    let proj = '';
+    const segs = f.path.split('/');
+    for (const seg of segs) {
+      const bare = seg.replace(/\.json$/i, '');
+      if (projectIds.has(seg)) { proj = seg; break; }
+      if (projectIds.has(bare)) { proj = bare; break; }
+    }
+    if (!proj && refs.length > 0) {
+      const refProjs = [...new Set(refs.map((r) => r.project).filter(Boolean))];
+      if (refProjs.length === 1) proj = refProjs[0];
+      else if (refProjs.length > 1) proj = 'global';
+    }
+    const topDir = segs.length > 1 ? segs[0] : '';
+    if (topDir && proj && proj !== 'global' && !['routes', 'pipeline', 'nav_calibration'].includes(topDir)) {
+      if (!topDirProjects.has(topDir)) topDirProjects.set(topDir, new Set());
+      topDirProjects.get(topDir).add(proj);
+    }
+    return {
+      ...f,
+      ...cls,
+      project: proj,
+      in_use: refs.length > 0,
+      referenced_by: refs,
+      is_image: /\.(png|jpg|jpeg|webp|gif|svg)$/i.test(f.ext || ''),
+      preview_url: /\.(png|jpg|jpeg|webp|gif|svg)$/i.test(f.ext || '')
+        ? `/media/user-data/${f.path.split('/').map(encodeURIComponent).join('/')}`
+        : '',
+    };
+  });
+
+  // Second pass: inherit single-owner topDir project for sibling files in the same project workspace folder
+  return initial.map((f) => {
+    if (f.project) return f;
+    const topDir = f.path.includes('/') ? f.path.split('/')[0] : '';
+    const owners = topDir ? topDirProjects.get(topDir) : null;
+    if (owners && owners.size === 1) {
+      return { ...f, project: [...owners][0] };
+    }
+    return f;
+  });
+}
+
 function registerUserDataRoutes(router) {
   router.add('GET', '/api/user-data', async (ctx) => {
     const userDataDir = path.join(ctx.services.dataDir, 'user-data');
     fs.mkdirSync(userDataDir, { recursive: true });
-    const prefix = ctx.url.searchParams.get('prefix') || '';
-    const files = listUserDataRecursive(userDataDir, prefix);
+    const sp = ctx.url.searchParams;
+    const prefix = sp.get('prefix') || '';
+    const projectFilter = String(sp.get('project') || '').trim();
+    const catFilter = String(sp.get('category') || '').trim();
+    const q = String(sp.get('q') || '').trim().toLowerCase();
+
+    const rawFiles = listUserDataRecursive(userDataDir, prefix);
+    const refCtx = scanFlowReferencesForUserData(ctx.services.storage, ctx.services.projectStore);
+    const allEnriched = enrichUserDataFiles(rawFiles, refCtx);
+
+    const categoryCounts = { maps: 0, routes: 0, runtime: 0, reports: 0 };
+    let projectScoped = allEnriched;
+    if (projectFilter && projectFilter !== 'all') {
+      if (projectFilter === 'unassigned') {
+        projectScoped = allEnriched.filter((f) => !f.project);
+      } else {
+        projectScoped = allEnriched.filter((f) => f.project === projectFilter || f.project === 'global');
+      }
+    }
+    for (const f of projectScoped) {
+      if (categoryCounts[f.category] !== undefined) categoryCounts[f.category] += 1;
+    }
+
+    let files = projectScoped;
+    if (catFilter && catFilter !== 'all') {
+      files = files.filter((f) => f.category === catFilter);
+    }
+    if (q) {
+      files = files.filter((f) => (
+        f.path.toLowerCase().includes(q)
+        || (f.referenced_by || []).some((r) => r.name.toLowerCase().includes(q))
+      ));
+    }
+
     const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
     sendJson(ctx.res, 200, {
       ok: true,
       root: 'user-data',
       count: files.length,
+      total_count: allEnriched.length,
       total_bytes: totalBytes,
+      category_counts: categoryCounts,
       files,
+    });
+  });
+
+  router.add('GET', '/api/user-data/preview', async (ctx) => {
+    const userDataDir = path.join(ctx.services.dataDir, 'user-data');
+    const rawPath = ctx.url.searchParams.get('path') || '';
+    const resolved = resolveInsideUserData(userDataDir, rawPath);
+    if (!resolved) { sendError(ctx.res, 400, '无效的文件路径'); return; }
+    if (!fs.existsSync(resolved.full) || !fs.statSync(resolved.full).isFile()) {
+      sendError(ctx.res, 404, `文件不存在：${resolved.rel}`);
+      return;
+    }
+    const ext = path.extname(resolved.rel).toLowerCase();
+    const st = fs.statSync(resolved.full);
+    if (/\.(png|jpg|jpeg|webp|gif|svg)$/i.test(ext)) {
+      sendJson(ctx.res, 200, {
+        ok: true,
+        kind: 'image',
+        path: resolved.rel,
+        size: st.size,
+        url: `/media/user-data/${resolved.rel.split('/').map(encodeURIComponent).join('/')}`,
+      });
+      return;
+    }
+    if (/\.(json|csv|txt|md|log|yaml|yml)$/i.test(ext)) {
+      const raw = fs.readFileSync(resolved.full, 'utf8');
+      let display = raw;
+      if (ext === '.json' && raw.length <= 262144) {
+        try { display = JSON.stringify(JSON.parse(raw), null, 2); } catch { /* keep raw */ }
+      }
+      const truncated = display.length > 65536;
+      sendJson(ctx.res, 200, {
+        ok: true,
+        kind: 'text',
+        path: resolved.rel,
+        size: st.size,
+        truncated,
+        content: truncated ? `${display.slice(0, 65536)}\n…(已截断，完整大小 ${st.size} 字节)` : display,
+      });
+      return;
+    }
+    sendJson(ctx.res, 200, {
+      ok: true,
+      kind: 'binary',
+      path: resolved.rel,
+      size: st.size,
+      note: '二进制数据文件（如模型/权重）不支持文本预览。',
     });
   });
 
@@ -157,6 +338,7 @@ function registerUserDataRoutes(router) {
   router.add('DELETE', '/api/user-data/file', async (ctx) => {
     const userDataDir = path.join(ctx.services.dataDir, 'user-data');
     const rawPath = ctx.url.searchParams.get('path') || '';
+    const force = ctx.url.searchParams.get('force') === '1' || ctx.url.searchParams.get('force') === 'true';
     const resolved = resolveInsideUserData(userDataDir, rawPath);
     if (!resolved) {
       sendError(ctx.res, 400, '无效的文件路径');
@@ -166,10 +348,28 @@ function registerUserDataRoutes(router) {
       sendError(ctx.res, 404, `文件不存在：${resolved.rel}`);
       return;
     }
+    if (!force) {
+      const refCtx = scanFlowReferencesForUserData(ctx.services.storage, ctx.services.projectStore);
+      const hit = enrichUserDataFiles([{
+        path: resolved.rel,
+        name: path.posix.basename(resolved.rel),
+        ext: path.extname(resolved.rel).toLowerCase(),
+      }], refCtx)[0];
+      if (hit?.in_use) {
+        sendJson(ctx.res, 409, {
+          ok: false,
+          in_use: true,
+          path: resolved.rel,
+          referenced_by: hit.referenced_by,
+          error: `数据文件「${resolved.rel}」正在被 ${hit.referenced_by.length} 个任务流引用，直接删除可能导致任务运行失败`,
+        });
+        return;
+      }
+    }
     fs.unlinkSync(resolved.full);
     pruneEmptyParents(path.dirname(resolved.full), userDataDir);
     ctx.services.broadcast?.({ type: 'user_data_updated', action: 'delete', path: resolved.rel });
-    sendJson(ctx.res, 200, { ok: true, deleted: resolved.rel });
+    sendJson(ctx.res, 200, { ok: true, deleted: resolved.rel, forced: Boolean(force) });
   });
 
   router.add('POST', '/api/user-data/build-pyramid', async (ctx) => {

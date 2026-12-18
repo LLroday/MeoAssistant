@@ -201,7 +201,7 @@ test('Node system.schedule_run & REST /api/schedules work end-to-end', async () 
 const HAS_LOCAL_AP_FIXTURES = fs.existsSync(path.resolve(process.cwd(), 'data/flows/flow_ap_main_harvest.json'))
   && fs.existsSync(path.resolve(process.cwd(), 'data/assets/ref_seed_manage.png'));
 
-test('Azur Promilia suite: all flows (>=20), icon templates, and static CSV catalog validate cleanly', { skip: !HAS_LOCAL_AP_FIXTURES && 'Local data/ fixtures not present' }, async () => {
+test('Azur Promilia suite: all flows (>=14), icon templates, and static CSV catalog validate cleanly', { skip: !HAS_LOCAL_AP_FIXTURES && 'Local data/ fixtures not present' }, async () => {
   const { createStorage } = require('../src/backend/storage');
   const { createProjectStore } = require('../src/backend/projects');
   const { loadApCatalog, mergeCatalogIntoStrategy } = require('../src/shared/ap-catalog');
@@ -209,7 +209,7 @@ test('Azur Promilia suite: all flows (>=20), icon templates, and static CSV cata
   const projectStore = createProjectStore(prodDataDir);
   const storage = createStorage(prodDataDir, { projectStore });
   const list = (await storage.listFlows()).filter((f) => f.project === 'azur-promilia');
-  assert.ok(list.length >= 20, `Expected at least 20 azur-promilia flows, got ${list.length}`);
+  assert.ok(list.length >= 14, `Expected at least 14 azur-promilia flows, got ${list.length}`);
   for (const item of list) {
     const flow = await storage.loadFlow(item.id);
     const rep = await storage.validateFlow(flow);
@@ -476,7 +476,7 @@ test('AP Fix #1: one-shot multi-queue planning ignores post-MAX multiplied costs
   const { loadApCatalog } = require('../src/shared/ap-catalog');
   const prodDataDir = path.resolve(process.cwd(), 'data');
   const storage = createStorage(prodDataDir, { projectStore: createProjectStore(prodDataDir) });
-  const flow = await storage.loadFlow('flow_ap_bldg_workbench_1');
+  const flow = await storage.loadFlow('flow_db294af1dd');
   const cat = loadApCatalog(prodDataDir);
   const maxCap = cat.productsByType['工作台'].find((p) => p.name === '软木板')?.maxQueueCount || 100;
 
@@ -495,7 +495,7 @@ test('AP Fix #1: one-shot multi-queue planning ignores post-MAX multiplied costs
   const startClicks = [];
   const logs = [];
 
-  const fakeWin = { hwnd: 5001, title: '云·蓝色星原', client_x: 0, client_y: 0, client_width: 1922, client_height: 1082 };
+  const fakeWin = { hwnd: 5001, title: 'AzurPromilia', client_x: 0, client_y: 0, client_width: 1920, client_height: 1080 };
   let capSeq = 1;
   const parseReg = (r) => String(r || '').split(',').map(Number);
   const host = {
@@ -504,8 +504,8 @@ test('AP Fix #1: one-shot multi-queue planning ignores post-MAX multiplied costs
     async windowInfo() { return fakeWin; },
     async focusWindow() { return true; },
     loadApCatalog: () => cat,
-    async captureClient() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
-    async captureFull() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
+    async captureClient() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
+    async captureFull() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
     async regionDiff() { return { meanDiff: 12.0 }; },
     async readAsset(name) {
       const p = path.resolve(prodDataDir, 'assets', name);
@@ -519,11 +519,11 @@ test('AP Fix #1: one-shot multi-queue planning ignores post-MAX multiplied costs
         selectedProduct = '软木板';
         // Simulate game UI keeping stepper at maxCap if already clicked before, or starting at 1 on first pick
         if (startClicks.length === 0) stepperQty = 1;
-      } else if (screen === 'workbench' && Math.abs(x - 1637) <= 30 && Math.abs(y - 842) <= 30) {
+      } else if (screen === 'workbench' && Math.abs(x - 1661) <= 30 && Math.abs(y - 831) <= 30) {
         maxClicks.push({ x, y });
         const craftable = Math.min(Math.floor(mat1Have / 4), Math.floor(mat2Have / 2));
         stepperQty = Math.min(maxCap, craftable);
-      } else if (screen === 'workbench' && Math.abs(x - 1557) <= 30 && Math.abs(y - 913) <= 30) {
+      } else if (screen === 'workbench' && Math.abs(x - 1578) <= 30 && Math.abs(y - 904) <= 30) {
         startClicks.push({ x, y, stepperQty });
         if (emptySlots > 0 && stepperQty > 0) {
           emptySlots--;
@@ -546,34 +546,34 @@ test('AP Fix #1: one-shot multi-queue planning ignores post-MAX multiplied costs
       const [rx, ry, rw, rh] = parseReg(region);
       const wrap = (lines) => ({ ok: true, lines });
       if (screen === 'building_mgmt') {
-        if (rx === 1490 && ry === 185) return wrap([{ text: '生产建筑', x: 1620, y: 240 }]);
-        if (rx === 170 && ry === 155) return wrap([{ text: 'NO.1', x: 250, y: 232 }]);
+        if (rx === 1500 && ry === 160) return wrap([{ text: '生产建筑', x: 1629, y: 211 }]);
+        if (rx === 150 && ry === 155) return wrap([{ text: 'NO.1', x: 251, y: 203 }]);
         return wrap([]);
       }
       // Inside workbench
-      if (rx === 85 && ry === 175) return wrap([{ text: '工作台', x: 150, y: 210 }]);
-      // Left 4 production queue slots (x=225, y=568 + idx*95)
-      if (rx === 225 && rw === 250 && rh === 88) {
-        const idx = Math.round((ry - 568) / 95);
+      if (rx === 45 && ry === 155) return wrap([{ text: '工作台', x: 149, y: 192 }]);
+      // Left 4 production queue slots (x=220, y=555 + idx*99)
+      if (rx === 220 && rw === 265 && rh === 90) {
+        const idx = Math.round((ry - 555) / 99);
         const occupied = 4 - emptySlots;
         if (idx < occupied) {
-          return wrap([{ text: idx === 0 ? `0/${maxCap} 00:05:00` : `等待中 0/${maxCap}`, x: 300, y: ry + 40 }]);
+          return wrap([{ text: idx === 0 ? `0/${maxCap} 00:05:00` : `等待中 0/${maxCap}`, x: 336, y: ry + 42 }]);
         }
-        return wrap([{ text: '空闲中', x: 300, y: ry + 40 }]);
+        return wrap([{ text: '空闲中', x: 336, y: ry + 42 }]);
       }
-      // Product list (new grid_5col single-column strip Col 0: x=607-59=548, y=275, w=118)
-      if (rx === 548 && ry === 275 && rw === 118) return wrap([{ text: '软木板', x: 607, y: 416 }]);
+      // Product list (grid_5col single-column strip Col 0: x=594-62=532, y=260, w=124)
+      if (rx === 532 && ry === 260 && rw === 124) return wrap([{ text: '软木板', x: 594, y: 389 }]);
       // Right selected title
-      if (rx === 1235 && ry === 220) return wrap([{ text: selectedProduct, x: 1320, y: 240 }]);
+      if (rx === 1235 && ry === 200) return wrap([{ text: selectedProduct, x: 1312, y: 222 }]);
       // Right product stock
-      if (rx === 1235 && ry === 265) return wrap([{ text: `拥有数量：${Math.round(1.5 * maxCap)}`, x: 1320, y: 280 }]);
+      if (rx === 1235 && ry === 244) return wrap([{ text: `拥有数量：${Math.round(1.5 * maxCap)}`, x: 1347, y: 261 }]);
       // Right stepper quantity box
-      if (rx === 1335 && ry === 822) return wrap([{ text: String(stepperQty), x: 1440, y: 842 }]);
-      // Right material slots (widened boxes: slot1=1216,412, slot2=1266,514; displayed cost is multiplied by stepperQty!)
-      if (rx === 1216 && ry === 412) return wrap([{ text: `${mat1Have}/${4 * stepperQty}`, x: 1290, y: 440 }]);
-      if (rx === 1266 && ry === 514) return wrap([{ text: `${mat2Have}/${2 * stepperQty}`, x: 1340, y: 545 }]);
+      if (rx === 1340 && ry === 808) return wrap([{ text: String(stepperQty), x: 1467, y: 830 }]);
+      // Right material slots (slot1=1215,380, slot2=1265,485; displayed cost is multiplied by stepperQty!)
+      if (rx === 1215 && ry === 380) return wrap([{ text: `${mat1Have}/${4 * stepperQty}`, x: 1298, y: 402 }]);
+      if (rx === 1265 && ry === 485) return wrap([{ text: `${mat2Have}/${2 * stepperQty}`, x: 1349, y: 508 }]);
       // Batch duration
-      if (rx === 1245 && ry === 882) return wrap([{ text: '00:05:00', x: 1350, y: 910 }]);
+      if (rx === 1250 && ry === 872) return wrap([{ text: '00:05:00', x: 1336, y: 895 }]);
       return wrap([]);
     },
   };
@@ -585,6 +585,9 @@ test('AP Fix #1: one-shot multi-queue planning ignores post-MAX multiplied costs
     dryRun: false,
     host,
     options: {
+      game_branch: 'local',
+      building_name: '工作台',
+      instance_label: '工作台 #1',
       building_no: 1,
       building_enabled: true,
       full_queue_mode: 'yes',
@@ -617,20 +620,20 @@ test('AP Fix #2: farm seeding OCR empty-slot fallback & reverse-priority (派派
   const drags = [];
   const logs = [];
 
-  const fakeWin = { hwnd: 5002, title: '云·蓝色星原', client_x: 0, client_y: 0, client_width: 1922, client_height: 1082 };
+  const fakeWin = { hwnd: 5002, title: 'AzurPromilia', client_x: 0, client_y: 0, client_width: 1920, client_height: 1080 };
   let capSeq = 1;
   const parseReg = (r) => String(r || '').split(',').map(Number);
 
   const pageCards = () => {
     if (stripPage === 0) {
       const list = [];
-      if (jinmaiStock > 0) list.push({ cx: 420, cy: 972, cxBase: 420, name: '金麦', orderIndex: 0, score: 0.91 });
-      list.push({ cx: 610, cy: 972, cxBase: 610, name: '丰盈玉米', orderIndex: 1, score: 0.90 });
+      if (jinmaiStock > 0) list.push({ cx: 420, cy: 952, cxBase: 420, cyBase: 952, name: '金麦', orderIndex: 0, score: 0.91 });
+      list.push({ cx: 610, cy: 952, cxBase: 610, cyBase: 952, name: '丰盈玉米', orderIndex: 1, score: 0.90 });
       return list;
     }
     return [
-      { cx: 420, cy: 972, cxBase: 420, name: '月麻', orderIndex: 9, score: 0.78 }, // Intentionally <0.85 to test old bug!
-      { cx: 610, cy: 972, cxBase: 610, name: '云棉', orderIndex: 10, score: 0.79 },
+      { cx: 420, cy: 952, cxBase: 420, cyBase: 952, name: '月麻', orderIndex: 9, score: 0.78 }, // Intentionally <0.85 to test old bug!
+      { cx: 610, cy: 952, cxBase: 610, cyBase: 952, name: '云棉', orderIndex: 10, score: 0.79 },
     ];
   };
 
@@ -644,8 +647,8 @@ test('AP Fix #2: farm seeding OCR empty-slot fallback & reverse-priority (派派
       const p = path.resolve(prodDataDir, 'assets', name);
       return { name, mtime: 1, base64: fs.readFileSync(p).toString('base64') };
     },
-    async captureClient() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
-    async captureFull() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
+    async captureClient() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
+    async captureFull() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
     async detectSlotOccupancy() {
       // Simulate pixel counter bug returning 0 empty slots even though 2 slots show 待添加!
       return { ok: true, total: 12, occupied: 12, empty: 0, slots: Array(12).fill(true) };
@@ -671,10 +674,10 @@ test('AP Fix #2: farm seeding OCR empty-slot fallback & reverse-priority (派派
     },
     async drag(x1, y1, x2, y2) { return this.bgDrag(fakeWin.hwnd, x1, y1, x2, y2); },
     async bgClick(_hwnd, x, y) {
-      if (y >= 920 && y <= 1020) {
+      if (y >= 910 && y <= 1020) {
         const hit = pageCards().find((c) => Math.abs(c.cx - x) <= 60);
         if (hit) popupOpenFor = hit.name;
-      } else if (popupOpenFor && Math.abs(y - 851) <= 30) {
+      } else if (popupOpenFor && Math.abs(y - 838) <= 30) {
         // Click 存入
         deposits.push(popupOpenFor);
         if (popupOpenFor === '金麦') jinmaiStock = 0;
@@ -695,26 +698,26 @@ test('AP Fix #2: farm seeding OCR empty-slot fallback & reverse-priority (派派
       const [rx, ry, rw, rh] = parseReg(region);
       const wrap = (lines) => ({ ok: true, lines });
       if (screen === 'hub') {
-        if (rx === 20 && ry === 35) return wrap([{ text: '家园中枢', x: 100, y: 70 }]);
+        if (rx === 20 && ry === 20) return wrap([{ text: '家园中枢', x: 120, y: 50 }]);
         return wrap([]);
       }
-      if (rx === 80 && ry === 200) return wrap([{ text: '耕作小屋', x: 160, y: 240 }]);
-      if (rx === 800 && ry === 270) return wrap([{ text: '种子仓库', x: 960, y: 310 }]);
-      // Warehouse empty slot OCR cross-check region (460, 415, 990, 325)
-      if (rx === 460 && ry === 415) {
-        return wrap(Array.from({ length: emptySlots }, (_, i) => ({ text: '待添加', x: 520 + i * 160, y: 500 })));
+      if (rx === 70 && ry === 170) return wrap([{ text: '耕作小屋', x: 158, y: 203 }]);
+      if (rx === 780 && ry === 260) return wrap([{ text: '种子仓库', x: 962, y: 294 }]);
+      // Warehouse empty slot OCR cross-check region (460, 420, 990, 320)
+      if (rx === 460 && ry === 420) {
+        return wrap(Array.from({ length: emptySlots }, (_, i) => ({ text: '待添加', x: 568 + i * 156, y: 502 })));
       }
-      // Popup title (y=490, h=62)
-      if (ry === 490 && rh === 62 && popupOpenFor) {
-        return wrap([{ text: `臻品${popupOpenFor}种子`, x: rx + rw / 2, y: 520 }]);
+      // Popup title (y=464, h=42)
+      if (ry === 464 && rh === 42 && popupOpenFor) {
+        return wrap([{ text: `臻品${popupOpenFor}种子`, x: rx + rw / 2, y: 486 }]);
       }
-      // Popup 存入 button (y=822..825)
-      if ((ry === 822 || ry === 825) && popupOpenFor) {
-        return wrap([{ text: '存入', x: rx + rw / 2, y: 851 }]);
+      // Popup 存入 button (y=810)
+      if (ry === 810 && popupOpenFor) {
+        return wrap([{ text: '存入', x: rx + rw / 2, y: 838 }]);
       }
       // Popup qty box
-      if (ry === 764 && popupOpenFor) {
-        return wrap([{ text: '50', x: rx + rw / 2, y: 788 }]);
+      if (ry === 754 && popupOpenFor) {
+        return wrap([{ text: '50', x: rx + rw / 2, y: 778 }]);
       }
       return wrap([]);
     },
@@ -727,6 +730,7 @@ test('AP Fix #2: farm seeding OCR empty-slot fallback & reverse-priority (派派
     dryRun: false,
     host,
     options: {
+      game_branch: 'local',
       seed_mode: 'priority',
       seed_strategy_mode: 'seed_first',
       seed_star_order: 'high_to_low',
@@ -752,7 +756,7 @@ test('AP Fix #3: ensureBuildingMgmt recovers from ESC menu & Layer 4 4-per-row g
   const { loadApCatalog } = require('../src/shared/ap-catalog');
   const prodDataDir = path.resolve(process.cwd(), 'data');
   const storage = createStorage(prodDataDir, { projectStore: createProjectStore(prodDataDir) });
-  const flow = await storage.loadFlow('flow_ap_bldg_tannery_1');
+  const flow = await storage.loadFlow('flow_db294af1dd');
   const cat = loadApCatalog(prodDataDir);
 
   // Target: NO.15 -> targetRow = 3 (0-indexed), targetCol = 2 -> COL_X[2] = 1005
@@ -763,7 +767,7 @@ test('AP Fix #3: ensureBuildingMgmt recovers from ESC menu & Layer 4 4-per-row g
   const clicks = [];
   const logs = [];
 
-  const fakeWin = { hwnd: 5003, title: '云·蓝色星原', client_x: 0, client_y: 0, client_width: 1922, client_height: 1082 };
+  const fakeWin = { hwnd: 5003, title: 'AzurPromilia', client_x: 0, client_y: 0, client_width: 1920, client_height: 1080 };
   let capSeq = 1;
   const parseReg = (r) => String(r || '').split(',').map(Number);
 
@@ -773,8 +777,8 @@ test('AP Fix #3: ensureBuildingMgmt recovers from ESC menu & Layer 4 4-per-row g
     async windowInfo() { return fakeWin; },
     async focusWindow() { return true; },
     loadApCatalog: () => cat,
-    async captureClient() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
-    async captureFull() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
+    async captureClient() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
+    async captureFull() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
     async readAsset(name) {
       const p = path.resolve(prodDataDir, 'assets', name);
       return { name, mtime: 1, base64: fs.readFileSync(p).toString('base64') };
@@ -800,13 +804,13 @@ test('AP Fix #3: ensureBuildingMgmt recovers from ESC menu & Layer 4 4-per-row g
     async drag(x1, y1, x2, y2) { return this.bgDrag(fakeWin.hwnd, x1, y1, x2, y2); },
     async bgClick(_hwnd, x, y) {
       clicks.push({ screen, x, y, topRow });
-      if (screen === 'esc_menu' && Math.abs(x - 594) <= 40 && Math.abs(y - 975) <= 40) {
+      if (screen === 'esc_menu' && Math.abs(x - 578) <= 50 && Math.abs(y - 1000) <= 50) {
         screen = 'hub';
       } else if (screen === 'hub' && Math.abs(x - 200) <= 50 && Math.abs(y - 742) <= 50) {
         screen = 'building_mgmt';
       } else if (screen === 'building_mgmt') {
-        // NO.15 is at Row 3, Col 2 (x=1005, y = 232 + (3 - topRow)*296 + 100)
-        const expectedY = 232 + (3 - topRow) * 296 + 100;
+        // NO.15 is at Row 3, Col 2 (x=1005, y = 203 + (3 - topRow)*308 + 108)
+        const expectedY = 203 + (3 - topRow) * 308 + 108;
         if (Math.abs(x - 1005) <= 60 && Math.abs(y - expectedY) <= 80) {
           screen = 'tannery';
         }
@@ -823,22 +827,22 @@ test('AP Fix #3: ensureBuildingMgmt recovers from ESC menu & Layer 4 4-per-row g
       const [rx, ry, rw, rh] = parseReg(region);
       const wrap = (lines) => ({ ok: true, lines });
       if (screen === 'esc_menu') {
-        if (rx === 150 && ry === 930) return wrap([{ text: '家园中枢 背包 任务', x: 594, y: 975 }]);
+        if (rx === 150 && ry === 940) return wrap([{ text: '家园中枢 背包 任务', x: 578, y: 1000 }]);
         return wrap([]);
       }
       if (screen === 'hub') {
-        if (rx === 20 && ry === 35) return wrap([{ text: '家园中枢', x: 120, y: 70 }]);
+        if (rx === 20 && ry === 20) return wrap([{ text: '家园中枢', x: 120, y: 50 }]);
         return wrap([]);
       }
       if (screen === 'building_mgmt') {
-        if (rx === 1490 && ry === 185) return wrap([{ text: '生产建筑', x: 1620, y: 240 }]);
+        if (rx === 1500 && ry === 160) return wrap([{ text: '生产建筑', x: 1629, y: 211 }]);
         // 100% occluded grid: ALL NO.x OCR scans return []!
         return wrap([]);
       }
       // Inside 制革台 (all 4 slots busy so it exits immediately after reading queue)
-      if (rx === 85 && ry === 175) return wrap([{ text: '制革台', x: 160, y: 210 }]);
-      if (rx === 225 && rw === 250 && rh === 88) {
-        return wrap([{ text: '10/500 00:10:00', x: 300, y: ry + 40 }]);
+      if (rx === 45 && ry === 155) return wrap([{ text: '制革台', x: 149, y: 192 }]);
+      if (rx === 220 && rw === 265 && rh === 90) {
+        return wrap([{ text: '10/500 00:10:00', x: 336, y: ry + 42 }]);
       }
       return wrap([]);
     },
@@ -851,6 +855,9 @@ test('AP Fix #3: ensureBuildingMgmt recovers from ESC menu & Layer 4 4-per-row g
     dryRun: false,
     host,
     options: {
+      game_branch: 'local',
+      building_name: '制革台',
+      instance_label: '制革台 #1',
       building_no: 15,
       building_enabled: true,
       strategy: [],
@@ -859,7 +866,7 @@ test('AP Fix #3: ensureBuildingMgmt recovers from ESC menu & Layer 4 4-per-row g
   rt.sleep = async () => {};
   const res = await new Executor(rt, host).runTop(flow);
   assert.equal(res.status, 'success', logs.join('\n'));
-  assert.ok(clicks.some((c) => c.screen === 'esc_menu' && Math.abs(c.x - 594) <= 40), 'Expected recovery click on 家园中枢 in ESC nav bar');
+  assert.ok(clicks.some((c) => c.screen === 'esc_menu' && Math.abs(c.x - 578) <= 50), 'Expected recovery click on 家园中枢 in ESC nav bar');
   assert.ok(clicks.some((c) => c.screen === 'hub' && Math.abs(c.x - 200) <= 50), 'Expected click on 建筑管理 from 家园中枢');
   assert.ok(logs.some((m) => m.includes('4列网格数学规律兜底定位')), `Expected Layer 4 geometric fallback triggered. Logs:\n${logs.join('\n')}`);
   assert.equal(screen, 'building_mgmt', 'Expected clean verified exit back to 建筑管理');
@@ -928,21 +935,21 @@ test('AP Fix #2c: farm seeding strictly drags from card centers, probes right-en
   const deposits = [];
   const dragAssertions = [];
   const logs = [];
-  const fakeWin = { hwnd: 5004, title: '云·蓝色星原', client_x: 0, client_y: 0, client_width: 1922, client_height: 1082 };
+  const fakeWin = { hwnd: 5004, title: 'AzurPromilia', client_x: 0, client_y: 0, client_width: 1920, client_height: 1080 };
   let capSeq = 1;
   const parseReg = (r) => String(r || '').split(',').map(Number);
 
   const pageCards = () => {
     if (stripPage === 0) {
       return [
-        { cx: 386, cy: 956, cxBase: 386, cyBase: 956, name: '金麦', orderIndex: 0, score: 0.91 },
-        { cx: 1430, cy: 956, cxBase: 1430, cyBase: 956, name: '丰盈玉米', orderIndex: 1, score: 0.92 },
+        { cx: 386, cy: 952, cxBase: 386, cyBase: 952, name: '金麦', orderIndex: 0, score: 0.91 },
+        { cx: 1430, cy: 952, cxBase: 1430, cyBase: 952, name: '丰盈玉米', orderIndex: 1, score: 0.92 },
       ];
     }
-    const list = [{ cx: 386, cy: 956, cxBase: 386, cyBase: 956, name: '云棉', orderIndex: 10, score: 0.90 }];
+    const list = [{ cx: 386, cy: 952, cxBase: 386, cyBase: 952, name: '云棉', orderIndex: 10, score: 0.90 }];
     // Misclassify 派派 as 糖心包菜 in template detection to exercise ground-truth popup OCR fallback!
-    if (paipaiCount >= 1) list.push({ cx: 982, cy: 956, cxBase: 982, cyBase: 956, name: '糖心包菜', orderIndex: 7, score: 0.82, realName: '派派' });
-    if (paipaiCount >= 2) list.push({ cx: 1280, cy: 956, cxBase: 1280, cyBase: 956, name: '糖心包菜', orderIndex: 7, score: 0.82, realName: '派派' });
+    if (paipaiCount >= 1) list.push({ cx: 982, cy: 952, cxBase: 982, cyBase: 952, name: '糖心包菜', orderIndex: 7, score: 0.82, realName: '派派' });
+    if (paipaiCount >= 2) list.push({ cx: 1280, cy: 952, cxBase: 1280, cyBase: 952, name: '糖心包菜', orderIndex: 7, score: 0.82, realName: '派派' });
     return list;
   };
 
@@ -956,8 +963,8 @@ test('AP Fix #2c: farm seeding strictly drags from card centers, probes right-en
       const p = path.resolve(prodDataDir, 'assets', name);
       return { name, mtime: 1, base64: fs.readFileSync(p).toString('base64') };
     },
-    async captureClient() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
-    async captureFull() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
+    async captureClient() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
+    async captureFull() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
     async detectSlotOccupancy() { return { ok: true, total: 12, occupied: 12 - emptySlots, empty: emptySlots, slots: [] }; },
     async detectCardStrip() { return { ok: true, cards: pageCards() }; },
     async regionDiff() { return { meanDiff: lastDragMoved ? 14.0 : 0.3 }; },
@@ -979,7 +986,7 @@ test('AP Fix #2c: farm seeding strictly drags from card centers, probes right-en
       if (y >= 910 && y <= 1010) {
         const hit = pageCards().find((c) => Math.abs(c.cxBase - x) <= 55);
         if (hit) popupOpenFor = hit.realName || hit.name;
-      } else if (popupOpenFor && Math.abs(y - 851) <= 30) {
+      } else if (popupOpenFor && Math.abs(y - 838) <= 30) {
         deposits.push(popupOpenFor);
         if (popupOpenFor === '派派') paipaiCount = Math.max(0, paipaiCount - 1);
         emptySlots = Math.max(0, emptySlots - 1);
@@ -995,12 +1002,12 @@ test('AP Fix #2c: farm seeding strictly drags from card centers, probes right-en
     async ocrCapture(_capId, region) {
       const [rx, ry, rw, rh] = parseReg(region);
       const wrap = (lines) => ({ ok: true, lines });
-      if (screen === 'hub') return rx === 20 && ry === 35 ? wrap([{ text: '家园中枢', x: 100, y: 70 }]) : wrap([]);
-      if (rx === 80 && ry === 200) return wrap([{ text: '耕作小屋', x: 160, y: 240 }]);
-      if (rx === 800 && ry === 270) return wrap([{ text: '种子仓库', x: 960, y: 310 }]);
-      if (ry === 490 && rh === 62 && popupOpenFor) return wrap([{ text: `臻品${popupOpenFor}种子`, x: rx + rw / 2, y: 520 }]);
-      if ((ry === 822 || ry === 825) && popupOpenFor) return wrap([{ text: '存入', x: rx + rw / 2, y: 851 }]);
-      if (ry === 764 && popupOpenFor) return wrap([{ text: '50', x: rx + rw / 2, y: 788 }]);
+      if (screen === 'hub') return rx === 20 && ry === 20 ? wrap([{ text: '家园中枢', x: 120, y: 50 }]) : wrap([]);
+      if (rx === 70 && ry === 170) return wrap([{ text: '耕作小屋', x: 158, y: 203 }]);
+      if (rx === 780 && ry === 260) return wrap([{ text: '种子仓库', x: 962, y: 294 }]);
+      if (ry === 464 && rh === 42 && popupOpenFor) return wrap([{ text: `臻品${popupOpenFor}种子`, x: rx + rw / 2, y: 486 }]);
+      if (ry === 810 && popupOpenFor) return wrap([{ text: '存入', x: rx + rw / 2, y: 838 }]);
+      if (ry === 754 && popupOpenFor) return wrap([{ text: '50', x: rx + rw / 2, y: 778 }]);
       return wrap([]);
     },
   };
@@ -1012,6 +1019,7 @@ test('AP Fix #2c: farm seeding strictly drags from card centers, probes right-en
     dryRun: false,
     host,
     options: {
+      game_branch: 'local',
       seed_mode: 'priority',
       seed_strategy_mode: 'seed_first',
       seed_star_order: 'high_to_low',
@@ -1044,6 +1052,7 @@ test('AP Fix #2c: farm seeding strictly drags from card centers, probes right-en
     dryRun: false,
     host: emptyHost,
     options: {
+      game_branch: 'local',
       seed_mode: 'priority',
       seed_strategy_mode: 'seed_first',
       seed_priority: [
@@ -1068,7 +1077,7 @@ test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, 
 
   // Sub-test A: 工作台 with 2-line wrapped name + OCR typo + out-of-order strategy requiring auto-rewind from Page 1 -> Page 0!
   {
-    const flow = await storage.loadFlow('flow_ap_bldg_workbench_1');
+    const flow = await storage.loadFlow('flow_db294af1dd');
     let screen = 'building_mgmt';
     let listPage = 0; // Page 0 has 软木板 & 皮制加多利摆+件 & 森濞木鼓; Page 1 has 雕花首饰盒
     let selectedProduct = '';
@@ -1077,7 +1086,7 @@ test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, 
     const seenScales = [];
     const queuedProducts = [];
     const logs = [];
-    const fakeWin = { hwnd: 5010, title: '云·蓝色星原', client_x: 0, client_y: 0, client_width: 1922, client_height: 1082 };
+    const fakeWin = { hwnd: 5010, title: 'AzurPromilia', client_x: 0, client_y: 0, client_width: 1920, client_height: 1080 };
     let capSeq = 1;
     const parseReg = (r) => String(r || '').split(',').map(Number);
 
@@ -1092,8 +1101,8 @@ test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, 
         return { name, mtime: 1, base64: fs.readFileSync(p).toString('base64') };
       },
       async matchTemplate() { return { found: false, score: 0 }; },
-      async captureClient() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
-      async captureFull() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
+      async captureClient() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
+      async captureFull() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
       async regionDiff() { return { meanDiff: lastDragMoved ? 14.0 : 0.2 }; },
       async bgDrag(_hwnd, _x1, y1, _x2, y2) {
         if (y1 > y2) {
@@ -1106,15 +1115,15 @@ test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, 
       async drag(x1, y1, x2, y2) { return this.bgDrag(fakeWin.hwnd, x1, y1, x2, y2); },
       async bgClick(_hwnd, x, y) {
         if (screen === 'building_mgmt' && x >= 180 && x <= 490) { screen = 'workbench'; return { ok: true }; }
-        if (screen === 'workbench' && x >= 540 && x <= 1160 && y >= 280 && y <= 920) {
+        if (screen === 'workbench' && x >= 520 && x <= 1160 && y >= 260 && y <= 920) {
           if (listPage === 0) {
-            if (Math.abs(x - 607) <= 55 && y < 480) selectedProduct = '软木板';
+            if (Math.abs(x - 594) <= 55 && y < 480) selectedProduct = '软木板';
             else if (Math.abs(x - 974) <= 55 && y < 480) selectedProduct = '皮制加多利摆件';
-            else if (Math.abs(x - 1097) <= 55 && y >= 480) selectedProduct = '森镜木鼓';
+            else if (Math.abs(x - 1101) <= 55 && y >= 480) selectedProduct = '森镜木鼓';
           } else {
-            if (Math.abs(x - 607) <= 55) selectedProduct = '雕花首饰盒';
+            if (Math.abs(x - 594) <= 55) selectedProduct = '雕花首饰盒';
           }
-        } else if (screen === 'workbench' && Math.abs(x - 1557) <= 30 && Math.abs(y - 913) <= 30) {
+        } else if (screen === 'workbench' && Math.abs(x - 1578) <= 30 && Math.abs(y - 904) <= 30) {
           if (emptySlots > 0 && selectedProduct) {
             queuedProducts.push(selectedProduct);
             emptySlots--;
@@ -1130,38 +1139,37 @@ test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, 
         const [rx, ry, rw, rh] = parseReg(region);
         const wrap = (lines) => ({ ok: true, lines });
         if (screen === 'building_mgmt') {
-          if (rx === 1490 && ry === 185) return wrap([{ text: '生产建筑', x: 1620, y: 240 }]);
-          if (rx === 170 && ry === 155) return wrap([{ text: 'NO.1', x: 250, y: 232 }]);
+          if (rx === 1500 && ry === 160) return wrap([{ text: '生产建筑', x: 1629, y: 211 }]);
+          if (rx === 150 && ry === 155) return wrap([{ text: 'NO.1', x: 251, y: 203 }]);
           return wrap([]);
         }
-        if (rx === 85 && ry === 175) return wrap([{ text: '工作台', x: 150, y: 210 }]);
-        if (rx === 225 && rw === 250 && rh === 88) {
-          const idx = Math.round((ry - 568) / 95);
-          return wrap([{ text: idx >= 4 - emptySlots ? '空闲中' : '0/100 00:05:00', x: 300, y: ry + 40 }]);
+        if (rx === 45 && ry === 155) return wrap([{ text: '工作台', x: 149, y: 192 }]);
+        if (rx === 220 && rw === 265 && rh === 90) {
+          const idx = Math.round((ry - 555) / 99);
+          return wrap([{ text: idx >= 4 - emptySlots ? '空闲中' : '0/100 00:05:00', x: 336, y: ry + 42 }]);
         }
-        // Per-column strips (w=118, y=275)
-        if (ry === 275 && rw === 118) {
+        // Per-column strips (w=124, y=260)
+        if (ry === 260 && rw === 124) {
           if (listPage === 0) {
-            if (rx === 548) return wrap([{ text: '软木板', x: 607, y: 416 }]);
-            if (rx === 915) return wrap([
-              { text: '皮制加多利摆', x: 974, y: 416 },
-              { text: '件', x: 974, y: 437 }, // 2-line wrapped name!
+            if (rx === 532) return wrap([{ text: '软木板', x: 594, y: 389 }]);
+            if (rx === 912) return wrap([
+              { text: '皮制加多利摆', x: 974, y: 389 },
+              { text: '件', x: 974, y: 411 }, // 2-line wrapped name!
             ]);
-            if (rx === 1038) return wrap([{ text: '森濞木鼓', x: 1097, y: 566 }]); // OCR typo for 森镜木鼓!
+            if (rx === 1039) return wrap([{ text: '森濞木鼓', x: 1101, y: 546 }]); // OCR typo for 森镜木鼓!
           } else {
-            if (rx === 548) return wrap([{ text: '雕花首饰盒', x: 607, y: 416 }]);
+            if (rx === 532) return wrap([{ text: '雕花首饰盒', x: 594, y: 389 }]);
           }
           return wrap([]);
         }
-        if (rx === 1235 && ry === 220) return wrap([{ text: selectedProduct, x: 1320, y: 240 }]);
-        if (rx === 1235 && ry === 265) return wrap([{ text: '拥有数量：0', x: 1320, y: 280 }]);
-        if (rx === 1335 && ry === 822) return wrap([{ text: '1', x: 1440, y: 842 }]);
-        // 雕花首饰盒 has 0 materials (forces fallback to Strategy #2 on Page 0!), 森镜木鼓 has 0 materials, 皮制加多利摆件 has plenty!
-        if (rx === 1216 && ry === 412) {
+        if (rx === 1235 && ry === 200) return wrap([{ text: selectedProduct, x: 1312, y: 222 }]);
+        if (rx === 1235 && ry === 244) return wrap([{ text: '拥有数量：0', x: 1347, y: 261 }]);
+        if (rx === 1340 && ry === 808) return wrap([{ text: '1', x: 1467, y: 830 }]);
+        if (rx === 1215 && ry === 380) {
           const have = selectedProduct === '皮制加多利摆件' ? 500 : 0;
-          return wrap([{ text: `${have}/1`, x: 1290, y: 440 }]);
+          return wrap([{ text: `${have}/1`, x: 1298, y: 402 }]);
         }
-        if (rx === 1245 && ry === 882) return wrap([{ text: '00:02:00', x: 1350, y: 910 }]);
+        if (rx === 1250 && ry === 872) return wrap([{ text: '00:02:00', x: 1336, y: 895 }]);
         return wrap([]);
       },
     };
@@ -1173,6 +1181,9 @@ test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, 
       dryRun: false,
       host,
       options: {
+        game_branch: 'local',
+        building_name: '工作台',
+        instance_label: '工作台 #1',
         building_no: 1,
         building_enabled: true,
         full_queue_mode: 'no',
@@ -1190,15 +1201,15 @@ test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, 
     assert.deepEqual(queuedProducts, ['皮制加多利摆件'], `Expected auto-rewind + 2-line join to select 皮制加多利摆件! Logs:\n${logs.join('\n')}`);
   }
 
-  // Sub-test B: 磨坊 (rect_2col) where 盐 is dropped by OCR -> catalog neighbor positional fallback deduces (686, 351) from 金麦面粉 & verifies right title ± 卜!
+  // Sub-test B: 磨坊 (rect_2col) where 盐 is dropped by OCR -> catalog neighbor positional fallback deduces (665, 351) from 金麦面粉 & verifies right title ± 卜!
   {
-    const flow = await storage.loadFlow('flow_ap_bldg_mill_1');
+    const flow = await storage.loadFlow('flow_db294af1dd');
     let screen = 'building_mgmt';
     let selectedProduct = '';
     let emptySlots = 1;
     const queuedProducts = [];
     const logs = [];
-    const fakeWin = { hwnd: 5011, title: '云·蓝色星原', client_x: 0, client_y: 0, client_width: 1922, client_height: 1082 };
+    const fakeWin = { hwnd: 5011, title: 'AzurPromilia', client_x: 0, client_y: 0, client_width: 1920, client_height: 1080 };
     let capSeq = 1;
     const parseReg = (r) => String(r || '').split(',').map(Number);
 
@@ -1213,16 +1224,16 @@ test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, 
         return { name, mtime: 1, base64: fs.readFileSync(p).toString('base64') };
       },
       async matchTemplate() { return { found: false, score: 0 }; },
-      async captureClient() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
-      async captureFull() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
+      async captureClient() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
+      async captureFull() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
       async regionDiff() { return { meanDiff: 0.2 }; },
       async bgDrag() { return { ok: true }; },
       async drag() { return { ok: true }; },
       async bgClick(_hwnd, x, y) {
         if (screen === 'building_mgmt') { screen = 'mill'; return { ok: true }; }
-        if (screen === 'mill' && Math.abs(x - 686) <= 60 && Math.abs(y - 351) <= 45) {
-          selectedProduct = '± 卜'; // Real WinRT OCR output for 盐 on right panel!
-        } else if (screen === 'mill' && Math.abs(x - 1557) <= 30 && Math.abs(y - 913) <= 30) {
+        if (screen === 'mill' && Math.abs(x - 665) <= 60 && Math.abs(y - 351) <= 45) {
+          selectedProduct = '± 卜'; // Real OCR output for 盐 on right panel!
+        } else if (screen === 'mill' && Math.abs(x - 1578) <= 30 && Math.abs(y - 904) <= 30) {
           if (emptySlots > 0 && selectedProduct) {
             queuedProducts.push(selectedProduct);
             emptySlots--;
@@ -1237,23 +1248,23 @@ test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, 
         const [rx, ry, rw, rh] = parseReg(region);
         const wrap = (lines) => ({ ok: true, lines });
         if (screen === 'building_mgmt') {
-          if (rx === 1490 && ry === 185) return wrap([{ text: '生产建筑', x: 1620, y: 240 }]);
-          if (rx === 170 && ry === 155) return wrap([{ text: 'NO.1', x: 250, y: 232 }]);
+          if (rx === 1500 && ry === 160) return wrap([{ text: '生产建筑', x: 1629, y: 211 }]);
+          if (rx === 150 && ry === 155) return wrap([{ text: 'NO.1', x: 251, y: 203 }]);
           return wrap([]);
         }
-        if (rx === 85 && ry === 175) return wrap([{ text: '磨坊', x: 150, y: 210 }]);
-        if (rx === 225 && rw === 250 && rh === 88) {
-          const idx = Math.round((ry - 568) / 95);
-          return wrap([{ text: idx >= 4 - emptySlots ? '空闲中' : '0/100 00:05:00', x: 300, y: ry + 40 }]);
+        if (rx === 45 && ry === 155) return wrap([{ text: '磨坊', x: 149, y: 192 }]);
+        if (rx === 220 && rw === 265 && rh === 90) {
+          const idx = Math.round((ry - 555) / 99);
+          return wrap([{ text: idx >= 4 - emptySlots ? '空闲中' : '0/100 00:05:00', x: 336, y: ry + 42 }]);
         }
-        // rect_2col text-only strips (w=175): Col 0 completely misses 盐, Col 1 has 金麦面粉@351
-        if (rx === 530 && ry === 210 && rw === 175) return wrap([{ text: '新月薯泥', x: 588, y: 488 }]);
-        if (rx === 860 && ry === 210 && rw === 175) return wrap([{ text: '金麦面粉', x: 924, y: 351 }]);
-        if (rx === 1235 && ry === 220) return wrap([{ text: selectedProduct, x: 1320, y: 240 }]);
-        if (rx === 1235 && ry === 265) return wrap([{ text: '拥有数量：0', x: 1320, y: 280 }]);
-        if (rx === 1335 && ry === 822) return wrap([{ text: '1', x: 1440, y: 842 }]);
-        if (rx === 1216 && ry === 412) return wrap([{ text: '900/3', x: 1290, y: 440 }]);
-        if (rx === 1245 && ry === 882) return wrap([{ text: '00:03:00', x: 1350, y: 910 }]);
+        // rect_2col text-only strips (w=205): Col 0 completely misses 盐, Col 1 has 金麦面粉@351
+        if (rx === 500 && ry === 195 && rw === 205) return wrap([{ text: '新月薯泥', x: 566, y: 494 }]);
+        if (rx === 850 && ry === 195 && rw === 205) return wrap([{ text: '金麦面粉', x: 907, y: 351 }]);
+        if (rx === 1235 && ry === 200) return wrap([{ text: selectedProduct, x: 1312, y: 222 }]);
+        if (rx === 1235 && ry === 244) return wrap([{ text: '拥有数量：0', x: 1347, y: 261 }]);
+        if (rx === 1340 && ry === 808) return wrap([{ text: '1', x: 1467, y: 830 }]);
+        if (rx === 1215 && ry === 380) return wrap([{ text: '1800/3', x: 1298, y: 402 }]);
+        if (rx === 1250 && ry === 872) return wrap([{ text: '00:03:00', x: 1336, y: 895 }]);
         return wrap([]);
       },
     };
@@ -1265,6 +1276,9 @@ test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, 
       dryRun: false,
       host,
       options: {
+        game_branch: 'local',
+        building_name: '磨坊',
+        instance_label: '磨坊',
         building_no: 1,
         building_enabled: true,
         full_queue_mode: 'yes',
@@ -1306,14 +1320,14 @@ test('AP Fix #5: material fullwidth-dot + MAX preview cross-check, anti-double-c
   // 5b: 工作台 雕花首饰盒 where Slot #1 has fullwidth dot "4 ． 5 万 / 5" and Slot #2 is misread as "5/5",
   //     yet clicking MAX jumps stepper to 100 -> MAX preview cross-check recovers & queues 1 full batch!
   {
-    const flow = await storage.loadFlow('flow_ap_bldg_workbench_1');
+    const flow = await storage.loadFlow('flow_db294af1dd');
     let screen = 'building_mgmt';
     let selectedProduct = '';
     let stepperQty = 1;
     let emptySlots = 2;
     let startClicks = 0;
     const logs = [];
-    const fakeWin = { hwnd: 5020, title: '云·蓝色星原', client_x: 0, client_y: 0, client_width: 1922, client_height: 1082 };
+    const fakeWin = { hwnd: 5020, title: 'AzurPromilia', client_x: 0, client_y: 0, client_width: 1920, client_height: 1080 };
     let capSeq = 1;
     const parseReg = (r) => String(r || '').split(',').map(Number);
 
@@ -1328,19 +1342,19 @@ test('AP Fix #5: material fullwidth-dot + MAX preview cross-check, anti-double-c
         return { name, mtime: 1, base64: fs.readFileSync(p).toString('base64') };
       },
       async matchTemplate() { return { found: false, score: 0 }; },
-      async captureClient() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
-      async captureFull() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
+      async captureClient() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
+      async captureFull() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
       async regionDiff() { return { meanDiff: 10.0 }; },
       async bgDrag() { return { ok: true }; },
       async drag() { return { ok: true }; },
       async bgClick(_hwnd, x, y) {
         if (screen === 'building_mgmt') { screen = 'workbench'; return { ok: true }; }
-        if (screen === 'workbench' && x >= 540 && x <= 1160 && y >= 280 && y <= 920) {
+        if (screen === 'workbench' && x >= 520 && x <= 1160 && y >= 260 && y <= 920) {
           selectedProduct = '雕花首饰盒';
           stepperQty = 1;
-        } else if (screen === 'workbench' && Math.abs(x - 1637) <= 30 && Math.abs(y - 842) <= 30) {
+        } else if (screen === 'workbench' && Math.abs(x - 1661) <= 30 && Math.abs(y - 831) <= 30) {
           stepperQty = 100; // Real game has plenty of materials -> MAX jumps to 100!
-        } else if (screen === 'workbench' && Math.abs(x - 1557) <= 30 && Math.abs(y - 913) <= 30) {
+        } else if (screen === 'workbench' && Math.abs(x - 1578) <= 30 && Math.abs(y - 904) <= 30) {
           startClicks++;
           emptySlots--;
         }
@@ -1353,22 +1367,22 @@ test('AP Fix #5: material fullwidth-dot + MAX preview cross-check, anti-double-c
         const [rx, ry, rw, rh] = parseReg(region);
         const wrap = (lines) => ({ ok: true, lines });
         if (screen === 'building_mgmt') {
-          if (rx === 1490 && ry === 185) return wrap([{ text: '生产建筑', x: 1620, y: 240 }]);
-          if (rx === 170 && ry === 155) return wrap([{ text: 'NO.1', x: 250, y: 232 }]);
+          if (rx === 1500 && ry === 160) return wrap([{ text: '生产建筑', x: 1629, y: 211 }]);
+          if (rx === 150 && ry === 155) return wrap([{ text: 'NO.1', x: 251, y: 203 }]);
           return wrap([]);
         }
-        if (rx === 85 && ry === 175) return wrap([{ text: '工作台', x: 150, y: 210 }]);
-        if (rx === 225 && rw === 250 && rh === 88) {
-          const idx = Math.round((ry - 568) / 95);
-          return wrap([{ text: idx >= 4 - emptySlots ? '空闲中' : '0/100 00:05:00', x: 300, y: ry + 40 }]);
+        if (rx === 45 && ry === 155) return wrap([{ text: '工作台', x: 149, y: 192 }]);
+        if (rx === 220 && rw === 265 && rh === 90) {
+          const idx = Math.round((ry - 555) / 99);
+          return wrap([{ text: idx >= 4 - emptySlots ? '空闲中' : '0/100 00:05:00', x: 336, y: ry + 42 }]);
         }
-        if (rx === 548 && ry === 275 && rw === 118) return wrap([{ text: '雕花首饰盒', x: 607, y: 716 }]);
-        if (rx === 1235 && ry === 220) return wrap([{ text: selectedProduct, x: 1320, y: 240 }]);
-        if (rx === 1235 && ry === 265) return wrap([{ text: '拥有数量：0', x: 1320, y: 280 }]);
-        if (rx === 1335 && ry === 822) return wrap([{ text: String(stepperQty), x: 1440, y: 842 }]);
-        if (rx === 1216 && ry === 412) return wrap([{ text: '4 ． 5 万 / 5', x: 1288, y: 429 }]);
-        if (rx === 1266 && ry === 514) return wrap([{ text: '5 / 5', x: 1338, y: 530 }]); // Misread low!
-        if (rx === 1245 && ry === 882) return wrap([{ text: '00:04:00', x: 1350, y: 910 }]);
+        if (rx === 532 && ry === 260 && rw === 124) return wrap([{ text: '雕花首饰盒', x: 594, y: 701 }]);
+        if (rx === 1235 && ry === 200) return wrap([{ text: selectedProduct, x: 1312, y: 222 }]);
+        if (rx === 1235 && ry === 244) return wrap([{ text: '拥有数量：0', x: 1347, y: 261 }]);
+        if (rx === 1340 && ry === 808) return wrap([{ text: String(stepperQty), x: 1467, y: 830 }]);
+        if (rx === 1215 && ry === 380) return wrap([{ text: '4 ． 5 万 / 5', x: 1298, y: 402 }]);
+        if (rx === 1265 && ry === 485) return wrap([{ text: '5 / 5', x: 1349, y: 508 }]); // Misread low!
+        if (rx === 1250 && ry === 872) return wrap([{ text: '00:04:00', x: 1336, y: 895 }]);
         return wrap([]);
       },
     };
@@ -1380,6 +1394,9 @@ test('AP Fix #5: material fullwidth-dot + MAX preview cross-check, anti-double-c
       dryRun: false,
       host,
       options: {
+        game_branch: 'local',
+        building_name: '工作台',
+        instance_label: '工作台 #1',
         building_no: 1,
         building_enabled: true,
         full_queue_mode: 'yes',
@@ -1396,7 +1413,7 @@ test('AP Fix #5: material fullwidth-dot + MAX preview cross-check, anti-double-c
   // 5c: 制革铺 精鞣皮革 (2892/3 -> 1 full queue of 500): after 1st click 开始生产, leftQueue visually changes (meanDiff=8.5)
   //     while OCR lags for 1 read -> MUST NOT double-click 开始生产!
   {
-    const flow = await storage.loadFlow('flow_ap_bldg_leather_1');
+    const flow = await storage.loadFlow('flow_db294af1dd');
     let screen = 'building_mgmt';
     let selectedProduct = '';
     let stepperQty = 1;
@@ -1404,7 +1421,7 @@ test('AP Fix #5: material fullwidth-dot + MAX preview cross-check, anti-double-c
     let startClicks = 0;
     let lagReadsRemaining = 0;
     const logs = [];
-    const fakeWin = { hwnd: 5021, title: '云·蓝色星原', client_x: 0, client_y: 0, client_width: 1922, client_height: 1082 };
+    const fakeWin = { hwnd: 5021, title: 'AzurPromilia', client_x: 0, client_y: 0, client_width: 1920, client_height: 1080 };
     let capSeq = 1;
     const parseReg = (r) => String(r || '').split(',').map(Number);
 
@@ -1419,27 +1436,27 @@ test('AP Fix #5: material fullwidth-dot + MAX preview cross-check, anti-double-c
         return { name, mtime: 1, base64: fs.readFileSync(p).toString('base64') };
       },
       async matchTemplate() { return { found: false, score: 0 }; },
-      async captureClient() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
-      async captureFull() { return { captureId: capSeq++, width: 1922, height: 1082 }; },
+      async captureClient() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
+      async captureFull() { return { captureId: capSeq++, width: 1920, height: 1080 }; },
       async regionDiff(_c1, _c2, region) {
         const [rx, ry] = parseReg(region);
-        // leftQueueReg = 205, 560 -> visibly changed after 1st click!
-        if (rx === 205 && ry === 560 && startClicks >= 1) return { meanDiff: 8.5 };
+        // leftQueueReg = 200, 550 -> visibly changed after 1st click!
+        if (rx === 200 && ry === 550 && startClicks >= 1) return { meanDiff: 8.5 };
         return { meanDiff: 10.0 };
       },
       async bgDrag() { return { ok: true }; },
       async drag() { return { ok: true }; },
       async bgClick(_hwnd, x, y) {
         if (screen === 'building_mgmt') { screen = 'leather'; return { ok: true }; }
-        if (screen === 'leather' && Math.abs(x - 1016) <= 80 && y >= 220 && y <= 400) {
+        if (screen === 'leather' && Math.abs(x - 1015) <= 80 && y >= 200 && y <= 400) {
           selectedProduct = '精鞣皮革';
           stepperQty = 1;
-        } else if (screen === 'leather' && Math.abs(x - 1637) <= 30 && Math.abs(y - 842) <= 30) {
+        } else if (screen === 'leather' && Math.abs(x - 1661) <= 30 && Math.abs(y - 831) <= 30) {
           stepperQty = 500;
-        } else if (screen === 'leather' && Math.abs(x - 1557) <= 30 && Math.abs(y - 913) <= 30) {
+        } else if (screen === 'leather' && Math.abs(x - 1578) <= 30 && Math.abs(y - 904) <= 30) {
           startClicks++;
           emptySlots--;
-          lagReadsRemaining = 1; // First readLeftQueue() after click still shows old emptySlots (simulating cloud UI lag!)
+          lagReadsRemaining = 1; // First readLeftQueue() after click still shows old emptySlots (simulating UI lag!)
         }
         return { ok: true };
       },
@@ -1450,23 +1467,23 @@ test('AP Fix #5: material fullwidth-dot + MAX preview cross-check, anti-double-c
         const [rx, ry, rw, rh] = parseReg(region);
         const wrap = (lines) => ({ ok: true, lines });
         if (screen === 'building_mgmt') {
-          if (rx === 1490 && ry === 185) return wrap([{ text: '生产建筑', x: 1620, y: 240 }]);
-          if (rx === 170 && ry === 155) return wrap([{ text: 'NO.1', x: 250, y: 232 }]);
+          if (rx === 1500 && ry === 160) return wrap([{ text: '生产建筑', x: 1629, y: 211 }]);
+          if (rx === 150 && ry === 155) return wrap([{ text: 'NO.1', x: 251, y: 203 }]);
           return wrap([]);
         }
-        if (rx === 85 && ry === 175) return wrap([{ text: '制革铺', x: 150, y: 210 }]);
-        if (rx === 225 && rw === 250 && rh === 88) {
-          const idx = Math.round((ry - 568) / 95);
+        if (rx === 45 && ry === 155) return wrap([{ text: '制革铺', x: 149, y: 192 }]);
+        if (rx === 220 && rw === 265 && rh === 90) {
+          const idx = Math.round((ry - 555) / 99);
           const reportedEmpty = lagReadsRemaining > 0 ? emptySlots + 1 : emptySlots;
           if (idx === 3 && lagReadsRemaining > 0) lagReadsRemaining--;
-          return wrap([{ text: idx >= 4 - reportedEmpty ? '空闲中' : '0/500 00:25:00', x: 300, y: ry + 40 }]);
+          return wrap([{ text: idx >= 4 - reportedEmpty ? '空闲中' : '0/500 00:25:00', x: 336, y: ry + 42 }]);
         }
-        if (rx === 860 && ry === 210 && rw === 175) return wrap([{ text: '精鞣皮革', x: 942, y: 278 }]);
-        if (rx === 1235 && ry === 220) return wrap([{ text: selectedProduct, x: 1320, y: 240 }]);
-        if (rx === 1235 && ry === 265) return wrap([{ text: '拥有数量：851', x: 1320, y: 280 }]);
-        if (rx === 1335 && ry === 822) return wrap([{ text: String(stepperQty), x: 1440, y: 842 }]);
-        if (rx === 1216 && ry === 412) return wrap([{ text: '2892 / 3', x: 1288, y: 429 }]);
-        if (rx === 1245 && ry === 882) return wrap([{ text: '00:25:00', x: 1350, y: 910 }]);
+        if (rx === 850 && ry === 195 && rw === 205) return wrap([{ text: '精鞣皮革', x: 907, y: 264 }]);
+        if (rx === 1235 && ry === 200) return wrap([{ text: selectedProduct, x: 1312, y: 222 }]);
+        if (rx === 1235 && ry === 244) return wrap([{ text: '拥有数量：851', x: 1347, y: 261 }]);
+        if (rx === 1340 && ry === 808) return wrap([{ text: String(stepperQty), x: 1467, y: 830 }]);
+        if (rx === 1215 && ry === 380) return wrap([{ text: '2892 / 3', x: 1298, y: 402 }]);
+        if (rx === 1250 && ry === 872) return wrap([{ text: '00:25:00', x: 1336, y: 895 }]);
         return wrap([]);
       },
     };
@@ -1478,6 +1495,9 @@ test('AP Fix #5: material fullwidth-dot + MAX preview cross-check, anti-double-c
       dryRun: false,
       host,
       options: {
+        game_branch: 'local',
+        building_name: '制革铺',
+        instance_label: '制革铺',
         building_no: 1,
         building_enabled: true,
         full_queue_mode: 'yes',

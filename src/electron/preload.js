@@ -35,6 +35,36 @@ contextBridge.exposeInMainWorld('meoDesktop', {
     ipcRenderer.on('meo:collectorFocus', handler);
     return () => ipcRenderer.removeListener('meo:collectorFocus', handler);
   },
+  openUiGraphWindow: (opts) => ipcRenderer.invoke('meo:openUiGraphWindow', opts || {}),
+  setUiGraphAlwaysOnTop: (flag) => ipcRenderer.invoke('meo:setUiGraphAlwaysOnTop', Boolean(flag)),
+  onUiGraphFocus: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_ev, payload) => cb(payload || {});
+    ipcRenderer.on('meo:uiGraphFocus', handler);
+    return () => ipcRenderer.removeListener('meo:uiGraphFocus', handler);
+  },
+  openAgentWindow: (opts) => ipcRenderer.invoke('meo:openAgentWindow', opts || {}),
+  setAgentAlwaysOnTop: (flag) => ipcRenderer.invoke('meo:setAgentAlwaysOnTop', Boolean(flag)),
+  onAgentFocus: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_ev, payload) => cb(payload || {});
+    ipcRenderer.on('meo:agentFocus', handler);
+    return () => ipcRenderer.removeListener('meo:agentFocus', handler);
+  },
+  openFlowInMain: (flowId) => ipcRenderer.invoke('meo:openFlowInMain', flowId || ''),
+  onOpenFlowInMain: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_ev, payload) => cb(payload || {});
+    ipcRenderer.on('meo:openFlowInMain', handler);
+    return () => ipcRenderer.removeListener('meo:openFlowInMain', handler);
+  },
+  openKnowledgeInMain: (opts) => ipcRenderer.invoke('meo:openKnowledgeInMain', opts || {}),
+  onKnowledgeFocus: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_ev, payload) => cb(payload || {});
+    ipcRenderer.on('meo:knowledgeFocus', handler);
+    return () => ipcRenderer.removeListener('meo:knowledgeFocus', handler);
+  },
   getUpdateState: () => ipcRenderer.invoke('meo:getUpdateState'),
   checkForUpdates: (opts) => ipcRenderer.invoke('meo:checkForUpdates', opts || {}),
   downloadUpdate: () => ipcRenderer.invoke('meo:downloadUpdate'),

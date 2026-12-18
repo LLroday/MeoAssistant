@@ -64,6 +64,33 @@ namespace MeoChildSessionHost
         {
             try
             {
+                // 1. Prefer embedded Win32 icon compiled into meo-childsession-host.exe
+                Icon exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (exeIcon != null)
+                {
+                    return exeIcon;
+                }
+            }
+            catch { }
+
+            try
+            {
+                // 2. Fallback to sibling assets/meo-assistant.ico
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string[] candidates = new[]
+                {
+                    Path.GetFullPath(Path.Combine(baseDir, "..", "assets", "meo-assistant.ico")),
+                    Path.Combine(baseDir, "meo-assistant.ico")
+                };
+                foreach (string p in candidates)
+                {
+                    if (File.Exists(p)) return new Icon(p);
+                }
+            }
+            catch { }
+
+            try
+            {
                 using (var bmp = new Bitmap(64, 64))
                 using (var g = Graphics.FromImage(bmp))
                 {
@@ -224,6 +251,25 @@ namespace MeoChildSessionHost
                 Margin = new Padding(0, 2, 0, 0)
             };
 
+            PictureBox brandPic = null;
+            if (_brandIcon != null)
+            {
+                try
+                {
+                    brandPic = new PictureBox
+                    {
+                        Width = 18,
+                        Height = 18,
+                        SizeMode = PictureBoxSizeMode.Zoom,
+                        Image = _brandIcon.ToBitmap(),
+                        BackColor = Color.Transparent,
+                        Margin = new Padding(0, 1, 6, 0)
+                    };
+                }
+                catch { brandPic = null; }
+            }
+
+            if (brandPic != null) leftFlow.Controls.Add(brandPic);
             leftFlow.Controls.Add(statusDot);
             leftFlow.Controls.Add(_lblBrandTitle);
             leftFlow.Controls.Add(_lblMeta);

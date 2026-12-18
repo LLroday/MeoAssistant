@@ -125,6 +125,26 @@ function registerRouteStudioRoutes(router) {
     sendJson(ctx.res, 200, { ok: true, status, route: activeRoute });
   });
 
+  router.add('POST', '/api/routes/record/probe', async (ctx) => {
+    try {
+      const body = await ctx.body();
+      const res = await ctx.services.routeRecorder.probeLocation(body || {});
+      sendJson(ctx.res, 200, res);
+    } catch (e) {
+      sendError(ctx.res, 400, e.message || String(e));
+    }
+  });
+
+  router.add('POST', '/api/routes/record/pitch-lock', async (ctx) => {
+    try {
+      const body = await ctx.body();
+      const res = await ctx.services.routeRecorder.setPitchLock(Boolean(body?.enabled));
+      sendJson(ctx.res, 200, res);
+    } catch (e) {
+      sendError(ctx.res, 400, e.message || String(e));
+    }
+  });
+
   router.add('POST', '/api/routes/record/start', async (ctx) => {
     try {
       const body = await ctx.body();

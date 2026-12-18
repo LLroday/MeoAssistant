@@ -43,17 +43,42 @@ function createAltitudeController(opts = {}) {
   const cruiseBiasLimitM = Math.max(5, Number(o.cruiseBiasLimitM ?? 30));
   const cruiseBiasFullHeightM = Math.max(cruiseBiasLimitM + 5, Number(o.cruiseBiasFullHeightM ?? 40));
 
+  // GAP-103: DEM Terrain-Elevation Feedforward & Visual Pre-Climb Anticipation parameters
+  const demTargetAglM = Math.max(5, Math.min(120, Number(o.demTargetAglM ?? 22)));
+  const demClimbMarginM = Math.max(2, Math.min(60, Number(o.demClimbMarginM ?? 8)));
+  const demDescendMarginM = Math.max(4, Math.min(80, Number(o.demDescendMarginM ?? 16)));
+  const demDescendAheadGuardM = Math.max(2, Math.min(40, Number(o.demDescendAheadGuardM ?? 6)));
+  const demCooldownMs = Math.max(300, Math.min(10000, Number(o.demCooldownMs ?? 1400)));
+  const demMinStepMs = Math.max(80, Math.min(1000, Math.round(Number(o.demMinStepMs ?? 200))));
+  const demMaxStepClimbMs = Math.max(demMinStepMs, Math.min(2500, Math.round(Number(o.demMaxStepClimbMs ?? 950))));
+  const demMaxStepDescendMs = Math.max(demMinStepMs, Math.min(2200, Math.round(Number(o.demMaxStepDescendMs ?? 750))));
+  const initialAglM = Math.max(0, Math.min(120, Number(o.initialAglM ?? 14)));
+  const visualPreClimb = Boolean(o.visualPreClimb);
+  const visualPreClimbMs = Math.max(180, Math.min(1500, Math.round(Number(o.visualPreClimbMs ?? 480))));
+  const visualPreClimbTicks = Math.max(1, Math.min(8, Math.round(Number(o.visualPreClimbTicks ?? 2))));
+  const visualPreClimbCooldownMs = Math.max(400, Math.min(10000, Number(o.visualPreClimbCooldownMs ?? 1600)));
+  const visualPreClimbCenterMax = Math.max(0.1, Math.min(0.65, Number(o.visualPreClimbCenterMax ?? 0.36)));
+  const visualPreClimbTopMin = Math.max(0.35, Math.min(0.95, Number(o.visualPreClimbTopMin ?? 0.58)));
+
   let estAltitudeMs = 0;
   let estimatedHeightM = 0;
+  let estWorldZ = null;
+  let lastGroundZ = null;
   let climbCreditM = 0;
   let lastDescendAt = 0;
+  let lastDemAdjustAt = 0;
+  let lastVisualPreClimbAt = 0;
   let lastGroundConfirmedAt = Date.now();
   let highAltTicks = 0;
+  let visualPreClimbStreak = 0;
   let lastHighAltReason = 'agl_cliff';
   let lastAglIndex = null;
   let lowAglRef = null;
   let postBounceCalibTicks = 0;
   let descents = 0;
+  let demClimbs = 0;
+  let demDescents = 0;
+  let visualPreClimbs = 0;
   let biasContext = 'default';
   const cruiseBiasByContext = new Map();
   const visualHeightWindow = [];
@@ -79,6 +104,11 @@ function createAltitudeController(opts = {}) {
     get enabled() { return enabled; },
     get strategy() { return strategy; },
     get descents() { return descents; },
+    get demClimbs() { return demClimbs; },
+    get demDescents() { return demDescents; },
+    get visualPreClimbs() { return visualPreClimbs; },
+    get estWorldZ() { return estWorldZ !== null ? Math.round(estWorldZ * 10) / 10 : null; },
+    get groundZ() { return lastGroundZ !== null ? Math.round(lastGroundZ * 10) / 10 : null; },
     get lastAglIndex() { return lastAglIndex; },
     get estAltitudeMs() { return estAltitudeMs; },
     get estimatedHeightM() { return Math.round(estimatedHeightM * 100) / 100; },
@@ -86,6 +116,26 @@ function createAltitudeController(opts = {}) {
     get climbCreditM() { return Math.round(climbCreditM * 100) / 100; },
     get highAltTicks() { return highAltTicks; },
     get descentLagMs() { return descentLagMs; },
+
+    /**
+     * GAP-103: Reset or re-anchor absolute world-Z altitude estimate (e.g. after teleport / rescue).
+     * Passing `null`/`undefined` clears the anchor so the next valid DEM sample re-initializes it.
+     */
+    resetElevationAnchor(zGround = null, aglM = initialAglM) {
+      if (zGround === null || zGround === undefined) {
+        estWorldZ = null;
+        lastGroundZ = null;
+        visualPreClimbStreak = 0;
+        return;
+      }
+      const zg = Number(zGround);
+      if (!Number.isFinite(zg)) return;
+      const agl = Math.max(0, Number(aglM) || 0);
+      lastGroundZ = zg;
+      estWorldZ = zg + agl;
+      estimatedHeightM = agl;
+      visualPreClimbStreak = 0;
+    },
 
     setBiasContext(ctxKey) {
       biasContext = String(ctxKey || 'default');
@@ -106,6 +156,9 @@ function createAltitudeController(opts = {}) {
       const gain = optsClimb && optsClimb.moving ? forwardClimbGain : 1.0;
       const deltaM = (dur / 1000) * upRateMps * gain;
       estimatedHeightM += deltaM;
+      if (estWorldZ !== null) {
+        estWorldZ += deltaM;
+      }
       if (optsClimb && optsClimb.isObstacleAvoidance) {
         climbCreditM = Math.min(maxClimbCreditM, climbCreditM + deltaM);
       }
@@ -117,8 +170,30 @@ function createAltitudeController(opts = {}) {
       estAltitudeMs = Math.max(0, estAltitudeMs - effDur);
       const deltaM = (effDur / 1000) * downRateMps;
       estimatedHeightM = Math.max(0, estimatedHeightM - deltaM);
+      if (estWorldZ !== null) {
+        estWorldZ = lastGroundZ !== null ? Math.max(lastGroundZ, estWorldZ - deltaM) : (estWorldZ - deltaM);
+      }
       climbCreditM = Math.max(0, climbCreditM - deltaM);
       return { effectiveMs: effDur, deltaM };
+    },
+
+    /**
+     * GAP-104: Directly apply a known physical metric vertical displacement (`deltaMeters`: +up / -down).
+     */
+    recordDeltaZ(deltaMeters) {
+      const dz = Number(deltaMeters);
+      if (!Number.isFinite(dz) || Math.abs(dz) < 1e-4) return;
+      if (dz > 0) {
+        estimatedHeightM += dz;
+        if (estWorldZ !== null) estWorldZ += dz;
+      } else {
+        const drop = Math.abs(dz);
+        estimatedHeightM = Math.max(0, estimatedHeightM - drop);
+        if (estWorldZ !== null) {
+          estWorldZ = lastGroundZ !== null ? Math.max(lastGroundZ, estWorldZ - drop) : (estWorldZ - drop);
+        }
+        climbCreditM = Math.max(0, climbCreditM - drop);
+      }
     },
 
     /**
@@ -197,6 +272,22 @@ function createAltitudeController(opts = {}) {
      * Observe a forward perception probe & ground-truth map speed.
      */
     observeProbe({ probe, moving, inVerticalMove, now, probeDtSec, recentMinimapMoved, recentMinimapDtSec, lastRecoveryAt }) {
+      // Track visual pre-climb anticipation independently of monocular AGL descent enabled flag
+      if (visualPreClimb) {
+        if (!moving || inVerticalMove || !probe) {
+          visualPreClimbStreak = 0;
+        } else {
+          const openCenter = probe.openness && Number.isFinite(Number(probe.openness.center)) ? Number(probe.openness.center) : null;
+          const openTop = probe.openness && Number.isFinite(Number(probe.openness.top)) ? Number(probe.openness.top) : null;
+          const wallAheadSkyOpen = Boolean(
+            probe.climbHint === true
+            || (probe.centerOccluded && openTop !== null && openTop >= visualPreClimbTopMin)
+            || (openCenter !== null && openTop !== null && openCenter <= visualPreClimbCenterMax && openTop >= visualPreClimbTopMin),
+          );
+          visualPreClimbStreak = wallAheadSkyOpen ? (visualPreClimbStreak + 1) : 0;
+        }
+      }
+
       if (!enabled) return;
       if (!moving) {
         highAltTicks = 0;
@@ -241,6 +332,12 @@ function createAltitudeController(opts = {}) {
       );
       if (groundConfirmedClose) {
         lastGroundConfirmedAt = now;
+        if (estWorldZ !== null && lastGroundZ !== null) {
+          const closeAnchorZ = lastGroundZ + Math.min(demTargetAglM, 18);
+          if (estWorldZ > closeAnchorZ + 4) {
+            estWorldZ += (closeAnchorZ - estWorldZ) * 0.25;
+          }
+        }
       }
 
       const groundCloseVeto = Boolean(
@@ -255,10 +352,14 @@ function createAltitudeController(opts = {}) {
         return;
       }
 
+      const demConfirmsReasonableAgl = Boolean(
+        estWorldZ !== null && lastGroundZ !== null
+        && (estWorldZ - lastGroundZ) <= (demTargetAglM + demDescendMarginM * 0.75),
+      );
       const tooHighByAgl = agl !== null && agl >= effectiveHighAgl;
       const tooHighByHaze = agl !== null && Number(probe.botGradMean ?? 99) < 12.5
         && Number(probe.upperSkyRatio || 0) >= 0.40 && agl >= effectiveHighAgl * 0.80;
-      const tooHighByClimbs = maxCruiseClimbMs > 0 && estAltitudeMs >= maxCruiseClimbMs
+      const tooHighByClimbs = !demConfirmsReasonableAgl && maxCruiseClimbMs > 0 && estAltitudeMs >= maxCruiseClimbMs
         && (now - lastRecoveryAt) >= 4000 && (agl === null || agl >= effectiveHighAgl * 0.78);
       const tooHighByTimeout = maxUncheckedHighSec > 0
         && (now - lastGroundConfirmedAt) >= maxUncheckedHighSec * 1000
@@ -272,6 +373,97 @@ function createAltitudeController(opts = {}) {
       } else {
         highAltTicks = Math.max(0, highAltTicks - 1);
       }
+    },
+
+    /**
+     * GAP-103: DEM Terrain-Elevation Feedforward decision (smooth mid-flight climb/descent).
+     * Never descends if upcoming terrain rises back up (hysteresis guard).
+     */
+    evaluateFeedforward({ zNow, zAheadMax, moving, inVerticalMove, stuckCount = 0, now = Date.now(), lastRecoveryAt = 0 }) {
+      const zn = Number(zNow);
+      if (!Number.isFinite(zn)) return null;
+      lastGroundZ = zn;
+      if (estWorldZ === null) {
+        estWorldZ = zn + Math.max(estimatedHeightM, initialAglM);
+      } else if (estWorldZ < zn + 2) {
+        // Cannot fly underground; soft-floor world Z above local ground.
+        estWorldZ = zn + 2;
+      }
+      if (!moving || inVerticalMove || stuckCount > 0) return null;
+      if ((now - lastDemAdjustAt) < demCooldownMs || (now - lastRecoveryAt) < 1200) return null;
+
+      const za = Number.isFinite(Number(zAheadMax)) ? Math.max(zn, Number(zAheadMax)) : zn;
+      const targetWorldZ = za + demTargetAglM;
+      const climbDeficitM = targetWorldZ - estWorldZ;
+
+      if (climbDeficitM >= demClimbMarginM) {
+        const rawMs = (climbDeficitM / (upRateMps * forwardClimbGain)) * 1000;
+        const durationMs = Math.max(demMinStepMs, Math.min(demMaxStepClimbMs, Math.round(rawMs)));
+        return {
+          action: 'dem_climb',
+          reason: 'dem_ahead_rise',
+          durationMs,
+          deficitM: Math.round(climbDeficitM * 10) / 10,
+          zNow: Math.round(zn * 10) / 10,
+          zAheadMax: Math.round(za * 10) / 10,
+          estWorldZ: Math.round(estWorldZ * 10) / 10,
+          targetWorldZ: Math.round(targetWorldZ * 10) / 10,
+        };
+      }
+
+      const excessNowM = estWorldZ - zn - demTargetAglM;
+      const excessAheadM = estWorldZ - za - demTargetAglM;
+      if (excessNowM >= demDescendMarginM && excessAheadM >= demDescendAheadGuardM) {
+        const dropM = Math.min(excessNowM, excessAheadM);
+        const rawMs = (dropM / downRateMps) * 1000;
+        const durationMs = Math.max(demMinStepMs, Math.min(demMaxStepDescendMs, Math.round(rawMs)));
+        return {
+          action: 'dem_descend',
+          reason: 'dem_valley_drop',
+          durationMs,
+          excessM: Math.round(dropM * 10) / 10,
+          zNow: Math.round(zn * 10) / 10,
+          zAheadMax: Math.round(za * 10) / 10,
+          estWorldZ: Math.round(estWorldZ * 10) / 10,
+          targetWorldZ: Math.round(targetWorldZ * 10) / 10,
+        };
+      }
+
+      return null;
+    },
+
+    recordDemAction(action, durationMs, now = Date.now()) {
+      lastDemAdjustAt = now;
+      if (action === 'dem_climb') {
+        demClimbs += 1;
+        this.recordClimb(durationMs, { moving: true });
+      } else if (action === 'dem_descend') {
+        demDescents += 1;
+        this.recordDescend(durationMs);
+      }
+    },
+
+    /**
+     * GAP-103: Visual Pre-Climb Anticipation when center field is occluded by an approaching slope/ridge
+     * while the upper sky band remains open (smooth climb BEFORE collision stall occurs).
+     */
+    evaluateVisualPreClimb({ moving, inVerticalMove, stuckCount = 0, now = Date.now(), lastRecoveryAt = 0 }) {
+      if (!visualPreClimb || !moving || inVerticalMove || stuckCount > 0) return null;
+      if (visualPreClimbStreak < visualPreClimbTicks) return null;
+      if ((now - lastVisualPreClimbAt) < visualPreClimbCooldownMs || (now - lastRecoveryAt) < 1200) return null;
+      return {
+        action: 'visual_pre_climb',
+        reason: 'center_occluded_top_open',
+        durationMs: visualPreClimbMs,
+        streak: visualPreClimbStreak,
+      };
+    },
+
+    recordVisualPreClimb(durationMs, now = Date.now()) {
+      lastVisualPreClimbAt = now;
+      visualPreClimbStreak = 0;
+      visualPreClimbs += 1;
+      this.recordClimb(durationMs, { moving: true, isObstacleAvoidance: true });
     },
 
     shouldTrigger({ moving, inVerticalMove, stuckCount, now, lastRecoveryAt }) {
@@ -357,11 +549,25 @@ function createAltitudeController(opts = {}) {
           estimatedHeightM = 0;
           climbCreditM = 0;
           visualHeightWindow.length = 0;
+          if (lastGroundZ !== null) {
+            estWorldZ = lastGroundZ;
+          }
+        } else if (totalDescendMs > 0) {
+          const effSec = Math.max(0, (totalDescendMs - descentLagMs) / 1000);
+          const deltaM = effSec * downRateMps;
+          estimatedHeightM = Math.max(0, estimatedHeightM - deltaM);
+          if (estWorldZ !== null) {
+            estWorldZ = lastGroundZ !== null ? Math.max(lastGroundZ, estWorldZ - deltaM) : (estWorldZ - deltaM);
+          }
         }
 
         if (touchedGround && hoverBounceAscendMs > 0) {
           await actuator.ascend({ durationMs: hoverBounceAscendMs, reason: 'ground_clearance_bounce' });
-          estimatedHeightM = (hoverBounceAscendMs / 1000) * upRateMps;
+          const bounceM = (hoverBounceAscendMs / 1000) * upRateMps;
+          estimatedHeightM = bounceM;
+          if (lastGroundZ !== null) {
+            estWorldZ = lastGroundZ + bounceM;
+          }
           postBounceCalibTicks = 4;
           aglSamples.length = 0;
         }

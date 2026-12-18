@@ -10,6 +10,31 @@
 
 ---
 
+## [0.3.0] - 2026-12-19
+
+### 核心新架构与工作台
+- **内置妙妙 Agent 独立工作台（BYOK 自配 API · 零外部依赖）**：
+  - 独立宽屏/悬浮 Agent 工作室窗口，内置 47 家主流云厂商与本地模型预设目录（支持一键同步最新目录、多模型开关、推理档位与上下文上限配置）；
+  - 支持多厂商协议适配（OpenAI Chat/Responses、Anthropic Prompt Caching、Gemini 多模态与思维签名）、Append-Only JSONL 会话持久化、非破坏性上下文折叠压缩、视觉原图滑动窗口防 Token 爆炸；
+  - 支持 **Plan / Act / Goal（`/goal` 持续自主闭环）** 模式、分级工具审批与 **全放行（Full-Auto）** 模式、250 轮隐式保险丝 + 语义死循环拦截器、`read_flow_script` / `patch_flow_script` 精准补丁、离线视觉多图校验（`test_vision_offline`）与每轮自动快照一键回滚；
+  - 支持 **外置 Agent (MCP) ↔ 内置 Agent 双向协作桥接**（`run_builtin_agent` / `get_builtin_agent_session` / `respond_builtin_agent` 与「转交外置」`handoff_to_external_agent`）。
+- **项目级界面路由图谱（UI Graph Studio）**：
+  - 支持自动跟手录图 + 手动打点（`F6`/`F7`/`Shift+F6`）、`$back` 动态返回栈、伪三维星图可视化排布与持久化、高清悬停预览与点击热区坐标标注、跨分辨率自适应坐标映射、混淆矩阵离线冲突体检以及通用 `meo.ui.navigateGraph` 运行时导航引擎。
+- **人机并行项目知识库中心（Project Knowledge Center）**：
+  - 独立全屏 Markdown 双栏编辑与预览、BM25 精准检索、可信度分级、用户锁定防覆盖、截图证据粘贴，并与界面路由图、任务流、素材库双向关联。
+- **素材与用户数据中心（Assets & User-Data Isolation）**：
+  - 全屏按项目隔离管理图片素材与路线/地形等用户数据，实时追踪引用状态（使用中 / 仅知识库 / 未引用），删除引用素材时强拦截告警并支持一键清理孤立遗留图。
+- **AI 审查与实机自愈中心全面升级**：
+  - 支持「内置 Agent / 外置 MCP」双执行体一键切换，直连全面验收 / 极速修通 / 性能提速、历史失败运行一键复盘、脚本行级 Diff 审核与调试前基线一键回滚；
+  - 新增实机自愈僵尸会话（超 2 小时无运行中任务）自动回收机制与「清理历史」按钮；侧边外置协作抽屉瘦身并修复浏览器标题误识别。
+
+### 自动化引擎与可视化体验升级
+- **通用任务流原语大幅扩展**：新增网格商店批扫与购物车结算（`meo.ui.sweepGridShop`）、通用界面状态图导航（`meo.ui.navigateTo`）、多目标混合冷却/原位蹲守调度（`meo.nav.farmTargets`）、地形高程平坦全覆盖路线规划与 A* 寻路（`meo.nav.planCoverageRoute` / `buildTerrainGrid`）、键帽提示精准读取（`meo.vision.readKeyHint`）、下拉框选择（`meo.ui.selectDropdown`）与实时战斗规划/待命回执（`realtime-plan` / `realtime-standby`）。
+- **可视化策略配置与资源包分享体检**：新增可视化排序计划列表配置项（`plan_list`）、自动任务分级折叠与快捷配置弹窗、一条龙完整资源包（含自动任务树 / 知识库 / 界面图 / 素材 / 脱敏清理）打包导出及导入前环境体检（权限/OCR/宽高比/路径校验）。
+- **原生内核内存治理与界面打磨**：`winhelper` 与 `MeoVisionPro` 全路径缓存双预算（数量 + 字节）治理、零 LOH 复用缓冲、空闲自动释放与 `trim_memory`；左侧导航栏对齐并支持拖拽自定义排序，顶部栏精简去重；发布流水线自动拉取并严格校验 **PP-OCRv4 + PP-OCRv5** 权重，保证 GitHub Releases 与网盘安装包开箱 100% 满血。
+
+---
+
 ## [0.2.0] - 2026-12-14
 
 ### 新增能力

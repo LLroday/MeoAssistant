@@ -107,11 +107,21 @@ export default function EngineBackendsTab({ toast }) {
         </div>
         {notif && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div className="row gap-12" style={{ flexWrap: 'wrap' }}>
-              <label className="switch-inline"><input type="checkbox" checked={notif.enabled} onChange={(e) => setNotif({ ...notif, enabled: e.target.checked })} /> 启用全局通知</label>
-              <label className="switch-inline"><input type="checkbox" checked={notif.notify_on_error} onChange={(e) => setNotif({ ...notif, notify_on_error: e.target.checked })} /> 任务异常自动推送</label>
-              <label className="switch-inline"><input type="checkbox" checked={notif.notify_on_complete} onChange={(e) => setNotif({ ...notif, notify_on_complete: e.target.checked })} /> 任务完成推送</label>
-              <label className="switch-inline"><input type="checkbox" checked={notif.system_toast} onChange={(e) => setNotif({ ...notif, system_toast: e.target.checked })} /> Windows 桌面弹窗</label>
+            <div className="settings-toggle-grid">
+              {[
+                { key: 'enabled', label: '启用全局通知' },
+                { key: 'notify_on_error', label: '任务异常自动推送' },
+                { key: 'notify_on_complete', label: '任务完成推送' },
+                { key: 'system_toast', label: 'Windows 桌面弹窗' },
+              ].map((sw) => (
+                <label key={sw.key} className="settings-toggle-pill">
+                  <span className="meo-switch sm">
+                    <input type="checkbox" checked={Boolean(notif[sw.key])} onChange={(e) => setNotif({ ...notif, [sw.key]: e.target.checked })} />
+                    <span className="meo-switch-track" />
+                  </span>
+                  <span>{sw.label}</span>
+                </label>
+              ))}
             </div>
             <div className="grid-2 gap-8">
               <div className="field" style={{ marginBottom: 0 }}>

@@ -1,5 +1,6 @@
 'use strict';
 
+const { lintRealtimeCalls } = require('./realtime-lint');
 const { NODE_TYPES } = require('./nodes');
 const { text } = require('./util');
 const { compile, isExpr, exprSource, referencedOptions, referencedParams } = require('./expr');
@@ -201,21 +202,18 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
 
   // 3b4. GAP-59 Fail-Loud static linting for common createController config schema typos
   if (/\bmeo\s*\.\s*rt\s*\.\s*createController\s*\(/.test(cleaned)) {
-    const probesBlock = cleaned.match(/\bprobes\s*:\s*\[([\s\S]*?)\]/);
-    if (probesBlock && /\bfn\s*:/.test(probesBlock[1]) && !/\brun\s*:/.test(probesBlock[1])) {
-      issues.push(issue(
-        'error',
-        `${label}的 createController.probes 使用了无效属性「fn」（运行时会静默失效），请改为「run: async (state) => ...」`,
-        nodeId,
-      ));
-    }
-    const sensorsBlock = cleaned.match(/\bsensors\s*:\s*\[([\s\S]*?)\]/);
-    if (sensorsBlock && /\btype\s*:/.test(sensorsBlock[1]) && !/\bkind\s*:/.test(sensorsBlock[1])) {
-      issues.push(issue(
-        'warn',
-        `${label}的 createController.sensors 疑似将「kind」错写为「type」（如 kind: "hsv_ratio"），请核对改为 kind`,
-        nodeId,
-      ));
+    lintRealtimeCalls(code, (level, message) => {
+      issues.push(issue(level, `${label}的 createController.${message}`, nodeId));
+    });
+  }
+
+  // 3b4b. GAP-106 Fail-Loud static linting for meo.rt.runOnDemand standby watcher
+  if (/\bmeo\s*\.\s*rt\s*\.\s*runOnDemand\s*\(/.test(cleaned)) {
+    const missing = [];
+    if (!/\bshouldEngage\b/.test(cleaned)) missing.push('shouldEngage');
+    if (!/\bonEngage\b/.test(cleaned)) missing.push('onEngage');
+    if (missing.length) {
+      issues.push(issue('error', `${label}调用 meo.rt.runOnDemand 缺少必填回调：${missing.join(', ')}`, nodeId));
     }
   }
 
@@ -229,10 +227,25 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
         nodeId,
       ));
     }
-    if (/\bmeo\s*\.\s*nav\s*\.\s*followBeacon\s*\(/.test(cleaned) && !/\bpxPerDeg\s*:/.test(cleaned) && !/\bautoCalibrateYaw\s*:/.test(cleaned) && !/\bheadingEstimator\s*:/.test(cleaned)) {
+    const sp = code.match(/\bsteeringPolicy\s*:\s*['"`]([^'"`]+)['"`]/);
+    if (sp && !['default', 'align_first'].includes(sp[1])) {
+      issues.push(issue(
+        'error',
+        `${label}的 steeringPolicy: "${sp[1]}" 无效，只能是 "default" 或 "align_first"（先对齐屏幕中轴再前进，并自动启用 IBVS 在线屏幕增益标定）`,
+        nodeId,
+      ));
+    }
+    if (
+      /\bmeo\s*\.\s*nav\s*\.\s*followBeacon\s*\(/.test(cleaned)
+      && !/\bpxPerDeg\s*:/.test(cleaned)
+      && !/\bautoCalibrateYaw\s*:/.test(cleaned)
+      && !/\bautoCalibrateScreenGain\s*:/.test(cleaned)
+      && !(sp && sp[1] === 'align_first')
+      && !/\bheadingEstimator\s*:/.test(cleaned)
+    ) {
       issues.push(issue(
         'warn',
-        `${label}调用 meo.nav.followBeacon 未配置 autoCalibrateYaw 或 pxPerDeg（默认 6.5 px/°），不同用户的鼠标灵敏度会导致 90°/180°/360° 转向失真；强烈建议开启 autoCalibrateYaw: true 实现零配置自动标定并持久化`,
+        `${label}调用 meo.nav.followBeacon 未配置 autoCalibrateYaw、autoCalibrateScreenGain / steeringPolicy:"align_first" 或 pxPerDeg（默认 6.5 px/°），不同用户的鼠标灵敏度会导致转向失真；建议按场景开启 autoCalibrateYaw: true 或 steeringPolicy: "align_first"`,
         nodeId,
       ));
     }
@@ -443,10 +456,10 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
     const inline = /\bmeo\s*\.\s*ui\s*\.\s*sweepGridShop\s*\(\s*\{/.test(cleaned);
     const lvl = inline ? 'error' : 'warn';
     const hasKey = (name) => new RegExp(`\\b${name}\\s*[:,}(\\]]`).test(code);
-    if (!hasKey('inspectCell')) {
+    if (!hasKey('inspectCell') && !hasKey('inspectPage')) {
       issues.push(issue(
         lvl,
-        `${label}调用 meo.ui.sweepGridShop 必须提供 inspectCell(cellCtx) 回调（返回 { status: "available"|"sold_out"|"locked"|"empty"|"skip", key?, label?, price? }），否则无法判定每个网格单元状态`,
+        `${label}调用 meo.ui.sweepGridShop 必须提供 inspectCell(cellCtx) 或 inspectPage(cells, ctx) 回调（返回 { status: "available"|"sold_out"|"locked"|"empty"|"skip", key?, label?, price? }），否则无法判定每个网格单元状态`,
         nodeId,
       ));
     }
@@ -474,17 +487,51 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
         ));
       }
     }
-    if (!hasKey('purchaseCell')) {
+    if (!hasKey('purchaseCell') && !hasKey('selectCell')) {
       issues.push(issue(
         'warn',
-        `${label}调用 meo.ui.sweepGridShop 未提供 purchaseCell（函数或声明式 { clickOffset?, maxButton?, confirmButton?, dismissPoint? }），只有在 meo.dryRun 为真时才能运行，否则会 Fail-Loud 报错`,
+        `${label}调用 meo.ui.sweepGridShop 未提供 purchaseCell 或 selectCell（函数或声明式 { clickOffset?, maxButton?, confirmButton?, dismissPoint? }），只有在 meo.dryRun 为真时才能运行，否则会 Fail-Loud 报错`,
         nodeId,
       ));
     }
-    if (/\bverifyAfterPurchase\s*:/.test(code) && !/\b(status|sold_out)\b/.test(code)) {
+    if (hasKey('selectCell') && !hasKey('checkout')) {
+      issues.push(issue(
+        'warn',
+        `${label}调用 meo.ui.sweepGridShop 使用了 selectCell 但未提供 checkout，将以即时逐件模式运行；如需批量加购后统一结账请传入 checkout`,
+        nodeId,
+      ));
+    }
+    if (/\bverifyAfterPurchase\s*:/.test(code) && !hasKey('checkout') && !/\b(status|sold_out)\b/.test(code)) {
       issues.push(issue(
         'warn',
         `${label}启用了 verifyAfterPurchase 但 inspectCell 未见返回 status/sold_out 差异，购买后复检可能永远判定为未生效`,
+        nodeId,
+      ));
+    }
+  }
+
+  // 3f2. GAP-110 selectDropdown Fail-Loud static linting
+  if (/\bmeo\s*\.\s*ui\s*\.\s*selectDropdown\s*\(/.test(cleaned)) {
+    const inline = /\bmeo\s*\.\s*ui\s*\.\s*selectDropdown\s*\(\s*\{/.test(cleaned);
+    const hasKey = (k) => new RegExp(`\\b${k}\\s*(?::|,|\\})`).test(code);
+    if (inline && !hasKey('trigger')) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.ui.selectDropdown 缺少必填参数 trigger（下拉触发点 { x, y } 或 async 回调）`,
+        nodeId,
+      ));
+    }
+    if (inline && !hasKey('targetText') && !hasKey('targetIndex')) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.ui.selectDropdown 必须提供 targetText 或 targetIndex 至少一项`,
+        nodeId,
+      ));
+    }
+    if (inline && !hasKey('menuRegion') && !hasKey('optionPositions')) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.ui.selectDropdown 必须提供 menuRegion 或 optionPositions`,
         nodeId,
       ));
     }
@@ -559,10 +606,40 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
         nodeId,
       ));
     }
+    if (/\bprobeMode\s*:\s*['"`]([^'"`]+)['"`]/.test(code)) {
+      const pm = code.match(/\bprobeMode\s*:\s*['"`]([^'"`]+)['"`]/)[1].trim().toLowerCase();
+      if (!['eager', 'lazy', 'per_region'].includes(pm)) {
+        issues.push(issue(
+          'error',
+          `${label}调用 meo.pipeline.runTargetFarm 的 probeMode: "${pm}" 无效，仅支持 "eager" / "lazy" / "per_region"`,
+          nodeId,
+        ));
+      }
+    }
     if (!/\b(maxWaitCooldownSec|maxTotalRuns)\b/.test(code)) {
       issues.push(issue(
         'warn',
         `${label}调用 meo.pipeline.runTargetFarm 未显式配置 maxWaitCooldownSec / maxTotalRuns，建议至少给出冷却等待上限与全局执行次数上限以防长时间空等或失控`,
+        nodeId,
+      ));
+    }
+  }
+
+  // 3h2. GAP-113 focusMapCoord Fail-Loud static linting
+  if (/\bmeo\s*\.\s*nav\s*\.\s*focusMapCoord\s*\(/.test(cleaned)) {
+    const inline = /\bmeo\s*\.\s*nav\s*\.\s*focusMapCoord\s*\(\s*\{/.test(cleaned);
+    const hasKey = (k) => new RegExp(`\\b${k}\\s*(?::|,|\\})`).test(code);
+    if (inline && !hasKey('target')) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.nav.focusMapCoord 缺少必填参数 target（{ x, y } 世界坐标）`,
+        nodeId,
+      ));
+    }
+    if (inline && !hasKey('mapKey') && !hasKey('dataPath')) {
+      issues.push(issue(
+        'error',
+        `${label}调用 meo.nav.focusMapCoord 必须提供 mapKey 或 dataPath（用于配准的大地图底图）`,
         nodeId,
       ));
     }
@@ -580,13 +657,13 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
         nodeId,
       ));
     }
-    if (!hasKey('screens')) {
+    if (!hasKey('screens') && !hasKey('graph')) {
       issues.push(issue(
         lvl,
-        `${label}调用 meo.ui.navigateTo 必须提供 screens 有向图：{ [screenId]: { detect(ctx), transitions?: { [nextId]: async (ctx) => void }, back?, backTo?, settleSec? } }`,
+        `${label}调用 meo.ui.navigateTo 必须提供 screens（有向图：{ [screenId]: { detect(ctx), transitions?, back?, backTo?, settleSec? } }）或 graph（项目界面路由图 id / 图谱对象）`,
         nodeId,
       ));
-    } else if (inline && !hasKey('detect') && !hasKey('detectCurrent')) {
+    } else if (inline && hasKey('screens') && !hasKey('graph') && !hasKey('detect') && !hasKey('detectCurrent')) {
       issues.push(issue(
         'error',
         `${label}调用 meo.ui.navigateTo 的 screens 里没有任何 detect(ctx) 判定回调，也没有顶层统一单帧分类器 detectCurrent(ctx)，无法识别当前界面`,
@@ -645,7 +722,7 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
         nodeId,
       ));
     }
-    if (inline && !/\b(isLoading|transitionTimeoutSec)\b/.test(code)) {
+    if (inline && !hasKey('graph') && !/\b(isLoading|transitionTimeoutSec)\b/.test(code)) {
       issues.push(issue(
         'warn',
         `${label}调用 meo.ui.navigateTo 未声明 isLoading 或 transitionTimeoutSec：2~4s 过场黑屏/渐变动画期间容易把“正在加载”误判为“点击被吞”，建议传入 isLoading 判定或显式放大过场等待时间`,

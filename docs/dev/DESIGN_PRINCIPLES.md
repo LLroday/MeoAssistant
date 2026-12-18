@@ -349,3 +349,47 @@
    - 引擎内所有冷却等待、重试退避与轮询节拍一律调用 `sdkSleep(sdk, sec)`（优先 `sdk.sleep`），严禁裸用 `setTimeout` 屏蔽暂停/停止；
    - `executor.runtime.variables`（`ctx.vars`）在父流程与 `runSubflow` 间共享是既有契约，凡在循环中多次调用同一子流程并读取其写入的变量（如 `stop_reason` / `efficacy_rate`），每次调用前**必须**显式重置这些变量，杜绝上次结果串味到本次判定。
 
+---
+
+## 十八、实时控制的动作派发、效果确认与可恢复条件排轴（2026-12 GAP-105 架构复盘沉淀）
+
+> **根因复盘**：一次输入要回答三个独立问题——设备是否仍在派发、应用是否已响应、策略是否可以推进。若用「当前轨道上的规则」同时代表三者，延迟响应就会占住空闲轨道，下一次抢占也可能抹掉已经完成的输入证据。若再把目标帧率当作实际采样间隔，把不可操作时间计入条件超时，正常掉帧和过场就会被连续判为失败，诱发重复输入或提前中止。
+
+**四条实时控制架构原则**：
+
+1. **按输入占有轨道，按尝试归属证据（Input Ownership & Attempt Identity）**：
+   - 仲裁通过时分配单调递增的 `attemptId`，分别记录请求、首个真实输入、最后一步完成和终态时刻。前置等待不能提前记作输入，尚未发生的时刻保留 `null`。
+   - 播完并释放所持键鼠后立即归还轨道。高优抢占和窗口遮挡只中断未播完的序列。后续轨道即使再次执行同一规则，已完成派发的尝试仍按自己的基线和验证窗口结算。
+2. **用实际采样间隔约束证据新鲜度（Sampling Jitter & Freshness）**：
+   - 回执、验证边界与超时统一使用同一帧时钟。目标 50Hz 降到约 12Hz 时，相邻样本可能相隔 85ms。单点到期或窗口收尾时应允许首个新鲜样本参与判定，超过陈旧阈值则拒认，遮挡画面不得进入证据链。
+   - 瞬态效果用 `any` 捕捉首次命中，持续条件用 `hold` 检查每个有效样本直至尾帧。逐次回执与累计有效率共用一次判定，单次尝试至多贡献一个样本，中断和退出取消单独归因。
+3. **条件排轴只约束计划成员，恢复必须重新观察（Recoverable Scheduling）**：
+   - 计划只选择当前允许参与仲裁的规则，优先级、冷却、并行轨道和键鼠释放仍由既有调度器统一处理。每一步须以本次尝试的效果确认推进，禁止用历史命中次数或其他轨道的成功替代。
+   - 条件等待、输入派发和效果验证各有时间边界。不可操作时冻结条件计时，显式让渡后提供恢复条件或自动重入。重试预算按步骤重置，每次重新获取基线，失败原因、等待时长与恢复进度对规则和 HUD 同时可见。
+4. **退出先保障设备安全，再隔离回执异常（Cleanup & Cancellation）**：
+   - 退出时保证松键、隐藏 HUD 与清除叠层都得到执行机会。每条未决回执独立结算，单个回调失败不能阻断其他清理，协作中止信号必须透传。
+   - 用可控时钟回放低帧率、长停顿、抢占、遮挡和跨周期恢复，联合核对输入顺序、回执时间线与有效率分母。离线测试只能验证调度契约，实际信号的因果可靠性仍须通过实机 A/B 评估。
+
+---
+
+## 十九、长驻原生守护进程内存预算、零 LOH 热路径与按需空闲释放铁律（2026-12 GAP-107 复盘沉淀）
+
+> **根因复盘**：桌面端空闲 `0% CPU` 时实测总内存高达 `1,563 MB`，其中 `winhelper.exe` 单进程工作集达 `1,308 MB`（私有提交 `1,798 MB` = **`1,166 MB` .NET 大对象堆 LOH + `624 MB` 非托管 GDI+ Bitmap**，而普通小对象堆仅 `0.39 MB`）；`meo-vision-pro` 空闲常驻 `146 MB`（私有提交 `222 MB`）。逐行排查定位出四类系统性反模式：① 截图与地图/FFT 缓存仅按“条数”限流（`64 帧双份` / `8 份 2D-FFT` / `16 张全图`），在 1080p–4K 下轻松常驻 1–4 GB；② `runner.js` 多处截屏后漏调 `release_capture`，且 `meo.scan` 与中断监视器默认 `ephemeral: false` 不断往截图环灌入孤儿全屏图；③ .NET Framework 4.x 的 LOH（≥85 KB 数组）**默认永不压缩**，而 `HsvBlobsData`、`RoiDiffData`、`GuidePathData`、`ReadPixel`、`DetectGameViewport` 与 `visionpro` 的 `DecodeShmMat` 在 10–60Hz 热路径上每帧分配数 MB LOH 临时数组，把 LOH 挖成“瑞士奶酪”且诱发 GC 停顿；④ 长驻守护进程完全没有空闲 `trim_memory` 与重型推理进程空闲自动退出机制。
+
+**五条不可违背的原生内存与资源生命周期铁律**：
+
+1. **所有重型图像/张量/FFT 缓存一律实行「条数 + 总字节」双上限（Never Count-Only Caps）**：
+   - 凡缓存未压缩像素（`Bitmap` / `BGRA byte[]` / `OpenCV Mat`）或频域矩阵（`double[]` FFT）的容器，**严禁只限制条数**（如 `Count > 64`）；必须同步维护总字节账本与硬预算（参考基线：`Captures ≤ 12 帧且 ≤ 128 MB`、`SourceImageCache ≤ 6 且 ≤ 128 MB`、`SourceFftCache ≤ 2 且 ≤ 256 MB`、`TemplateCache ≤ 64 且 ≤ 64 MB`），仅保底保留最小业务工作集（如双帧对比保留 2 帧、源图保留 1 张）。
+   - **单次瞬态消费默认 `ephemeral: true` + `finally` 必释放**：凡不向上游返回 `captureId` 的检测通道（`meo.scan`、中断监视器、子会话/CDP 临时扫描、`captureScreenshot` 编码预览），必须默认 `ephemeral: true` 或在 `finally` 中立即 `release_capture`；单次运行（`runner`）持有的最近截屏滚动窗口不超过 4 帧，任务结束在落盘报错现场图后必须全部释放。
+2. **高频热路径零 LOH 分配红线（Zero Per-Frame LOH Churn）**：
+   - .NET 4.x 下任意 `≥ 85,000` 字节的数组都会直接落入**永不自动压缩的 LOH**；凡运行在 10–60Hz 视觉/导航/共享内存通道的原生函数（`HsvBlobsData`、`RoiDiffData`、`GuidePathData`、`DecodeShmMat` 等），**严禁每帧 `new` 大尺寸 `byte[]`/`int[]`/`float[]`**，必须使用锁保护的可扩容复用草稿缓冲（仅在容量不足时扩容，每次 `Array.Clear` 实际使用段）。
+   - 局部采样/单点读像素/逐行 LUT 变换（`ReadPixel`、`DetectGameViewport`、`ApplyHdrToSdrLut`）**严禁为了读几个像素而整屏拷贝 8–15 MB 到托管数组**；必须走 1×1 `LockBits`、锁行指针直读或单行 Gen0 缓冲。
+3. **非托管句柄与采集缓冲成对闭环（Paired Native Disposal）**：
+   - 所有 `Bitmap`、`OpenCV Mat`（特别注意 `new Mat(canvas, roi)` 这类临时 ROI 视图也必须包 `using`）、`MemoryMappedFile`、D3D11 COM 纹理与音频环形缓冲，必须有明确的 `Dispose()` 与置空路径；停止采集（如 `audio_stop`）须同步释放 `_audioRing` 等附属缓冲，防止隐性残留。
+4. **长驻原生守护进程必配空闲回收与 LOH 压缩闭环（Idle Trim & LOH Compaction）**：
+   - 因全局热键等需求长驻后台的 `winhelper.exe` 等原生进程，必须提供只读诊断 `memory_stats` 与无损回收 `trim_memory` RPC：在所有任务结束进入空闲（如 2.5s 防抖）以及无流运行的被动空闲期（如 60s）自动清空过期截图、派生 FFT 缓存、空闲 DXGI/FastDIB/SHM 设备与热路径草稿缓冲，并执行 `GCSettings.LargeObjectHeapCompactionMode = CompactOnce` + `GC.Collect` + `SetProcessWorkingSetSize(-1, -1)` 归还物理内存。
+   - **禁止在高频活跃帧内同步调用 `GC.Collect`**，回收只发生在空闲窗口，确保热路径零卡顿抖动。
+5. **重型推理伴生进程空闲自动退出，且不得扭曲健康度或被轮询误唤醒（Idle Auto-Release Without False Degradation）**：
+   - `meo-vision-pro`（.NET 8 + OpenCV + ONNX Runtime）等常驻百兆级推理进程，默认在连续空闲超时（默认 3 分钟，`MEO_VISIONPRO_IDLE_MS` 可调）后自动退出释放至 **0 MB**；
+   - 空闲退出期间须保留经二进制 `mtime` 与磁盘模型文件核验的能力快照：**状态查询与 `/api/health` 轮询绝不可误唤醒进程，也绝不可误报 `degraded`**（如实披露 `pro_running: false, pro_idle_released: true, effective_backend: "pro"`），待下次真实推理时自动冷拉起（~200ms）并透明恢复已注册的离线源图键。
+   - 以上约束已固化为 [tests/memory-lifecycle.test.mjs](../../tests/memory-lifecycle.test.mjs) 中的**静态源码反模式守门 + 实机内存压测回归门禁**，接入全量 `npm test`。

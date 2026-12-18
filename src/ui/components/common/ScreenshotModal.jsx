@@ -112,6 +112,7 @@ export default function ScreenshotModal({
         x: Math.round(r.x), y: Math.round(r.y),
         w: Math.round(r.w), h: Math.round(r.h),
         name: assetName.trim() || undefined,
+        project: flow?.project || undefined,
       });
       toast?.(`素材已保存：${res.asset.name}`, 'success');
       onSaved?.(res.asset.name, { rect: r, shot });

@@ -42,11 +42,16 @@ jobs:
       - name: Build native helpers (self-contained VisionPro), MCP bundle, and UI
         run: npm run build:all
 
+      - name: Fetch pinned ONNX PP-OCRv4 & PP-OCRv5 weights (full-power bundle)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm run fetch:ocr-models
+
       - name: Run automated test suite
         run: npm test
 
-      - name: Verify release package prerequisites
-        run: npm run dist:verify
+      - name: Verify release package prerequisites (strict full-power OCR)
+        run: node scripts/verify-package.mjs --strict-ocr
 
       - name: Package Windows NSIS & Portable installers (with latest.yml & .blockmap)
         run: npx electron-builder --win nsis portable --publish never

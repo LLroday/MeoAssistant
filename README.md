@@ -5,15 +5,15 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](https://github.com/LLroday/MeoAssistant/releases)
 [![Sponsor](https://img.shields.io/badge/爱发电-自愿赞助-946ce6.svg)](https://afdian.com/a/Meooo)
 
-**免费开源的 Windows 通用可视化桌面与游戏自动化引擎 · 蓝图/代码双引擎 · 本地视觉/OCR · AI MCP 协作工作台**
+**免费开源的 Windows 通用可视化桌面与游戏自动化引擎 · 蓝图/代码双引擎 · 内置 AI Agent 工作台 · 界面路由图谱 · 本地满血视觉/OCR**
 
-妙妙助手面向所有桌面与游戏自动化场景设计：你可以直接通过内置 **MCP 协议** 让常用 AI Agent（Antigravity / Cursor / Claude / Codex 等）帮你探索画面并一键生成/调试任务流，也可以用 UE 风格的**可视化蓝图画布**与 **MeoScript 代码模式**精细编排自动化流程。
+妙妙助手面向所有桌面与游戏自动化场景设计：既可以在应用内**直接配置大模型 API 使用内置 Agent 独立工作台**（看图、查知识库、写脚本、盯屏排错与一键回滚），也可以通过内置 **MCP 协议** 与外部 AI 客户端（Antigravity / Cursor / Claude / Codex 等）双向协作，同时提供 UE 风格的**可视化蓝图画布**与 **MeoScript 代码模式**。
 
 ---
 
 ## 一、普通用户：下载与快速上手（无需编程环境）
 
-> **普通用户无需克隆本仓库，也无需安装 Node.js 或 .NET！**
+> **普通用户无需克隆本仓库，也无需安装 Node.js 或 .NET！安装包已自带全套运行环境、OpenCV / DirectML 视觉引擎以及 PP-OCRv4（高速）+ PP-OCRv5（高精度）离线模型，开箱即满血。**
 
 1. **下载安装包**  
    前往 **[GitHub Releases](https://github.com/LLroday/MeoAssistant/releases)** 下载最新版本：
@@ -40,8 +40,14 @@
 - **高性能本地视觉与三档按需 OCR**：
   - 内置原生 C# `winhelper`（DXGI / BitBlt / 像素色比 / 拟人化防检测轨迹 / OS 级全局热键 `F9`/`F10`）与自包含 `MeoVisionPro`（OpenCV 4.10 + ONNX Runtime DirectML，固定尺寸 YOLO 默认优先 GPU 加速、常规找图与 OCR 走零拷贝共享内存 SHM）。
   - 支持**三档按需 OCR 路由**：默认 `fast`（本地 PP-OCRv4 mobile 批处理，小框 ~29ms）、复杂小字/艺术字按需 `accurate`（本地 PP-OCRv5 server）、极端语义场景与 Agent 低耗探针按需 `vlm`（OpenAI 兼容本地 Ollama/LM Studio 或云端多模态端点），并通过 `/api/health` 与 `get_ocr_status` 透明汇报满血度与缺失依赖，杜绝静默降级。
-- **原生 AI & MCP 协作生态**：内置完整 MCP 工具链（`build_flow`、`apply_ops`、`validate_flow`、实机看图调试、素材快速收集台与 AI 运行监督看门狗）。
-- **开箱即用与自动更新**：内置差量自动更新与自定义国内加速镜像配置，后续小版本升级只需下载几 MB。
+- **内置妙妙 Agent 独立工作台 + 外置 MCP 双向生态**：
+  - 内置独立 Agent 工作室（支持 47 家主流云厂商与本地 Ollama/LM Studio、多模型与推理档位、Plan / Act / `/goal` 自主闭环、全放行与分级审批、看图与离线视觉校验、每轮快照一键回滚）；
+  - 同时支持外置 IDE/CLI Agent 通过 MCP 接入与双向派发任务，并配备 **AI 审查与实机自愈中心**（四维实机盯屏、失败复盘、行级 Diff 审核与基线回滚）。
+- **界面路由图谱、项目知识库与一键分享包**：
+  - **界面路由图谱（UI Graph Studio）**：自动跟手录图 + 手动打点、`$back` 动态返回栈、星图可视化排布、跨分辨率适配与混淆矩阵体检；
+  - **项目知识库与素材隔离中心**：人机并行 Markdown 知识库（BM25 精准检索、锁定防覆盖）与按项目隔离的素材/路线数据引用保护；
+  - **一条龙资源包打包与环境体检**：一键打包自动任务树、知识库、界面图与素材分享给其他用户，导入前自动体检管理员权限、OCR 满血度与分辨率兼容性。
+- **开箱即用与自动更新**：安装包自带满血本地视觉与 PP-OCRv4/v5 离线模型，内置差量自动更新与自定义国内加速镜像配置，后续小版本升级只需下载几 MB。
 
 ---
 
@@ -53,8 +59,8 @@
   大多数 3D 游戏以管理员权限启动，受 Windows UIPI 隔离限制，普通权限软件无法向其发送输入。请在系统托盘右键或 **「设置 → 更新与关于」** 点击 **「以管理员身份重启」**。
 - **国内检查/下载更新比较慢怎么办？**  
   在 **「设置 → 更新与关于」** 中可填写自定义的更新镜像源地址（如 Cloudflare Worker / 反向代理镜像），保存后即可加速更新。
-- **如何启用高精度本地 ONNX OCR（PP-OCRv4 / PP-OCRv5）？**  
-  默认未放模型时会自动回退到 Windows 内置 WinRT OCR。将 RapidOCR / PaddleOCR 导出的 `ch_PP-OCRv4_det_infer.onnx`、`ch_PP-OCRv4_rec_infer.onnx`、`ppocr_keys_v1.txt` 放入 `native/ocr-models/` 即自动激活 `fast` 档；将 PP-OCRv5 权重与字典放入 `native/ocr-models/accurate/` 即自动激活 `accurate` 高精度档（无需重启，可通过 `get_ocr_status` 查看 `readiness` 状态）。
+- **安装包自带本地高精度 ONNX OCR 模型吗？**  
+  **是的（自 v0.3.0 起）**：GitHub Releases 与网盘发布的标准安装版/便携版均已完整内置 `PP-OCRv4 (fast)` 与 `PP-OCRv5 (accurate)` 离线模型权重，开箱即满血。如果你是源码开发者 `git clone` 构建，运行一次 `npm run fetch:ocr-models` 即可自动拉取并校验 SHA-256。
 - **我的任务流和配置保存在哪里？**  
   安装版的数据独立保存在 `%APPDATA%\妙妙助手\data`（可在软件顶部菜单 **「文件 → 打开数据目录」** 一键直达），卸载或更新软件均不会丢失个人数据。
 
@@ -71,8 +77,9 @@
 git clone https://github.com/LLroday/MeoAssistant.git
 cd MeoAssistant
 npm install
-npm run build:all   # 编译原生助手、自包含 VisionPro、独立 MCP 与前端 UI
-npm run dev         # 启动 Vite HMR + Electron 全栈热重载开发模式
+npm run build:all        # 编译原生助手、自包含 VisionPro、独立 MCP 与前端 UI
+npm run fetch:ocr-models # 拉取并校验 PP-OCRv4 + PP-OCRv5 本地满血 OCR 模型
+npm run dev              # 启动 Vite HMR + Electron 全栈热重载开发模式
 ```
 
 常用开发命令（Windows 快捷批处理脚本统一收纳在 `scripts/win/` 下）：

@@ -75,6 +75,7 @@ function registerAutoTaskRoutes(router) {
         source: 'manual',
         dryRun: Boolean(body?.dry_run),
         executionMode: validReqMode,
+        ignoreCheckpoint: Boolean(body?.ignore_checkpoint || body?.ignoreCheckpoint),
       });
     } catch (e) {
       sendError(ctx.res, 400, e.message || String(e));
@@ -88,6 +89,14 @@ function registerAutoTaskRoutes(router) {
     }
     promise.catch(() => {});
     sendJson(ctx.res, 200, { ok: true, started: true, execution_mode: effMode, ...autoTaskManager.getSnapshot() });
+  });
+
+  router.add('POST', /^\/api\/auto-tasks\/([^/]+)\/reset-checkpoint$/, async (ctx, match) => {
+    const { autoTaskManager } = ctx.services;
+    const id = decodeURIComponent(match[1]);
+    const task = autoTaskManager.resetCheckpoint(id);
+    if (!task) { sendError(ctx.res, 404, '自动任务不存在'); return; }
+    sendJson(ctx.res, 200, { ok: true, task, ...autoTaskManager.getSnapshot() });
   });
 
   router.add('POST', /^\/api\/auto-tasks\/([^/]+)\/stop$/, async (ctx, match) => {

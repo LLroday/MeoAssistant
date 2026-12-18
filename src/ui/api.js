@@ -28,14 +28,16 @@ async function request(path, options = {}) {
   const res = await fetch(path, opts);
   if (!res.ok) {
     let detail = '';
+    let data = null;
     try {
-      const data = await res.json();
-      detail = data.detail || data.message || JSON.stringify(data);
+      data = await res.json();
+      detail = data.detail || data.error || data.message || JSON.stringify(data);
     } catch {
       detail = await res.text().catch(() => '');
     }
     const err = new Error(detail || `请求失败 (${res.status})`);
     err.status = res.status;
+    if (data && typeof data === 'object') err.data = data;
     throw err;
   }
   if (res.status === 204) return null;
@@ -56,6 +58,11 @@ function fileToBase64(file) {
 }
 
 export const api = {
+  authUrl: (url) => {
+    const s = String(url || '').trim();
+    if (!s) return '';
+    return s.startsWith('/api/') ? appendAuthQuery(s) : s;
+  },
   health: () => request('/api/health'),
   visionStatus: () => request('/api/vision/status'),
   ocrStatus: (force = false) => request(`/api/ocr/status${force ? '?force=1' : ''}`),
@@ -118,6 +125,7 @@ export const api = {
   // Portable Flow Bundles
   exportBundle: (payload) => request('/api/bundles/export', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
   importBundle: (payload) => request('/api/bundles/import', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  envCheckBundle: (payload) => request('/api/bundles/env-check', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
 
   // Scheduled auto-repeat tasks (legacy one-shot scheduler)
   schedules: () => request('/api/schedules'),
@@ -133,6 +141,7 @@ export const api = {
   deleteAutoTask: (id) => request(`/api/auto-tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   duplicateAutoTask: (id, name = '') => request(`/api/auto-tasks/${encodeURIComponent(id)}/duplicate`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ name }) }),
   runAutoTask: (id, payload = {}) => request(`/api/auto-tasks/${encodeURIComponent(id)}/run`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  resetAutoTaskCheckpoint: (id) => request(`/api/auto-tasks/${encodeURIComponent(id)}/reset-checkpoint`, { method: 'POST' }),
   stopAutoTask: (id) => request(`/api/auto-tasks/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   stopAllAutoTasks: () => request('/api/auto-tasks/stop-all', { method: 'POST' }),
   exportAutoTask: (id) => request(`/api/auto-tasks/${encodeURIComponent(id)}/export`),
@@ -147,17 +156,57 @@ export const api = {
     const q = new URLSearchParams();
     if (params.flow_id) q.set('flow_id', params.flow_id);
     if (params.run_id) q.set('run_id', params.run_id);
+    if (params.project) q.set('project', params.project);
+    if (params.status) q.set('status', params.status);
     const qs = q.toString();
     return request(`/api/reviews${qs ? `?${qs}` : ''}`);
   },
   review: (id) => request(`/api/reviews/${encodeURIComponent(id)}`),
+  reviewDiff: (id) => request(`/api/reviews/${encodeURIComponent(id)}/diff`),
   requestReview: (payload) => request('/api/reviews', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
   submitReview: (id, payload) => request(`/api/reviews/${encodeURIComponent(id)}/submit`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
   applyReview: (id) => request(`/api/reviews/${encodeURIComponent(id)}/apply`, { method: 'POST' }),
   rejectReview: (id) => request(`/api/reviews/${encodeURIComponent(id)}/reject`, { method: 'POST' }),
+  cancelReview: (id, reason = '') => request(`/api/reviews/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ reason }) }),
+  deleteReview: (id) => request(`/api/reviews/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  cleanupReviews: (keepActive = true) => request('/api/reviews/cleanup', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ keep_active: keepActive }) }),
   saveFlowSpec: (id, spec) => request(`/api/flows/${encodeURIComponent(id)}/spec`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ spec }) }),
-  projectKnowledge: (projectId) => request(`/api/projects/${encodeURIComponent(projectId)}/knowledge`),
-  upsertProjectKnowledge: (projectId, item) => request(`/api/projects/${encodeURIComponent(projectId)}/knowledge`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(item) }),
+  projectKnowledge: (projectId, params = {}) => {
+    const q = new URLSearchParams();
+    if (params.q) q.set('q', params.q);
+    if (params.query) q.set('query', params.query);
+    if (params.category) q.set('category', params.category);
+    if (params.verification) q.set('verification', params.verification);
+    if (params.tag) q.set('tag', params.tag);
+    if (params.linked_screen) q.set('linked_screen', params.linked_screen);
+    if (params.linked_flow) q.set('linked_flow', params.linked_flow);
+    if (params.linked_asset) q.set('linked_asset', params.linked_asset);
+    if (params.linked_config) q.set('linked_config', params.linked_config);
+    if (params.locked !== undefined && params.locked !== '') q.set('locked', String(params.locked));
+    if (params.has_proposals) q.set('has_proposals', '1');
+    if (params.only_issues) q.set('only_issues', '1');
+    if (params.summary_only) q.set('summary_only', '1');
+    if (params.top_k) q.set('top_k', String(params.top_k));
+    const qs = q.toString();
+    return request(`/api/projects/${encodeURIComponent(projectId)}/knowledge${qs ? `?${qs}` : ''}`);
+  },
+  projectKnowledgeItem: (projectId, itemId) => request(`/api/projects/${encodeURIComponent(projectId)}/knowledge/${encodeURIComponent(itemId)}`),
+  projectKnowledgeResources: (projectId) => request(`/api/projects/${encodeURIComponent(projectId)}/knowledge/resources`),
+  projectKnowledgeConfigPreview: (projectId, name) => request(`/api/projects/${encodeURIComponent(projectId)}/knowledge/config-preview?name=${encodeURIComponent(name)}`),
+  upsertProjectKnowledge: (projectId, item) => request(`/api/projects/${encodeURIComponent(projectId)}/knowledge`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ actor: 'user', ...(item || {}) }) }),
+  resolveKnowledgeProposal: (projectId, itemId, proposalId, action = 'accept') => request(`/api/projects/${encodeURIComponent(projectId)}/knowledge/${encodeURIComponent(itemId)}/proposals/${encodeURIComponent(proposalId)}`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ action }) }),
+  uploadKnowledgeMedia: async (projectId, fileOrBase64, caption = '') => {
+    const isFile = typeof File !== 'undefined' && fileOrBase64 instanceof Blob;
+    const data = isFile ? await fileToBase64(fileOrBase64) : String(fileOrBase64 || '');
+    const name = isFile ? (fileOrBase64.name || `paste_${Date.now()}.png`) : `capture_${Date.now()}.png`;
+    return request(`/api/projects/${encodeURIComponent(projectId)}/knowledge/media`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ name, data, caption }),
+    });
+  },
+  exportKnowledgeMarkdown: (projectId) => request(`/api/projects/${encodeURIComponent(projectId)}/knowledge/export/markdown`),
+  importKnowledgeMarkdown: (projectId, payload) => request(`/api/projects/${encodeURIComponent(projectId)}/knowledge/import/markdown`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
 
   // Multimodal Demo Recorder & Baseline Benchmarks (GAP-52/56/57/58)
   demoStatus: () => request('/api/demos/status'),
@@ -177,34 +226,75 @@ export const api = {
   liveDebugSessions: (flowId = '') => request(`/api/live-debug/sessions${flowId ? `?flow_id=${encodeURIComponent(flowId)}` : ''}`),
   startLiveDebug: (payload) => request('/api/live-debug/sessions', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
   stopLiveDebug: (id) => request(`/api/live-debug/sessions/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
+  rollbackLiveDebug: (id) => request(`/api/live-debug/sessions/${encodeURIComponent(id)}/rollback`, { method: 'POST' }),
   deleteLiveDebug: (id) => request(`/api/live-debug/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  cleanupLiveDebug: (keepActive = true) => request('/api/live-debug/sessions/cleanup', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ keep_active: keepActive }) }),
+  takeoverLiveDebugInAgent: (id, payload = {}) => request(`/api/live-debug/sessions/${encodeURIComponent(id)}/takeover`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
   supervisorConfig: () => request('/api/supervisor/config'),
   saveSupervisorConfig: (payload) => request('/api/supervisor/config', { method: 'PUT', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  takeoverReviewInAgent: (id, payload = {}) => request(`/api/reviews/${encodeURIComponent(id)}/takeover`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
 
   // Capture, OCR & Assets
   capture: (payload) => request('/api/capture', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
   captureDesktop: (payload = {}) => request('/api/capture/desktop', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
   captureFocused: (payload = {}) => request('/api/capture/focused', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
   ocrCapture: (payload) => request('/api/capture/ocr', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
-  assets: () => request('/api/assets'),
-  uploadAsset: async (file, name = '') => {
+  assets: (params = {}) => {
+    const q = new URLSearchParams();
+    if (params.project) q.set('project', params.project);
+    if (params.usage) q.set('usage', params.usage);
+    if (params.q) q.set('q', params.q);
+    const qs = q.toString();
+    return request(`/api/assets${qs ? `?${qs}` : ''}`);
+  },
+  uploadAsset: async (file, name = '', opts = {}) => {
     const data = await fileToBase64(file);
     return request('/api/assets/upload', {
       method: 'POST',
       headers: jsonHeaders,
-      body: JSON.stringify({ name: name || file.name || 'upload.png', data }),
+      body: JSON.stringify({
+        name: name || file.name || 'upload.png',
+        data,
+        ...(opts.project !== undefined ? { project: opts.project } : {}),
+        ...(opts.note !== undefined ? { note: opts.note } : {}),
+      }),
     });
   },
-  uploadAssetBase64: (name, data) => request('/api/assets/upload', {
+  uploadAssetBase64: (name, data, opts = {}) => request('/api/assets/upload', {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify({ name, data }),
+    body: JSON.stringify({
+      name,
+      data,
+      ...(opts.project !== undefined ? { project: opts.project } : {}),
+      ...(opts.note !== undefined ? { note: opts.note } : {}),
+    }),
+  }),
+  updateAssetMeta: (name, patch) => request(`/api/assets/${encodeURIComponent(name)}/meta`, {
+    method: 'PUT',
+    headers: jsonHeaders,
+    body: JSON.stringify(patch || {}),
+  }),
+  cleanupUnusedAssets: (payload = {}) => request('/api/assets/cleanup-unused', {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(payload || {}),
   }),
   cropAsset: (payload) => request('/api/assets/crop', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
-  deleteAsset: (name) => request(`/api/assets/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  deleteAsset: (name, force = false) => request(`/api/assets/${encodeURIComponent(name)}${force ? '?force=1' : ''}`, { method: 'DELETE' }),
 
   // User Data (data/user-data/) & Map Pyramid Builder
-  userDataList: (prefix = '') => request(`/api/user-data${prefix ? `?prefix=${encodeURIComponent(prefix)}` : ''}`),
+  userDataList: (params = {}) => {
+    const opts = typeof params === 'string' ? { prefix: params } : (params || {});
+    const q = new URLSearchParams();
+    if (opts.prefix) q.set('prefix', opts.prefix);
+    if (opts.project) q.set('project', opts.project);
+    if (opts.category) q.set('category', opts.category);
+    if (opts.q) q.set('q', opts.q);
+    const qs = q.toString();
+    return request(`/api/user-data${qs ? `?${qs}` : ''}`);
+  },
+  userDataPreview: (path) => request(`/api/user-data/preview?path=${encodeURIComponent(path)}`),
   uploadUserDataFile: async (file, targetPath = '') => {
     const data_base64 = await fileToBase64(file);
     const dest = targetPath || file.name || `upload_${Date.now()}`;
@@ -219,7 +309,7 @@ export const api = {
     headers: jsonHeaders,
     body: JSON.stringify({ path, text }),
   }),
-  deleteUserDataFile: (path) => request(`/api/user-data/file?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
+  deleteUserDataFile: (path, force = false) => request(`/api/user-data/file?path=${encodeURIComponent(path)}${force ? '&force=1' : ''}`, { method: 'DELETE' }),
   buildMapPyramid: (payload) => request('/api/user-data/build-pyramid', {
     method: 'POST',
     headers: jsonHeaders,
@@ -262,6 +352,8 @@ export const api = {
   routeMapUpdateMeta: (payload) => request('/api/routes/maps/meta', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
   routeMapDelete: (id) => request('/api/routes/maps/delete', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ id }) }),
   routeRecordStatus: () => request('/api/routes/record/status'),
+  routeRecordProbe: (payload) => request('/api/routes/record/probe', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  routeRecordPitchLock: (enabled) => request('/api/routes/record/pitch-lock', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ enabled: Boolean(enabled) }) }),
   routeRecordStart: (payload) => request('/api/routes/record/start', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
   routeRecordPause: () => request('/api/routes/record/pause', { method: 'POST' }),
   routeRecordResume: () => request('/api/routes/record/resume', { method: 'POST' }),
@@ -346,11 +438,66 @@ export const api = {
   completeAgentHandoff: (id, payload = {}) => request(`/api/agents/handoffs/${encodeURIComponent(id)}/complete`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
   deleteAgentHandoff: (id) => request(`/api/agents/handoffs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  // Config & AI
+  // Project-Level & Decoupled Declarative UI Routing Graphs (GAP-108)
+  uiGraphs: (project = '', opts = {}) => {
+    const q = new URLSearchParams();
+    if (project) q.set('project', project);
+    if (opts.unboundOnly) q.set('unbound', '1');
+    if (opts.includeUnbound) q.set('include_unbound', '1');
+    const qs = q.toString();
+    return request(`/api/ui-graphs${qs ? `?${qs}` : ''}`);
+  },
+  createUiGraph: (payload = {}) => request('/api/ui-graphs', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  uiGraph: (project, graphId = 'default', create = false) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}${create ? '?create=1' : ''}`),
+  saveUiGraph: (project, graphId, payload) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  saveUiGraphLayout: (project, graphId, payload) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/layout`, { method: 'PATCH', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  updateUiGraphMeta: (project, graphId, payload) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/meta`, { method: 'PATCH', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  duplicateUiGraph: (project, graphId, payload = {}) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/duplicate`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  deleteUiGraph: (project, graphId) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}`, { method: 'DELETE' }),
+  upsertUiScreen: (project, graphId, payload) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/screens`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  deleteUiScreen: (project, graphId, screenId) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/screens/${encodeURIComponent(screenId)}`, { method: 'DELETE' }),
+  batchDeleteUiScreens: (project, graphId, screenIds = []) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/screens/batch-delete`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ screen_ids: screenIds }) }),
+  batchUpdateUiScreens: (project, graphId, screenIds = [], patch = {}) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/screens/batch-update`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ screen_ids: screenIds, patch }) }),
+  mergeUiScreens: (project, graphId, sourceId, targetId) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/screens/merge`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ source_id: sourceId, target_id: targetId }) }),
+  addUiScreenRef: (project, graphId, screenId, payload) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/screens/${encodeURIComponent(screenId)}/refs`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  deleteUiScreenRef: (project, graphId, screenId, refId) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/screens/${encodeURIComponent(screenId)}/refs/${encodeURIComponent(refId)}`, { method: 'DELETE' }),
+  uiScreenRefUrl: (project, graphId, file) => appendAuthQuery(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/refs/${encodeURIComponent(file)}`),
+  upsertUiEdge: (project, graphId, payload) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/edges`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  deleteUiEdge: (project, graphId, edgeId) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/edges/${encodeURIComponent(edgeId)}`, { method: 'DELETE' }),
+  validateUiGraph: (project, graphId, payload = {}) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/validate`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  testUiRoute: (project, graphId, payload = {}) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/test-route`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  uiGraphRecorderStatus: () => request('/api/ui-graphs/recorder/status'),
+  setUiGraphRecorderContext: (payload = {}) => request('/api/ui-graphs/recorder/context', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  startUiGraphRecording: (payload = {}) => request('/api/ui-graphs/recorder/start', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  stopUiGraphRecording: (payload = {}) => request('/api/ui-graphs/recorder/stop', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  captureUiGraphRecorderScreen: (payload = {}) => request('/api/ui-graphs/recorder/capture', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  undoUiGraphRecorderStep: () => request('/api/ui-graphs/recorder/undo', { method: 'POST' }),
+
+  // Config & AI & Built-in Agent Sessions
   config: () => request('/api/config'),
   saveConfig: (payload) => request('/api/config', { method: 'PUT', headers: jsonHeaders, body: JSON.stringify(payload) }),
   testAI: (payload) => request('/api/ai/test', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
   aiStatus: () => request('/api/ai/status'),
+  aiPresets: () => request('/api/ai/presets'),
+  syncAiCatalog: () => request('/api/ai/catalog/sync', { method: 'POST' }),
+  aiModels: (payload) => request('/api/ai/models', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  agentSessions: (project = '', limit = 60) => {
+    const q = new URLSearchParams();
+    if (project && project !== 'all') q.set('project', project);
+    if (limit) q.set('limit', String(limit));
+    const qs = q.toString();
+    return request(`/api/agent/sessions${qs ? `?${qs}` : ''}`);
+  },
+  createAgentSession: (payload = {}) => request('/api/agent/sessions', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  agentSession: (id) => request(`/api/agent/sessions/${encodeURIComponent(id)}`),
+  updateAgentSession: (id, payload = {}) => request(`/api/agent/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  deleteAgentSession: (id) => request(`/api/agent/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  forkAgentSession: (id, payload = {}) => request(`/api/agent/sessions/${encodeURIComponent(id)}/fork`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  compactAgentSession: (id) => request(`/api/agent/sessions/${encodeURIComponent(id)}/compact`, { method: 'POST' }),
+  rollbackAgentSession: (id, payload = {}) => request(`/api/agent/sessions/${encodeURIComponent(id)}/rollback`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  respondAgentSession: (id, payload = {}) => request(`/api/agent/sessions/${encodeURIComponent(id)}/respond`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  cancelAgentSession: (id) => request(`/api/agent/sessions/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  handoffAgentSession: (id, payload = {}) => request(`/api/agent/sessions/${encodeURIComponent(id)}/handoff`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
 };
 
 export async function streamAssistant(payload, onEvent, signal) {

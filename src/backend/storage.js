@@ -39,6 +39,7 @@ function createStorage(dataDir, { projectStore = null } = {}) {
   const ASSETS_DIR = path.join(DATA_DIR, 'assets');
   const CAPTURES_DIR = path.join(DATA_DIR, 'captures');
   const HISTORY_DIR = path.join(DATA_DIR, 'history');
+  const TRASH_FLOWS_DIR = path.join(DATA_DIR, '.trash', 'flows');
   const SEED_FILE = path.join(DATA_DIR, 'seeded.json');
   const lastSnapshotAt = new Map();
 
@@ -274,6 +275,22 @@ function createStorage(dataDir, { projectStore = null } = {}) {
     ensureDirs();
     const fp = flowPath(flowId);
     try {
+      // Soft-backup into data/.trash/flows/ before unlinking so accidental deletions (e.g. full_auto) stay recoverable
+      if (fs.existsSync(fp)) {
+        try {
+          fs.mkdirSync(TRASH_FLOWS_DIR, { recursive: true });
+          const cleanId = cleanFlowId(flowId);
+          const backupName = `${cleanId}.${formatHistoryTs()}.json`;
+          await fsp.copyFile(fp, path.join(TRASH_FLOWS_DIR, backupName));
+          const trashFiles = (await fsp.readdir(TRASH_FLOWS_DIR))
+            .filter((f) => f.endsWith('.json'))
+            .sort();
+          while (trashFiles.length > 30) {
+            const oldest = trashFiles.shift();
+            if (oldest) await fsp.unlink(path.join(TRASH_FLOWS_DIR, oldest)).catch(() => {});
+          }
+        } catch { /* non-fatal backup */ }
+      }
       await fsp.unlink(fp);
       return true;
     } catch (e) {
@@ -296,8 +313,47 @@ function createStorage(dataDir, { projectStore = null } = {}) {
     return liveValidate(flow, assetNames, flowIds);
   }
 
+  const ASSET_META_PATH = path.join(ASSETS_DIR, '.meta.json');
+
+  function readAssetMetaSync() {
+    ensureDirs();
+    if (!fs.existsSync(ASSET_META_PATH)) return {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(ASSET_META_PATH, 'utf8'));
+      const items = parsed && typeof parsed === 'object' ? (parsed.items || parsed) : {};
+      return items && typeof items === 'object' && !Array.isArray(items) ? items : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function writeAssetMetaSync(items) {
+    ensureDirs();
+    const payload = { version: 1, updated_at: nowIso(), items: items || {} };
+    const tmp = `${ASSET_META_PATH}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
+    fs.renameSync(tmp, ASSET_META_PATH);
+  }
+
+  function setAssetMeta(name, patch = {}) {
+    const clean = safeName(name, '');
+    if (!clean) return null;
+    const all = readAssetMetaSync();
+    const cur = (all[clean] && typeof all[clean] === 'object') ? all[clean] : {};
+    const next = {
+      ...cur,
+      ...(patch.project !== undefined ? { project: String(patch.project || '').trim() } : {}),
+      ...(patch.note !== undefined ? { note: String(patch.note || '').trim().slice(0, 240) } : {}),
+      updated_at: nowIso(),
+    };
+    all[clean] = next;
+    writeAssetMetaSync(all);
+    return next;
+  }
+
   async function listAssets() {
     ensureDirs();
+    const metaMap = readAssetMetaSync();
     const entries = await fsp.readdir(ASSETS_DIR, { withFileTypes: true });
     const items = [];
     for (const entry of entries) {
@@ -305,15 +361,180 @@ function createStorage(dataDir, { projectStore = null } = {}) {
       if (!IMAGE_EXTS.has(fileExt(entry.name))) continue;
       const full = path.join(ASSETS_DIR, entry.name);
       const stat = await fsp.stat(full);
+      const meta = metaMap[entry.name] || {};
       items.push({
         name: entry.name,
         size: stat.size,
         mtime: stat.mtimeMs / 1000,
         url: `/media/assets/${encodeURIComponent(entry.name)}`,
+        project: String(meta.project || '').trim(),
+        project_explicit: Boolean(String(meta.project || '').trim()),
+        note: String(meta.note || '').trim(),
       });
     }
     items.sort((a, b) => b.mtime - a.mtime);
     return items;
+  }
+
+  async function auditAssets({ uiGraphStore = null, projectStore: projStoreArg = null } = {}) {
+    const baseAssets = await listAssets();
+    if (!baseAssets.length) {
+      return {
+        assets: [],
+        summary: { total: 0, in_use: 0, knowledge_only: 0, unused: 0, total_bytes: 0 },
+      };
+    }
+
+    // 1. Read raw flow texts once
+    const flowEntries = [];
+    try {
+      const files = await fsp.readdir(FLOWS_DIR, { withFileTypes: true });
+      for (const f of files) {
+        if (!f.isFile() || !f.name.endsWith('.json')) continue;
+        try {
+          const txt = await fsp.readFile(path.join(FLOWS_DIR, f.name), 'utf8');
+          const parsed = JSON.parse(txt);
+          flowEntries.push({
+            id: parsed.id || f.name.replace(/\.json$/i, ''),
+            name: parsed.name || f.name,
+            project: parsed.project || 'global',
+            txt,
+          });
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+
+    // 2. Read UI graphs once
+    const screenEntries = [];
+    if (uiGraphStore) {
+      try {
+        const graphs = uiGraphStore.list({});
+        for (const gMeta of graphs) {
+          const full = uiGraphStore.get(gMeta.project || 'global', gMeta.id);
+          if (!full || !full.screens) continue;
+          const gProj = (Array.isArray(full.bound_projects) && full.bound_projects.find((p) => p && p !== 'global'))
+            || full.project
+            || 'global';
+          const edgesByFrom = new Map();
+          for (const ed of (Array.isArray(full.edges) ? full.edges : [])) {
+            const k = String(ed.from || '');
+            if (!edgesByFrom.has(k)) edgesByFrom.set(k, []);
+            edgesByFrom.get(k).push(ed);
+          }
+          for (const [sid, sc] of Object.entries(full.screens)) {
+            screenEntries.push({
+              project: gProj,
+              graph_id: full.id,
+              graph_name: full.name || full.id,
+              screen_id: sid,
+              name: sc.name || sid,
+              txt: JSON.stringify({ detect: sc.detect || {}, edges: edgesByFrom.get(sid) || [] }),
+            });
+          }
+        }
+      } catch { /* ignore */ }
+    }
+
+    // 3. Read project knowledge asset links once
+    const knowledgeEntries = [];
+    const effProjectStore = projStoreArg || projectStore;
+    if (effProjectStore && typeof effProjectStore.list === 'function' && typeof effProjectStore.listKnowledge === 'function') {
+      try {
+        for (const proj of effProjectStore.list()) {
+          const knList = effProjectStore.listKnowledge(proj.id) || [];
+          for (const kn of knList) {
+            const linkedAssets = Array.isArray(kn.links?.assets) ? kn.links.assets : [];
+            if (linkedAssets.length || kn.detail) {
+              knowledgeEntries.push({
+                project_id: proj.id,
+                id: kn.id,
+                title: kn.title || kn.id,
+                linkedAssets: new Set(linkedAssets),
+                detail: String(kn.detail || ''),
+              });
+            }
+          }
+        }
+      } catch { /* ignore */ }
+    }
+
+    let inUseCount = 0;
+    let knOnlyCount = 0;
+    let unusedCount = 0;
+    let totalBytes = 0;
+
+    const enriched = baseAssets.map((a) => {
+      totalBytes += a.size || 0;
+      const refFlows = [];
+      for (const fl of flowEntries) {
+        if (fl.txt.includes(a.name)) {
+          refFlows.push({ id: fl.id, name: fl.name, project: fl.project });
+        }
+      }
+      const refScreens = [];
+      for (const sc of screenEntries) {
+        if (sc.txt.includes(a.name)) {
+          refScreens.push({
+            project: sc.project,
+            graph_id: sc.graph_id,
+            graph_name: sc.graph_name,
+            screen_id: sc.screen_id,
+            name: sc.name,
+          });
+        }
+      }
+      const refKnowledge = [];
+      for (const kn of knowledgeEntries) {
+        if (kn.linkedAssets.has(a.name) || kn.detail.includes(a.name)) {
+          refKnowledge.push({ project_id: kn.project_id, id: kn.id, title: kn.title });
+        }
+      }
+
+      const usageStatus = (refFlows.length > 0 || refScreens.length > 0)
+        ? 'in_use'
+        : (refKnowledge.length > 0 ? 'knowledge_only' : 'unused');
+      if (usageStatus === 'in_use') inUseCount += 1;
+      else if (usageStatus === 'knowledge_only') knOnlyCount += 1;
+      else unusedCount += 1;
+
+      let effectiveProject = a.project;
+      if (!effectiveProject) {
+        const flowProjs = [...new Set(refFlows.map((f) => f.project).filter(Boolean))];
+        if (flowProjs.length === 1) effectiveProject = flowProjs[0];
+        else if (flowProjs.length > 1) effectiveProject = 'global';
+        else {
+          const otherProjs = [...new Set([
+            ...refScreens.map((s) => s.project),
+            ...refKnowledge.map((k) => k.project_id),
+          ].filter(Boolean))];
+          if (otherProjs.length === 1) effectiveProject = otherProjs[0];
+          else if (otherProjs.length > 1) effectiveProject = 'global';
+        }
+      }
+
+      return {
+        ...a,
+        project: effectiveProject || '',
+        usage_status: usageStatus,
+        ref_count: refFlows.length + refScreens.length + refKnowledge.length,
+        referenced_by: {
+          flows: refFlows,
+          screens: refScreens,
+          knowledge: refKnowledge,
+        },
+      };
+    });
+
+    return {
+      assets: enriched,
+      summary: {
+        total: enriched.length,
+        in_use: inUseCount,
+        knowledge_only: knOnlyCount,
+        unused: unusedCount,
+        total_bytes: totalBytes,
+      },
+    };
   }
 
   function cleanAssetName(name, fallback = 'asset.png') {
@@ -321,23 +542,32 @@ function createStorage(dataDir, { projectStore = null } = {}) {
     return IMAGE_EXTS.has(fileExt(raw)) ? raw : `${raw}.png`;
   }
 
-  async function saveAssetBuffer(name, buf) {
+  async function saveAssetBuffer(name, buf, opts = {}) {
     ensureDirs();
     const clean = cleanAssetName(name, `asset_${Date.now()}.png`);
     const fp = path.join(ASSETS_DIR, clean);
     await fsp.writeFile(fp, buf);
+    const metaPatch = {};
+    if (opts && opts.project !== undefined) metaPatch.project = opts.project;
+    if (opts && opts.note !== undefined) metaPatch.note = opts.note;
+    if (Object.keys(metaPatch).length > 0) {
+      setAssetMeta(clean, metaPatch);
+    }
+    const meta = readAssetMetaSync()[clean] || {};
     return {
       name: clean,
       size: buf.length,
       url: `/media/assets/${encodeURIComponent(clean)}`,
       mime: mimeOf(clean),
+      project: String(meta.project || '').trim(),
+      note: String(meta.note || '').trim(),
     };
   }
 
-  async function saveAssetBase64(name, base64) {
+  async function saveAssetBase64(name, base64, opts = {}) {
     const stripped = String(base64 || '').replace(/^data:[^;]+;base64,/, '');
     const buf = Buffer.from(stripped, 'base64');
-    return saveAssetBuffer(name, buf);
+    return saveAssetBuffer(name, buf, opts);
   }
 
   async function readAsset(name) {
@@ -366,6 +596,11 @@ function createStorage(dataDir, { projectStore = null } = {}) {
     const fp = path.join(ASSETS_DIR, clean);
     try {
       await fsp.unlink(fp);
+      const all = readAssetMetaSync();
+      if (Object.prototype.hasOwnProperty.call(all, clean)) {
+        delete all[clean];
+        writeAssetMetaSync(all);
+      }
       return true;
     } catch (e) {
       if (e && e.code === 'ENOENT') return false;
@@ -431,6 +666,8 @@ function createStorage(dataDir, { projectStore = null } = {}) {
     duplicateFlowById,
     validateFlow,
     listAssets,
+    auditAssets,
+    setAssetMeta,
     saveAssetBuffer,
     saveAssetBase64,
     readAsset,

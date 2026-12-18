@@ -58,14 +58,22 @@ async function readJsonBody(req, limitBytes = 25 * 1024 * 1024) {
   }
 }
 
-async function serveFile(res, filePath, contentType = '') {
+async function serveFile(res, filePath, contentType = '', extraHeaders = {}) {
   try {
     const stat = await fsp.stat(filePath);
     if (!stat.isFile()) return false;
     const ext = path.extname(filePath).toLowerCase();
     const mime = contentType || STATIC_MIME[ext] || 'application/octet-stream';
     const data = await fsp.readFile(filePath);
-    res.writeHead(200, { 'Content-Type': mime });
+    const headers = { 'Content-Type': mime, ...extraHeaders };
+    if (!headers['Cache-Control']) {
+      if (ext === '.html' || mime.startsWith('text/html')) {
+        headers['Cache-Control'] = 'no-store, no-cache, must-revalidate';
+      } else {
+        headers['Cache-Control'] = 'no-cache';
+      }
+    }
+    res.writeHead(200, headers);
     res.end(data);
     return true;
   } catch {

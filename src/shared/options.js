@@ -4,7 +4,7 @@ const { num, boolean, text } = require('./util');
 
 const VALID_OPTION_TYPES = new Set([
   'select', 'number', 'boolean', 'string', 'text', 'region', 'key', 'flow', 'asset',
-  'priority_list', 'strategy_list',
+  'priority_list', 'strategy_list', 'plan_list',
 ]);
 
 function normalizePriorityList(raw, fallback) {
@@ -72,6 +72,67 @@ function normalizeStrategyList(raw, fallback) {
     .filter(Boolean);
 }
 
+function normalizePlanList(raw, schema = null) {
+  let list = raw;
+  if (typeof list === 'string') {
+    try { list = JSON.parse(list); } catch { list = null; }
+  }
+  const fallback = schema && Array.isArray(schema.default) ? schema.default : [];
+  if (!Array.isArray(list)) list = fallback;
+  const cols = Array.isArray(schema?.columns) ? schema.columns : [];
+  return list
+    .map((item, idx) => {
+      if (typeof item === 'string') {
+        const name = item.trim();
+        if (!name) return null;
+        const base = { id: `plan_${idx}_${name}`, name, enabled: true };
+        for (const col of cols) {
+          if (!col?.key) continue;
+          if (col.type === 'number') base[col.key] = num(col.default, 0);
+          else if (col.type === 'boolean') base[col.key] = boolean(col.default, false);
+          else base[col.key] = col.default !== undefined ? col.default : '';
+        }
+        return base;
+      }
+      if (!item || typeof item !== 'object') return null;
+      const name = String(item.name || item.label || item.path || item.id || '').trim();
+      if (!name) return null;
+      const out = {
+        ...item,
+        id: String(item.id || item.path || `plan_${idx}_${name}`),
+        name,
+        enabled: item.enabled !== false,
+      };
+      for (const col of cols) {
+        if (!col?.key) continue;
+        const k = col.key;
+        const v = item[k] !== undefined ? item[k] : col.default;
+        if (col.type === 'number') {
+          let n = num(v, num(col.default, 0));
+          if (col.min !== undefined && col.min !== null && col.min !== '') n = Math.max(Number(col.min), n);
+          if (col.max !== undefined && col.max !== null && col.max !== '') n = Math.min(Number(col.max), n);
+          out[k] = n;
+        } else if (col.type === 'boolean') {
+          out[k] = boolean(v, boolean(col.default, false));
+        } else if (col.type === 'select') {
+          const choices = Array.isArray(col.choices) ? col.choices : [];
+          const hit = choices.find((c) => c && (c.value === v || String(c.value) === String(v)));
+          if (hit) {
+            out[k] = hit.value;
+          } else if (choices.length > 0 && !col.dynamicChoices) {
+            out[k] = col.default !== undefined ? col.default : (choices[0]?.value ?? '');
+          } else {
+            out[k] = v !== undefined && v !== null ? v : (col.default ?? '');
+          }
+        } else if (v !== undefined) {
+          out[k] = String(v);
+        }
+      }
+      return out;
+    })
+    .filter(Boolean);
+}
+
 function coerceOptionValue(schema, raw) {
   if (raw === undefined) raw = schema.default;
   const t = schema.type || 'string';
@@ -96,6 +157,9 @@ function coerceOptionValue(schema, raw) {
   }
   if (t === 'strategy_list') {
     return normalizeStrategyList(raw, schema.default);
+  }
+  if (t === 'plan_list') {
+    return normalizePlanList(raw, schema);
   }
   return raw === null || raw === undefined ? text(schema.default, '') : String(raw);
 }
@@ -260,6 +324,9 @@ function reclassifyFlowConfig(flow, key, toTier) {
 
 module.exports = {
   VALID_OPTION_TYPES,
+  normalizePriorityList,
+  normalizeStrategyList,
+  normalizePlanList,
   coerceOptionValue,
   effectiveOptions,
   effectiveParams,

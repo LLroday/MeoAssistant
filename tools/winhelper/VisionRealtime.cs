@@ -352,12 +352,22 @@ internal static partial class Program
         if (vertical && dir.Length == 0) reverse = false; // default btt (bottom-to-top)
 
         double minSliceCov = Math.Max(0.05, Math.Min(1.0, GetDouble(p, "minSliceCoverage", 0.30)));
-        double minFill = Math.Max(0.0, Math.Min(1.0, GetDouble(p, "minFillRatio", 0.02)));
-        double maxFill = Math.Max(0.0, Math.Min(1.0, GetDouble(p, "maxFillRatio", 1.0)));
+        bool hasExplicitMinFill = p != null && (p.ContainsKey("minFillRatio") || p.ContainsKey("minFill"));
+        double rawMinFill = (p != null && p.ContainsKey("minFillRatio"))
+            ? GetDouble(p, "minFillRatio", 0.02)
+            : GetDouble(p, "minFill", 0.02);
+        double rawMaxFill = (p != null && p.ContainsKey("maxFillRatio"))
+            ? GetDouble(p, "maxFillRatio", 1.0)
+            : GetDouble(p, "maxFill", 1.0);
+        double minFill = Math.Max(0.0, Math.Min(1.0, rawMinFill));
+        double maxFill = Math.Max(0.0, Math.Min(1.0, rawMaxFill));
         int span = vertical ? region.Height : region.Width;
         int cross = vertical ? region.Width : region.Height;
         int defaultGap = Math.Max(4, Math.Min(48, span / 6));
-        int gapTol = Math.Max(0, GetInt(p, "gapTolerance", defaultGap));
+        int rawGap = (p != null && p.ContainsKey("gapTolerance"))
+            ? GetInt(p, "gapTolerance", defaultGap)
+            : GetInt(p, "maxGapCols", defaultGap);
+        int gapTol = Math.Max(0, rawGap);
 
         var sliceFilled = new bool[span];
         int totalFilledSlices = 0;
@@ -421,7 +431,12 @@ internal static partial class Program
         double coverageRatio = span > 0 ? (double)totalFilledSlices / span : 0.0;
         string mode = GetString(p, "fillMode").Trim().ToLowerInvariant();
         double fillRatio = (mode == "coverage") ? coverageRatio : extentRatio;
-        bool active = totalFilledSlices >= Math.Max(2, span / 25);
+        // GAP-118: Respect explicit low minFillRatio (e.g. 0.003 for tracking 600px+ bars down to <1% sliver)
+        // instead of forcing a 4% (span/25) hard floor! Keep span/25 default when minFillRatio is omitted.
+        int minActiveSlices = hasExplicitMinFill
+            ? Math.Max(1, (int)Math.Ceiling(span * minFill))
+            : Math.Max(2, span / 25);
+        bool active = totalFilledSlices >= minActiveSlices;
         bool matched = active && fillRatio >= minFill && fillRatio <= maxFill;
 
         return Ok(
@@ -467,11 +482,20 @@ internal static partial class Program
         }
 
         var pred = ParseColorPredicate(p);
-        int sectors = Math.Max(8, Math.Min(180, GetInt(p, "sectors", 36)));
+        int rawSectors = (p != null && p.ContainsKey("sectors"))
+            ? GetInt(p, "sectors", 36)
+            : GetInt(p, "samples", 36);
+        int sectors = Math.Max(8, Math.Min(180, rawSectors));
         double startAngleDeg = GetDouble(p, "startAngleDeg", -90.0);
         bool clockwise = GetBool(p, "clockwise", true);
-        double minFill = Math.Max(0.0, Math.Min(1.0, GetDouble(p, "minFillRatio", 0.85)));
-        double maxFill = Math.Max(0.0, Math.Min(1.0, GetDouble(p, "maxFillRatio", 1.0)));
+        double rawMinFill = (p != null && p.ContainsKey("minFillRatio"))
+            ? GetDouble(p, "minFillRatio", 0.85)
+            : GetDouble(p, "minFill", 0.85);
+        double rawMaxFill = (p != null && p.ContainsKey("maxFillRatio"))
+            ? GetDouble(p, "maxFillRatio", 1.0)
+            : GetDouble(p, "maxFill", 1.0);
+        double minFill = Math.Max(0.0, Math.Min(1.0, rawMinFill));
+        double maxFill = Math.Max(0.0, Math.Min(1.0, rawMaxFill));
 
         int matchedSectors = 0;
         double sumS = 0.0, sumV = 0.0;
@@ -607,6 +631,39 @@ internal static partial class Program
         );
     }
 
+    private static void ReleaseIdleFastDib()
+    {
+        lock (FastDibLock)
+        {
+            if (_dibMemDc != IntPtr.Zero && _dibOldObj != IntPtr.Zero)
+            {
+                SelectObject(_dibMemDc, _dibOldObj);
+                _dibOldObj = IntPtr.Zero;
+            }
+            if (_dibBmp != IntPtr.Zero) { DeleteObject(_dibBmp); _dibBmp = IntPtr.Zero; }
+            if (_dibMemDc != IntPtr.Zero) { DeleteDC(_dibMemDc); _dibMemDc = IntPtr.Zero; }
+            _dibBits = IntPtr.Zero;
+            _dibW = 0;
+            _dibH = 0;
+            _dibReuseBuf = null;
+        }
+    }
+
+    private static readonly object HsvBlobsScratchLock = new object();
+    private static byte[] _blobMaskBuf = null;
+    private static byte[] _blobVisitedBuf = null;
+    private static int[] _blobQueueBuf = null;
+
+    private static void ReleaseRealtimeScratchBuffers()
+    {
+        lock (HsvBlobsScratchLock)
+        {
+            _blobMaskBuf = null;
+            _blobVisitedBuf = null;
+            _blobQueueBuf = null;
+        }
+    }
+
     private static Dictionary<string, object> HsvBlobsData(ImageData data, Dictionary<string, object> p, int ox, int oy)
     {
         var region = RegionOfOffset(p, data.W, data.H, ox, oy);
@@ -617,21 +674,7 @@ internal static partial class Program
         if (gw <= 0 || gh <= 0)
             return Ok("found", false, "matched", false, "count", 0, "blobs", new List<object>());
 
-        var mask = new byte[gw * gh];
-        for (int gy = 0; gy < gh; gy++)
-        {
-            int py = region.Y + gy * step;
-            int rowBase = py * data.W;
-            int mRow = gy * gw;
-            for (int gx = 0; gx < gw; gx++)
-            {
-                int px = region.X + gx * step;
-                int idx = (rowBase + px) * 4;
-                if (MatchesPredicate(pred, data.Bgra[idx + 2], data.Bgra[idx + 1], data.Bgra[idx]))
-                    mask[mRow + gx] = 1;
-            }
-        }
-
+        int need = gw * gh;
         int minArea = Math.Max(1, GetInt(p, "minArea", 24));
         int maxArea = GetInt(p, "maxArea", 0);
         int minWidth = GetInt(p, "minWidth", 0);
@@ -645,71 +688,96 @@ internal static partial class Program
         double refCx = region.X + ox + region.Width * 0.5;
         double refCy = region.Y + oy + region.Height * 0.5;
 
-        var visited = new byte[gw * gh];
-        var queue = new int[gw * gh];
         var blobs = new List<Dictionary<string, object>>();
         int cellArea = step * step;
 
-        for (int gy = 0; gy < gh; gy++)
+        lock (HsvBlobsScratchLock)
         {
-            for (int gx = 0; gx < gw; gx++)
+            if (_blobMaskBuf == null || _blobMaskBuf.Length < need) _blobMaskBuf = new byte[need];
+            if (_blobVisitedBuf == null || _blobVisitedBuf.Length < need) _blobVisitedBuf = new byte[need];
+            if (_blobQueueBuf == null || _blobQueueBuf.Length < need) _blobQueueBuf = new int[need];
+
+            byte[] mask = _blobMaskBuf;
+            byte[] visited = _blobVisitedBuf;
+            int[] queue = _blobQueueBuf;
+            Array.Clear(mask, 0, need);
+            Array.Clear(visited, 0, need);
+
+            for (int gy = 0; gy < gh; gy++)
             {
-                int startIdx = gy * gw + gx;
-                if (mask[startIdx] == 0 || visited[startIdx] != 0) continue;
-
-                int qh = 0, qt = 0;
-                queue[qt++] = startIdx;
-                visited[startIdx] = 1;
-
-                int cells = 0;
-                int bMinX = gx, bMaxX = gx, bMinY = gy, bMaxY = gy;
-                long sumX = 0, sumY = 0;
-
-                while (qh < qt)
+                int py = region.Y + gy * step;
+                int rowBase = py * data.W;
+                int mRow = gy * gw;
+                for (int gx = 0; gx < gw; gx++)
                 {
-                    int cur = queue[qh++];
-                    int cx = cur % gw;
-                    int cy = cur / gw;
-                    cells++;
-                    sumX += cx;
-                    sumY += cy;
-                    if (cx < bMinX) bMinX = cx;
-                    if (cx > bMaxX) bMaxX = cx;
-                    if (cy < bMinY) bMinY = cy;
-                    if (cy > bMaxY) bMaxY = cy;
-
-                    // 4-neighbor BFS
-                    if (cx > 0) { int n = cur - 1; if (mask[n] != 0 && visited[n] == 0) { visited[n] = 1; queue[qt++] = n; } }
-                    if (cx + 1 < gw) { int n = cur + 1; if (mask[n] != 0 && visited[n] == 0) { visited[n] = 1; queue[qt++] = n; } }
-                    if (cy > 0) { int n = cur - gw; if (mask[n] != 0 && visited[n] == 0) { visited[n] = 1; queue[qt++] = n; } }
-                    if (cy + 1 < gh) { int n = cur + gw; if (mask[n] != 0 && visited[n] == 0) { visited[n] = 1; queue[qt++] = n; } }
+                    int px = region.X + gx * step;
+                    int idx = (rowBase + px) * 4;
+                    if (MatchesPredicate(pred, data.Bgra[idx + 2], data.Bgra[idx + 1], data.Bgra[idx]))
+                        mask[mRow + gx] = 1;
                 }
+            }
 
-                int areaPx = cells * cellArea;
-                if (areaPx < minArea) continue;
-                if (maxArea > 0 && areaPx > maxArea) continue;
+            for (int gy = 0; gy < gh; gy++)
+            {
+                for (int gx = 0; gx < gw; gx++)
+                {
+                    int startIdx = gy * gw + gx;
+                    if (mask[startIdx] == 0 || visited[startIdx] != 0) continue;
 
-                int x = region.X + ox + bMinX * step;
-                int y = region.Y + oy + bMinY * step;
-                int bw = (bMaxX - bMinX + 1) * step;
-                int bh = (bMaxY - bMinY + 1) * step;
-                if (minWidth > 0 && bw < minWidth) continue;
-                if (maxWidth > 0 && bw > maxWidth) continue;
-                if (minHeight > 0 && bh < minHeight) continue;
-                if (maxHeight > 0 && bh > maxHeight) continue;
-                double aspect = bh > 0 ? (double)bw / bh : 0.0;
-                if (minAspect > 0.0 && aspect < minAspect) continue;
-                if (maxAspect > 0.0 && aspect > maxAspect) continue;
+                    int qh = 0, qt = 0;
+                    queue[qt++] = startIdx;
+                    visited[startIdx] = 1;
 
-                int centerX = region.X + ox + (int)Math.Round(((double)sumX / cells) * step);
-                int centerY = region.Y + oy + (int)Math.Round(((double)sumY / cells) * step);
+                    int cells = 0;
+                    int bMinX = gx, bMaxX = gx, bMinY = gy, bMaxY = gy;
+                    long sumX = 0, sumY = 0;
 
-                blobs.Add(Ok(
-                    "x", x, "y", y, "width", bw, "height", bh,
-                    "centerX", centerX, "centerY", centerY,
-                    "area", areaPx,
-                    "aspectRatio", Math.Round(aspect, 2)
-                ));
+                    while (qh < qt)
+                    {
+                        int cur = queue[qh++];
+                        int cx = cur % gw;
+                        int cy = cur / gw;
+                        cells++;
+                        sumX += cx;
+                        sumY += cy;
+                        if (cx < bMinX) bMinX = cx;
+                        if (cx > bMaxX) bMaxX = cx;
+                        if (cy < bMinY) bMinY = cy;
+                        if (cy > bMaxY) bMaxY = cy;
+
+                        // 4-neighbor BFS
+                        if (cx > 0) { int n = cur - 1; if (mask[n] != 0 && visited[n] == 0) { visited[n] = 1; queue[qt++] = n; } }
+                        if (cx + 1 < gw) { int n = cur + 1; if (mask[n] != 0 && visited[n] == 0) { visited[n] = 1; queue[qt++] = n; } }
+                        if (cy > 0) { int n = cur - gw; if (mask[n] != 0 && visited[n] == 0) { visited[n] = 1; queue[qt++] = n; } }
+                        if (cy + 1 < gh) { int n = cur + gw; if (mask[n] != 0 && visited[n] == 0) { visited[n] = 1; queue[qt++] = n; } }
+                    }
+
+                    int areaPx = cells * cellArea;
+                    if (areaPx < minArea) continue;
+                    if (maxArea > 0 && areaPx > maxArea) continue;
+
+                    int x = region.X + ox + bMinX * step;
+                    int y = region.Y + oy + bMinY * step;
+                    int bw = (bMaxX - bMinX + 1) * step;
+                    int bh = (bMaxY - bMinY + 1) * step;
+                    if (minWidth > 0 && bw < minWidth) continue;
+                    if (maxWidth > 0 && bw > maxWidth) continue;
+                    if (minHeight > 0 && bh < minHeight) continue;
+                    if (maxHeight > 0 && bh > maxHeight) continue;
+                    double aspect = bh > 0 ? (double)bw / bh : 0.0;
+                    if (minAspect > 0.0 && aspect < minAspect) continue;
+                    if (maxAspect > 0.0 && aspect > maxAspect) continue;
+
+                    int centerX = region.X + ox + (int)Math.Round(((double)sumX / cells) * step);
+                    int centerY = region.Y + oy + (int)Math.Round(((double)sumY / cells) * step);
+
+                    blobs.Add(Ok(
+                        "x", x, "y", y, "width", bw, "height", bh,
+                        "centerX", centerX, "centerY", centerY,
+                        "area", areaPx,
+                        "aspectRatio", Math.Round(aspect, 2)
+                    ));
+                }
             }
         }
 

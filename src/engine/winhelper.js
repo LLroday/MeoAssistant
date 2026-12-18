@@ -11,6 +11,49 @@ let restarts = 0;
 const pending = new Map();
 const hotkeyListeners = new Set();
 let lastHotkeyConfig = null;
+let idleTrimTimer = null;
+let dirtySinceTrim = false;
+let idleTrimMs = (() => {
+  const raw = Number(process.env.MEO_WINHELPER_IDLE_TRIM_MS);
+  if (Number.isFinite(raw) && raw >= 0) return Math.round(raw);
+  return 60_000;
+})();
+
+const PASSIVE_METHODS = new Set(['ping', 'set_hotkeys', 'trim_memory', 'memory_stats', 'shutdown', 'get_key_states', 'cursor_pos']);
+
+function clearIdleTrimTimer() {
+  if (idleTrimTimer) {
+    clearTimeout(idleTrimTimer);
+    idleTrimTimer = null;
+  }
+}
+
+function scheduleIdleTrim() {
+  clearIdleTrimTimer();
+  if (!dirtySinceTrim || !child || child.killed) return;
+  if (!Number.isFinite(idleTrimMs) || idleTrimMs <= 0) return;
+  idleTrimTimer = setTimeout(() => {
+    idleTrimTimer = null;
+    if (!dirtySinceTrim || !child || child.killed || pending.size > 0) return;
+    dirtySinceTrim = false;
+    void call('trim_memory', {
+      keepCaptures: 0,
+      clearCaches: false,
+      clearFftCache: true,
+      releaseCaptureDevices: true,
+      compactLoh: true,
+      trimWorkingSet: true,
+    }, 8000).catch(() => {});
+  }, idleTrimMs);
+  idleTrimTimer.unref?.();
+}
+
+function setIdleTrimMs(ms) {
+  const n = Number(ms);
+  idleTrimMs = (Number.isFinite(n) && n >= 0) ? Math.round(n) : 60_000;
+  if (dirtySinceTrim && pending.size === 0) scheduleIdleTrim();
+  return idleTrimMs;
+}
 
 function exePath() {
   if (process.env.MEO_NATIVE_DIR) {
@@ -52,6 +95,9 @@ function ensureChild() {
       if (!item) continue;
       pending.delete(msg.id);
       clearTimeout(item.timer);
+      if (item.method === 'trim_memory') dirtySinceTrim = false;
+      else if (!PASSIVE_METHODS.has(item.method)) dirtySinceTrim = true;
+      if (pending.size === 0 && dirtySinceTrim) scheduleIdleTrim();
       if (msg.ok) item.resolve(msg.result);
       else item.reject(new Error(msg.error || '本机助手执行失败'));
     }
@@ -71,6 +117,8 @@ function ensureChild() {
   });
   proc.on('exit', () => {
     if (child === proc) {
+      clearIdleTrimTimer();
+      dirtySinceTrim = false;
       const err = new Error('本机助手进程已退出');
       for (const item of pending.values()) { clearTimeout(item.timer); item.reject(err); }
       pending.clear();
@@ -91,13 +139,14 @@ function call(method, params = {}, timeout = 60000) {
     let proc;
     try { proc = ensureChild(); } catch (e) { reject(e); return; }
     const id = ++seq;
+    clearIdleTrimTimer();
     const timer = setTimeout(() => {
       if (pending.has(id)) {
         pending.delete(id);
         reject(new Error(`本机助手响应超时：${method}`));
       }
     }, timeout);
-    pending.set(id, { resolve, reject, timer });
+    pending.set(id, { resolve, reject, timer, method: String(method || '').toLowerCase() });
     try {
       proc.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
     } catch (e) {
@@ -109,6 +158,8 @@ function call(method, params = {}, timeout = 60000) {
 }
 
 function shutdown() {
+  clearIdleTrimTimer();
+  dirtySinceTrim = false;
   const ref = child;
   child = null;
   if (ref && !ref.killed) {
@@ -142,4 +193,4 @@ function restartCount() {
   return restarts;
 }
 
-module.exports = { call, shutdown, restartCount, onHotkey, setHotkeys };
+module.exports = { call, shutdown, restartCount, onHotkey, setHotkeys, setIdleTrimMs };

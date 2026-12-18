@@ -1,10 +1,10 @@
 import React, { useEffect } from 'react';
 import { X } from 'lucide-react';
 
-export default function Modal({ title, subtitle, icon, xl, wide, onClose, footer, children }) {
+export default function Modal({ title, subtitle, icon, xl, wide, className = '', onClose, footer, children }) {
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape') onClose?.();
+      if (e.key === 'Escape' && !window.__meoRecordingHotkey) onClose?.();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -12,7 +12,7 @@ export default function Modal({ title, subtitle, icon, xl, wide, onClose, footer
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose?.(); }}>
-      <div className={`modal ${xl ? 'xl' : wide ? 'wide' : ''}`}>
+      <div className={`modal ${xl ? 'xl' : wide ? 'wide' : ''} ${className}`.trim()}>
         <div className="modal-head">
           {icon && <span className="modal-icon">{icon}</span>}
           <div className="modal-head-text">

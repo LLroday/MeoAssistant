@@ -4,12 +4,18 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { sendJson, sendError } = require('../http/util');
 
+function toUserDataMediaUrl(rel) {
+  const clean = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
+  if (!clean) return '';
+  return `/media/user-data/${clean.split('/').map((s) => encodeURIComponent(s)).join('/')}`;
+}
+
 function findMapPreviewForRegion(userDataDir, mapDataPath = '', region = '') {
   const clean = String(mapDataPath || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
   if (clean && !clean.includes('..')) {
     const full = path.resolve(userDataDir, clean);
     if (full.startsWith(path.resolve(userDataDir) + path.sep) && fs.existsSync(full)) {
-      return `/api/user-data/file?path=${encodeURIComponent(clean)}`;
+      return toUserDataMediaUrl(clean);
     }
   }
   const reg = String(region || '').trim().toLowerCase();
@@ -35,7 +41,7 @@ function findMapPreviewForRegion(userDataDir, mapDataPath = '', region = '') {
       }
     }
   }
-  return best ? `/api/user-data/file?path=${encodeURIComponent(best)}` : '';
+  return best ? toUserDataMediaUrl(best) : '';
 }
 
 function registerRunRoutes(router) {

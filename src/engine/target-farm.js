@@ -77,6 +77,16 @@ function normalizeTargets(targetsIn) {
     }
     seen.add(id);
     const quota = Math.max(0, Math.round(finiteOr(raw.quota, 1)));
+    const estimatedTravelSec = Math.max(0, finiteOr(raw.estimatedTravelSec, 0));
+    const rawPolicy = String(raw.cooldownPolicy || '').trim().toLowerCase();
+    let cooldownPolicy = 'rotate';
+    if (['auto', 'rotate', 'stay'].includes(rawPolicy)) {
+      cooldownPolicy = rawPolicy;
+    } else if (rawPolicy) {
+      throw new Error(`meo.pipeline.runTargetFarm 的 targets[${i}].cooldownPolicy 无效（${raw.cooldownPolicy}），仅支持 "auto" / "rotate" / "stay"`);
+    } else if (estimatedTravelSec > 0) {
+      cooldownPolicy = 'auto';
+    }
     return {
       id,
       name: String(raw.name || id),
@@ -85,6 +95,8 @@ function normalizeTargets(targetsIn) {
       y: Number.isFinite(Number(raw.y)) ? Number(raw.y) : null,
       quota,
       cooldownSec: Math.max(0, finiteOr(raw.cooldownSec, 0)),
+      cooldownPolicy,
+      estimatedTravelSec,
       priority: finiteOr(raw.priority, 0),
       enabled: raw.enabled !== false,
       meta: raw.meta && typeof raw.meta === 'object' ? raw.meta : null,
@@ -161,9 +173,14 @@ async function runTargetFarm(sdk, opts = {}) {
   // keeps answering "not ready" forever must still be released, so it gets its own independent cap.
   const maxCooldownDeferrals = Math.max(1, Math.min(1000, Math.round(finiteOr(options.maxCooldownDeferrals, 6))));
   const maxWaitCooldownSec = Math.max(0, finiteOr(options.maxWaitCooldownSec, 600));
+  const stayTravelRatio = Math.max(0.1, Math.min(2.0, finiteOr(options.stayTravelRatio, 0.55)));
   const maxTotalRunsRaw = finiteOr(options.maxTotalRuns, 500);
   const maxTotalRuns = maxTotalRunsRaw === Infinity ? Infinity : Math.max(1, Math.round(maxTotalRunsRaw));
   const readQuota = typeof options.readQuota === 'function' ? options.readQuota : null;
+  const probeMode = String(options.probeMode || 'eager').trim().toLowerCase();
+  if (!['eager', 'lazy', 'per_region'].includes(probeMode)) {
+    throw new Error(`meo.pipeline.runTargetFarm 的 probeMode 无效（${probeMode}），仅支持 "eager" / "lazy" / "per_region"`);
+  }
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const checkpointPath = String(
     options.checkpointPath || `pipeline/${safeCheckpointName(name, 'target_farm')}.json`,
@@ -202,6 +219,7 @@ async function runTargetFarm(sdk, opts = {}) {
     const statusFromPrev = prev ? String(prev.status || '') : '';
     let status = 'pending';
     if (statusFromPrev === 'abandoned') status = 'abandoned';
+    else if (statusFromPrev === 'skipped') status = 'skipped';
     else if (statusFromPrev === 'completed' || remainingPrev <= 0) status = remainingPrev <= 0 ? 'completed' : statusFromPrev;
     if (!t.enabled) status = 'disabled';
     return {
@@ -312,6 +330,7 @@ async function runTargetFarm(sdk, opts = {}) {
       totalTargets: targets.length,
       enabledTargets: targets.filter((t) => t.enabled).length,
       completedTargets: countByStatus('completed'),
+      skippedTargets: countByStatus('skipped'),
       abandonedTargets: countByStatus('abandoned'),
       totalRuns: 0,
       totalConsumed: 0,
@@ -336,40 +355,52 @@ async function runTargetFarm(sdk, opts = {}) {
     return report;
   }
 
-  // ── 3. Real state quota pre-probe: never travel to a target with remaining <= 0 ──
+  // ── 3. Real state quota probe helper (supports eager / lazy / per_region) ──
   const ctxBase = { name, cycleKey, sdk, log };
-  if (readQuota) {
+  const probedRegions = new Set();
+
+  const probeRowQuota = async (row, extra = {}) => {
+    if (!readQuota || row.status !== 'pending' || row.quotaProbed) return;
+    if (typeof sdk?.checkStop === 'function') sdk.checkStop();
+    let probe = null;
+    try {
+      probe = await readQuota(row.target, {
+        ...ctxBase,
+        remaining: row.remaining,
+        index: row.target.index,
+        probeMode,
+        ...extra,
+      });
+    } catch (e) {
+      if (isStopError(e)) throw e;
+      row.lastReason = 'quota_probe_error';
+      row.lastError = String(e?.message || e);
+      log(`⚠️ 目标「${row.target.name}」剩余次数探针失败：${row.lastError}（按本地配额继续）`, 'warn');
+      return;
+    }
+    const remainingRaw = probe && (probe.remaining !== undefined ? probe.remaining : probe.count);
+    const remaining = Number(remainingRaw);
+    row.quotaProbed = true;
+    if (!Number.isFinite(remaining)) {
+      row.lastReason = 'quota_probe_invalid';
+      log(`⚠️ 目标「${row.target.name}」剩余次数探针返回无效值（${String(remainingRaw)}），按本地配额继续`, 'warn');
+      return;
+    }
+    const clamped = Math.max(0, Math.min(row.target.quota, Math.round(remaining)));
+    if (clamped !== row.remaining) {
+      log(`🔎 目标「${row.target.name}」实测剩余次数 ${clamped}/${row.target.quota}，已校准本地配额（原 ${row.remaining}）`, 'info');
+    }
+    row.remaining = clamped;
+    if (clamped <= 0) {
+      row.status = 'completed';
+      row.lastReason = 'quota_exhausted';
+      log(`⏭ 目标「${row.target.name}」实测剩余次数 0/${row.target.quota}，直接标记完成并跳过`, 'success');
+    }
+  };
+
+  if (readQuota && probeMode === 'eager') {
     for (const row of ledger) {
-      if (row.status !== 'pending') continue;
-      if (typeof sdk?.checkStop === 'function') sdk.checkStop();
-      let probe = null;
-      try {
-        probe = await readQuota(row.target, { ...ctxBase, remaining: row.remaining, index: row.target.index });
-      } catch (e) {
-        if (isStopError(e)) throw e;
-        row.lastReason = 'quota_probe_error';
-        row.lastError = String(e?.message || e);
-        log(`⚠️ 目标「${row.target.name}」剩余次数探针失败：${row.lastError}（按本地配额继续）`, 'warn');
-        continue;
-      }
-      const remainingRaw = probe && (probe.remaining !== undefined ? probe.remaining : probe.count);
-      const remaining = Number(remainingRaw);
-      row.quotaProbed = true;
-      if (!Number.isFinite(remaining)) {
-        row.lastReason = 'quota_probe_invalid';
-        log(`⚠️ 目标「${row.target.name}」剩余次数探针返回无效值（${String(remainingRaw)}），按本地配额继续`, 'warn');
-        continue;
-      }
-      const clamped = Math.max(0, Math.min(row.target.quota, Math.round(remaining)));
-      if (clamped !== row.remaining) {
-        log(`🔎 目标「${row.target.name}」实测剩余次数 ${clamped}/${row.target.quota}，已校准本地配额（原 ${row.remaining}）`, 'info');
-      }
-      row.remaining = clamped;
-      if (clamped <= 0) {
-        row.status = 'completed';
-        row.lastReason = 'quota_exhausted';
-        log(`⏭ 目标「${row.target.name}」实测剩余次数 0/${row.target.quota}，直接标记完成并跳过`, 'success');
-      }
+      await probeRowQuota(row);
     }
     persist();
   }
@@ -379,6 +410,7 @@ async function runTargetFarm(sdk, opts = {}) {
   let totalConsumed = 0;
   let totalDeferrals = 0;
   let totalCooldownWaitMs = 0;
+  let lastExecutedTargetId = null;
   let currentRegion = options.startRegion !== undefined && options.startRegion !== null
     ? String(options.startRegion)
     : null;
@@ -389,6 +421,19 @@ async function runTargetFarm(sdk, opts = {}) {
 
   const unfinished = () => ledger.filter((r) => r.status === 'pending');
   const isReady = (row, now) => row.readyAt <= now;
+
+  const shouldStayOnRow = (row, now) => {
+    if (!row || row.status !== 'pending' || row.remaining <= 0) return false;
+    const pol = row.target.cooldownPolicy || 'rotate';
+    if (pol === 'rotate') return false;
+    const waitSec = Math.max(0, (row.readyAt - now) / 1000);
+    if (waitSec > maxWaitCooldownSec) return false;
+    if (pol === 'stay') return true;
+    // pol === 'auto': stay when travel cost exceeds stayTravelRatio of cooldown (switching loses time + risks nav failures)
+    const travel = Number(row.target.estimatedTravelSec || 0);
+    const refCooldown = Math.max(waitSec, Number(row.target.cooldownSec || 0));
+    return travel > 0 && refCooldown > 0 && travel >= refCooldown * stayTravelRatio;
+  };
 
   const pickNext = (now) => {
     const pool = unfinished();
@@ -447,7 +492,36 @@ async function runTargetFarm(sdk, opts = {}) {
       break;
     }
 
-    let row = pickNext(now);
+    // GAP-122: per-target mixed rotate/stay policy — when already on-site at a high-travel-cost target
+    // (cooldownPolicy='stay' or 'auto' with travel >= cooldown * stayTravelRatio), camp respawn until
+    // its quota finishes rather than burning 40~60s re-traveling!
+    let row = null;
+    if (lastExecutedTargetId) {
+      const currentRow = pool.find((r) => r.target.id === lastExecutedTargetId);
+      if (currentRow && shouldStayOnRow(currentRow, now)) {
+        const waitMs = Math.max(0, currentRow.readyAt - now);
+        if (waitMs <= 0) {
+          row = currentRow;
+        } else {
+          const waitSec = Math.round(waitMs / 100) / 10;
+          log(`🏕️ 目标「${currentRow.target.name}」采用原地蹲守（策略=${currentRow.target.cooldownPolicy}`
+            + (currentRow.target.estimatedTravelSec > 0 ? `，换场约 ${currentRow.target.estimatedTravelSec}s` : '')
+            + `），静候 ${waitSec}s 刷新后继续（剩余 ${currentRow.remaining} 次）`, 'info');
+          let remainingMs = waitMs;
+          const chunkCap = 1000;
+          while (remainingMs > 0) {
+            if (typeof sdk?.checkStop === 'function') sdk.checkStop();
+            const chunk = Math.min(chunkCap, remainingMs);
+            await sleepFn(chunk);
+            remainingMs -= chunk;
+            totalCooldownWaitMs += chunk;
+          }
+          continue;
+        }
+      }
+    }
+
+    if (!row) row = pickNext(now);
     if (!row) {
       // Every unfinished target is on cooldown → sleep exactly until the earliest one is ready.
       const minReadyAt = Math.min(...pool.map((r) => r.readyAt));
@@ -474,7 +548,30 @@ async function runTargetFarm(sdk, opts = {}) {
       }
     }
 
+    // GAP-115: lazy / per_region quota probing right before entering a target or region
+    if (readQuota && probeMode === 'lazy' && !row.quotaProbed) {
+      await probeRowQuota(row, { batchIndex: 0, batchTotal: 1 });
+      persist();
+      if (row.status !== 'pending') continue;
+    } else if (readQuota && probeMode === 'per_region' && !probedRegions.has(row.target.region)) {
+      const regKey = row.target.region;
+      probedRegions.add(regKey);
+      const regRows = ledger.filter((r) => r.status === 'pending' && !r.quotaProbed && r.target.region === regKey);
+      const regTargets = regRows.map((r) => r.target);
+      for (let bi = 0; bi < regRows.length; bi += 1) {
+        await probeRowQuota(regRows[bi], {
+          regionBatch: true,
+          regionTargets: regTargets,
+          batchIndex: bi,
+          batchTotal: regRows.length,
+        });
+      }
+      persist();
+      if (row.status !== 'pending') continue;
+    }
+
     const t = row.target;
+    const sameAsLastTarget = Boolean(lastExecutedTargetId && lastExecutedTargetId === t.id);
     const attemptNow = clock();
     totalRuns += 1;
     row.got += 1;
@@ -489,6 +586,8 @@ async function runTargetFarm(sdk, opts = {}) {
       remaining: row.remaining,
       consumed: row.consumed,
       failures: row.failures,
+      sameAsLastTarget,
+      lastTargetId: lastExecutedTargetId,
       target: t,
     };
 
@@ -503,6 +602,7 @@ async function runTargetFarm(sdk, opts = {}) {
 
     if (threw) {
       row.failures += 1;
+      lastExecutedTargetId = null;
       row.lastReason = 'exception';
       row.lastError = String(threw?.message || threw);
       if (row.failures >= maxTargetFailures) {
@@ -544,8 +644,17 @@ async function runTargetFarm(sdk, opts = {}) {
         log(`🕒 目标「${t.name}」暂未就绪（${row.lastReason}），延后 ${deferCooldown}s 重试`
           + `（延后 ${row.deferrals}/${maxCooldownDeferrals}，不计入失败熔断）`, 'info');
       }
+    } else if (res.skipTarget === true) {
+      // GAP-115: Permanent cycle-level skip/preserve (e.g. rare/protected spawn) without failure penalty or retry
+      row.status = 'skipped';
+      row.failures = 0;
+      row.lastError = '';
+      row.lastReason = String(res.reason || 'skipped_by_policy');
+      lastExecutedTargetId = null;
+      log(`🛡️ 目标「${t.name}」按策略跳过保留（${row.lastReason}），本周期不再重复访问并继续其余目标`, 'warn');
     } else if (res.ok !== true) {
       row.failures += 1;
+      lastExecutedTargetId = null;
       row.lastReason = String(res.reason || 'target_failed');
       row.lastError = String(res.reason || 'executeTarget 返回 ok !== true');
       const cooldown = Math.max(0, finiteOr(res.cooldownSec, t.cooldownSec));
@@ -575,6 +684,7 @@ async function runTargetFarm(sdk, opts = {}) {
         row.remaining = Math.max(0, row.remaining - consumed);
       }
       row.readyAt = attemptNow + Math.round(cooldown * 1000);
+      lastExecutedTargetId = t.id;
       if (row.remaining <= 0) {
         row.status = 'completed';
         log(`✅ 目标「${t.name}」配额刷空（累计 ${row.consumed}/${t.quota} 次），剩余冷却 ${cooldown}s 交给调度器切下一个`, 'success');
@@ -597,6 +707,7 @@ async function runTargetFarm(sdk, opts = {}) {
         totalDeferrals,
         totalTargets: targets.length,
         completedTargets: countByStatus('completed'),
+        skippedTargets: countByStatus('skipped'),
         abandonedTargets: countByStatus('abandoned'),
         pendingTargets: nextPool.length,
         nextReadyInSec,
@@ -625,6 +736,7 @@ async function runTargetFarm(sdk, opts = {}) {
     reason,
     totalTargets: targets.length,
     completedTargets: countByStatus('completed'),
+    skippedTargets: countByStatus('skipped'),
     abandonedTargets: countByStatus('abandoned'),
     pendingTargets: countByStatus('pending'),
     totalRuns,

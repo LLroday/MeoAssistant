@@ -599,3 +599,65 @@ test('GAP-99 No Dark Features: sdk-registry discovery, VALID_MEO_SUB_PROPS.ui an
   });
   assert.ok(noCutscene.warnings.some((w) => /isLoading 或 transitionTimeoutSec/.test(w)));
 });
+
+test('GAP-108 adaptive loading wait: mid-transition transient unknown waits up to transitionTimeoutSec without burning retries and runs settleSec POST-arrival', async () => {
+  const events = [];
+  let unknownPollsRemaining = 0;
+  let screen = 'esc_menu';
+  const sdk = {
+    log: () => {},
+    sleep: async (sec) => { events.push(`sleep:${sec}`); },
+  };
+  const res = await navigateTo(sdk, {
+    target: 'homestead',
+    pollIntervalMs: 15,
+    transitionTimeoutSec: 0.5,
+    stepRetries: 2,
+    detectCurrent: async () => {
+      if (unknownPollsRemaining > 0) {
+        unknownPollsRemaining -= 1;
+        events.push('poll:unknown');
+        return 'unknown';
+      }
+      events.push(`poll:${screen}`);
+      return screen;
+    },
+    screens: {
+      esc_menu: {
+        transitions: {
+          homestead: async () => {
+            events.push('click:homestead');
+            unknownPollsRemaining = 5; // 5 frames of colorful loading splash NOT matched by isLoading
+            screen = 'homestead';
+          },
+        },
+      },
+      homestead: { settleSec: 0.35 },
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.reason, 'reached');
+  assert.equal(res.retries, 0, 'transient mid-transition unknown must NOT trigger re-clicks or burn retries');
+  assert.equal(events.filter((e) => e === 'click:homestead').length, 1);
+  // Verify settleSec (0.35) happened AFTER `poll:homestead` arrival, NOT before polling!
+  const arrivedIdx = events.indexOf('poll:homestead');
+  const postSettleIdx = events.indexOf('sleep:0.35');
+  assert.ok(arrivedIdx > 0 && postSettleIdx > arrivedIdx, `post-arrival settle must run after arrival: ${JSON.stringify(events)}`);
+
+  // If unknown truly never resolves past transitionTimeoutSec, Fail-Loud unknown_stuck still triggers!
+  let stuckStep = 0;
+  const stuckRes = await navigateTo(makeSdk([]), {
+    target: 'homestead',
+    pollIntervalMs: 10,
+    transitionTimeoutSec: 0.04,
+    maxUnknownStreak: 2,
+    detectCurrent: () => (stuckStep === 0 ? 'esc_menu' : 'unknown'),
+    screens: {
+      esc_menu: { transitions: { homestead: async () => { stuckStep = 1; } } },
+      homestead: {},
+    },
+  });
+  assert.equal(stuckRes.ok, false);
+  assert.equal(stuckRes.reason, 'unknown_stuck');
+});

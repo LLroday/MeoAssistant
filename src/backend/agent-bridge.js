@@ -38,9 +38,10 @@ const KNOWLEDGE_VERIFICATION_LABELS = {
   hypothesis: '⚠️待核实假设',
 };
 
-function formatProjectKnowledgeMd(projectInfo) {
+function formatProjectKnowledgeMd(projectInfo, { linkedFlowId = '', maxFullItems = 12 } = {}) {
   const list = Array.isArray(projectInfo?.knowledge) ? projectInfo.knowledge : [];
-  const projLabel = projectInfo ? `${projectInfo.name} (\`${projectInfo.id}\`)` : '当前项目';
+  const projId = projectInfo?.id || 'global';
+  const projLabel = projectInfo ? `${projectInfo.name} (\`${projId}\`)` : '当前项目';
   const lines = [`## 目标应用/环境已知机制（项目知识库：${projLabel} · 必读）`];
   if (!list.length) {
     lines.push('- （当前项目尚未沉淀机制条目；若实机调试中发现特殊操控/界面/渲染规律，或用户告知了关键机制，请立即调用 `upsert_project_knowledge` 沉淀供全项目复用！）');
@@ -49,15 +50,47 @@ function formatProjectKnowledgeMd(projectInfo) {
   }
   const verifiedCount = list.filter((it) => it.verification && it.verification !== 'hypothesis').length;
   const hypothesisCount = list.length - verifiedCount;
-  if (hypothesisCount > 0) {
-    lines.push(`> ⚠️ **知识可信度提示**：共 ${list.length} 条（已证实 ${verifiedCount} 条，待核实假设 ${hypothesisCount} 条）。切勿将「待核实假设」当作确凿机制直接写死；核实或推翻后请调用 \`upsert_project_knowledge(..., verification, evidence, supersedes)\` 替换旧条目。`);
+  const lockedCount = list.filter((it) => it.locked).length;
+  lines.push(`> 知识库概览：共 **${list.length}** 条（已证实 ${verifiedCount} · 待核实假设 ${hypothesisCount}${lockedCount ? ` · 用户锁定 ${lockedCount}` : ''}）。支持按需检索：\`search_project_knowledge({ project_id: "${projId}", query: "..." })\` 与 \`get_project_knowledge({ project_id: "${projId}", ids: [...] })\`；切勿将「待核实假设」当作确凿机制直接写死，且已被用户锁定的条目不可静默覆写。`);
+
+  const linkedFull = linkedFlowId
+    ? list.filter((it) => Array.isArray(it.links?.flows) && it.links.flows.includes(linkedFlowId))
+    : [];
+  const linkedSet = new Set(linkedFull.map((it) => it.id));
+
+  if (list.length <= maxFullItems) {
+    list.forEach((it, idx) => {
+      const catLabel = KNOWLEDGE_CATEGORY_LABELS[it.category] || it.category || '机制';
+      const verLabel = KNOWLEDGE_VERIFICATION_LABELS[it.verification] || KNOWLEDGE_VERIFICATION_LABELS.hypothesis;
+      const lockTag = it.locked ? ' · 🔒已锁定' : '';
+      const evTag = it.evidence ? ` *(依据：${it.evidence})*` : '';
+      lines.push(`${idx + 1}. \`${it.id}\` **[${catLabel} · ${verLabel}${lockTag}] ${it.title}**：${it.detail}${evTag}`);
+    });
+  } else {
+    if (linkedFull.length > 0) {
+      lines.push('');
+      lines.push('### 本任务流直接关联机制（全文）');
+      linkedFull.forEach((it, idx) => {
+        const catLabel = KNOWLEDGE_CATEGORY_LABELS[it.category] || it.category || '机制';
+        const verLabel = KNOWLEDGE_VERIFICATION_LABELS[it.verification] || KNOWLEDGE_VERIFICATION_LABELS.hypothesis;
+        const lockTag = it.locked ? ' · 🔒已锁定' : '';
+        const evTag = it.evidence ? ` *(依据：${it.evidence})*` : '';
+        lines.push(`${idx + 1}. \`${it.id}\` **[${catLabel} · ${verLabel}${lockTag}] ${it.title}**：${it.detail}${evTag}`);
+      });
+    }
+    const rest = list.filter((it) => !linkedSet.has(it.id));
+    if (rest.length > 0) {
+      lines.push('');
+      lines.push(`### 项目知识目录索引（其余 ${rest.length} 条 · 按需调用 \`search_project_knowledge\` / \`get_project_knowledge\` 精读全文）`);
+      rest.forEach((it) => {
+        const catLabel = KNOWLEDGE_CATEGORY_LABELS[it.category] || it.category || '机制';
+        const verLabel = KNOWLEDGE_VERIFICATION_LABELS[it.verification] || KNOWLEDGE_VERIFICATION_LABELS.hypothesis;
+        const lockTag = it.locked ? ' 🔒' : '';
+        const tagStr = Array.isArray(it.tags) && it.tags.length ? ` [${it.tags.slice(0, 4).join(', ')}]` : '';
+        lines.push(`- \`${it.id}\` [${catLabel} · ${verLabel}${lockTag}] **${it.title}**${tagStr}`);
+      });
+    }
   }
-  list.forEach((it, idx) => {
-    const catLabel = KNOWLEDGE_CATEGORY_LABELS[it.category] || it.category || '机制';
-    const verLabel = KNOWLEDGE_VERIFICATION_LABELS[it.verification] || KNOWLEDGE_VERIFICATION_LABELS.hypothesis;
-    const evTag = it.evidence ? ` *(依据：${it.evidence})*` : '';
-    lines.push(`${idx + 1}. **[${catLabel} · ${verLabel}] ${it.title}**：${it.detail}${evTag}`);
-  });
   lines.push('');
   return lines;
 }
@@ -99,7 +132,7 @@ const MAX_HANDOFFS = 150;
 const KNOWN_WINDOW_PATTERNS = [
   { id: 'antigravity', name: 'Antigravity', match: /antigravity/i, priority: 100 },
   { id: 'codex', name: 'Codex', match: /\bcodex\b/i, priority: 95 },
-  { id: 'deepseek-harness', name: 'DeepSeek Harness', match: /deepseek/i, priority: 92 },
+  { id: 'deepseek-harness', name: 'DeepSeek Harness', match: /deepseek[\s_-]*harness|\bdsh\b/i, priority: 92 },
   { id: 'cindy', name: 'Cindy', match: /\bcindy\b/i, priority: 90 },
   { id: 'claude', name: 'Claude', match: /\bclaude\b/i, priority: 88 },
   { id: 'cursor', name: 'Cursor', match: /\bcursor\b/i, priority: 85 },
@@ -108,6 +141,17 @@ const KNOWN_WINDOW_PATTERNS = [
   { id: 'vscode', name: 'VS Code', match: /visual studio code/i, priority: 60 },
   { id: 'terminal', name: 'Windows Terminal / CLI', match: /windows terminal|powershell|cmd\.exe|mintty|warp|wezterm/i, priority: 50 },
 ];
+
+const BROWSER_PROCESS_RE = /^(chrome|msedge|firefox|brave|opera|vivaldi|arc|360chrome|360se|qqbrowser|sogouexplorer|liebao|chromium|browser)(\.exe)?$/i;
+const BROWSER_TITLE_SUFFIX_RE = /\s[-–—]\s(google chrome|microsoft\s*edge|mozilla firefox|brave|opera|vivaldi|360极速浏览器|qq浏览器)\s*$/i;
+
+function isWebBrowserWindow(w) {
+  const proc = String(w?.process_name || w?.processName || '').trim().toLowerCase();
+  if (proc && BROWSER_PROCESS_RE.test(proc)) return true;
+  const title = String(w?.title || '').trim();
+  if (title && BROWSER_TITLE_SUFFIX_RE.test(title)) return true;
+  return false;
+}
 
 const KNOWN_CLI_PRESETS = [
   {
@@ -200,6 +244,7 @@ function createAgentBridge({
   collectionStore,
   configStore,
   runner,
+  uiGraphStore = null,
   broadcast,
 }) {
   const DATA_DIR = path.resolve(dataDir);
@@ -363,12 +408,13 @@ function createAgentBridge({
       }
     }
 
-    // 2. Auto-detected running local Agent windows
+    // 2. Auto-detected running local Agent windows (skip web browsers so API doc tabs never false-match)
     const autoWinMatches = [];
     for (const w of windows) {
       const title = String(w.title || '').trim();
       if (!title || seenHwnd.has(w.hwnd)) continue;
       if (/妙妙助手|Meo Assistant/i.test(title)) continue;
+      if (isWebBrowserWindow(w)) continue;
       for (const pat of KNOWN_WINDOW_PATTERNS) {
         if (pat.match.test(title)) {
           autoWinMatches.push({
@@ -529,7 +575,7 @@ function createAgentBridge({
       lines.push(...formatFlowSpecMd(flowBrief.spec, flowBrief.description));
     }
     if (projectInfo) {
-      lines.push(...formatProjectKnowledgeMd(projectInfo));
+      lines.push(...formatProjectKnowledgeMd(projectInfo, { linkedFlowId: flowBrief?.id || '' }));
     }
     if (liveShotPath) {
       lines.push('## 附带实时窗口截图');
@@ -559,23 +605,56 @@ function createAgentBridge({
     return `${lines.join('\n')}\n`;
   }
 
-  function buildReviewBriefMd({ taskId, review, projectInfo, flowBrief, subflowBrief, runInfo, stats, logs, screenshotPath }) {
+  function formatEngineAndGraphContextMd({ engineReadiness = null, uiGraphs = [], projectId = '' } = {}) {
+    const lines = [];
+    if (engineReadiness) {
+      const degs = Array.isArray(engineReadiness.degradations) ? engineReadiness.degradations : [];
+      const stLabel = engineReadiness.status === 'full_power' ? '满血就绪（full_power）' : `已降级（${engineReadiness.status || 'degraded'}）`;
+      lines.push('## 引擎满血就绪状态');
+      lines.push(`- **整体状态**: ${stLabel} | **OCR 通道**: \`${engineReadiness.ocr_effective_backend || '-'}\` | **视觉内核**: \`${engineReadiness.vision_effective_backend || '-'}\``);
+      if (degs.length > 0) {
+        for (const d of degs.slice(0, 5)) {
+          lines.push(`- **[${d.severity || 'warn'} · ${d.area || 'engine'}]** ${d.reason}${d.hint ? `（建议：${d.hint}）` : ''}`);
+        }
+      }
+      lines.push('');
+    }
+    const graphs = Array.isArray(uiGraphs) ? uiGraphs : [];
+    if (graphs.length > 0) {
+      lines.push(`## 项目界面路由图（共 ${graphs.length} 张 · 导航排错优先核查）`);
+      for (const g of graphs.slice(0, 8)) {
+        lines.push(`- \`${g.id}\` **${g.name || g.id}**（${g.screen_count || 0} 界面 / ${g.edge_count || 0} 跳转边，基准 ${g.reference_width || 1920}×${g.reference_height || 1080}）— 可调 \`get_ui_graph\` / \`validate_ui_graph\` / \`test_ui_route\``);
+      }
+      lines.push('');
+    } else if (projectId && projectId !== 'global') {
+      lines.push('## 项目界面路由图');
+      lines.push('- （当前项目暂无绑定界面图；如存在多页切换需求，可用 `list_ui_graphs` 检查全局图谱）');
+      lines.push('');
+    }
+    return lines;
+  }
+
+  function buildReviewBriefMd({
+    taskId, review, projectInfo, flowBrief, subflowBrief, runInfo, stats, logs,
+    keyLogs = [], perfSummary = null, engineReadiness = null, uiGraphs = [], artifacts = [], screenshotPath,
+  }) {
     const lines = [];
     lines.push(`# 妙妙助手 AI 运行审查任务（${taskId}）`);
     lines.push('');
     lines.push(`- **Review ID**: \`${review.id}\``);
-    lines.push(`- **任务流**: ${flowBrief?.name || review.flow_id} (\`${review.flow_id}\`)`);
-    if (review.run_id) lines.push(`- **Run ID**: \`${review.run_id}\``);
+    lines.push(`- **任务流**: ${flowBrief?.name || review.flow_id} (\`${review.flow_id}\`) · 模式: \`${flowBrief?.mode || review.flow_mode || 'blueprint'}\``);
+    if (review.run_id) lines.push(`- **Run ID**: \`${review.run_id}\`${runInfo?.historical ? '（历史已落盘运行）' : ''}`);
     lines.push(`- **触发来源**: ${review.source} | **原因**: ${review.reason}`);
     if (review.note) lines.push(`- **补充说明**: ${review.note}`);
     lines.push(`- **介入模式**: ${review.mode}`);
     if (screenshotPath) lines.push(`- **现场窗口截图**: \`${screenshotPath}\``);
     lines.push('');
+    lines.push(...formatEngineAndGraphContextMd({ engineReadiness, uiGraphs, projectId: projectInfo?.id || review.project || '' }));
     if (flowBrief) {
       lines.push(...formatFlowSpecMd(flowBrief.spec, flowBrief.description));
     }
     if (projectInfo) {
-      lines.push(...formatProjectKnowledgeMd(projectInfo));
+      lines.push(...formatProjectKnowledgeMd(projectInfo, { linkedFlowId: flowBrief?.id || '' }));
     }
     if (runInfo) {
       lines.push('## 当前运行快照');
@@ -584,8 +663,28 @@ function createAgentBridge({
       lines.push(`- 运行变量: \`${JSON.stringify(trimValue(runInfo.variables || {}, 200))}\``);
       lines.push('');
     }
+    if (perfSummary) {
+      lines.push('## 性能与耗时画像（get_run_perf）');
+      lines.push(`- 总耗时: **${((perfSummary.elapsed_ms || 0) / 1000).toFixed(1)}s** | 延时占比: ${perfSummary.delay_share_pct || 0}% | 视觉/OCR 占比: ${perfSummary.vision_share_pct || 0}% | 失败步数: ${perfSummary.failed_steps || 0}`);
+      if (Array.isArray(perfSummary.bottleneck_hints) && perfSummary.bottleneck_hints.length) {
+        lines.push(`- 瓶颈提示: ${perfSummary.bottleneck_hints.join('；')}`);
+      }
+      if (perfSummary.script_breakdown) {
+        lines.push(`- 脚本 API 剖析: \`${JSON.stringify(trimValue(perfSummary.script_breakdown, 260))}\``);
+      }
+      lines.push('');
+    }
     if (subflowBrief) {
       lines.push(`## 当前执行子流程: ${subflowBrief.name} (\`${subflowBrief.id}\`)`);
+      lines.push('');
+    }
+    if (Array.isArray(keyLogs) && keyLogs.length) {
+      lines.push('## 关键告警与错误日志');
+      lines.push('```text');
+      for (const l of keyLogs.slice(-20)) {
+        lines.push(`[${l.level || 'warn'}] ${l.node_id ? `(${l.node_id}) ` : ''}${l.message}`);
+      }
+      lines.push('```');
       lines.push('');
     }
     if (logs && logs.length) {
@@ -597,14 +696,22 @@ function createAgentBridge({
       lines.push('```');
       lines.push('');
     }
+    if (Array.isArray(artifacts) && artifacts.length) {
+      lines.push(`## 运行产物与截图（共 ${artifacts.length} 项）`);
+      for (const art of artifacts.slice(-6)) {
+        lines.push(`- ${art.title || art.label || art.file || art.type || '产物'}${art.url ? ` (${art.url})` : ''}`);
+      }
+      lines.push('');
+    }
     lines.push('## 审查与回写步骤（meo-assistant MCP）');
-    lines.push(`1. 调用 \`get_agent_task(task_id="${taskId}", include_images=true)\` 读取完整现场上下文与窗口截图；需要实时信息时可调用 \`watch_run\` / \`capture_run_screenshot\` / \`get_flow\`。`);
-    lines.push(`2. 完成诊断后，**务必调用** \`submit_review_result(review_id="${review.id}", diagnosis="...", severity="info|warn|critical", decision="continue|retry|pause|stop|restart", proposal={ flow_id, summary, ops })\` 将结论回写到妙妙助手！`);
-    lines.push('3. 妙妙助手收到回写后将立即更新「AI 审查」面板，并按 `decision` / `mode` 自动恢复、停止、重启或应用修复。');
+    lines.push(`1. 调用 \`get_agent_task(task_id="${taskId}", include_images=true)\` 读取完整现场上下文与窗口截图；排查时优先确认引擎满血状态（\`get_ai_status\`），按需调 \`get_flow\` / \`get_run_perf\` / \`search_project_knowledge\` / \`get_ui_graph\` / \`inspect_screen_region\`。`);
+    lines.push(`2. 若要提出修改建议：蓝图流用节点 ops，**MeoScript 脚本流请用 \`{ op: "set_script", script: "..." }\`**；修改前建议先确认不触碰红线并可通过 \`validate_flow\`。`);
+    lines.push(`3. 完成诊断后，**务必调用** \`submit_review_result(review_id="${review.id}", diagnosis="...", severity="info|warn|critical", decision="continue|retry|pause|stop|restart", proposal={ flow_id, summary, ops }, knowledge_proposals=[...], ui_graph_hints=[...])\` 将结论回写到妙妙助手！`);
+    lines.push('4. 妙妙助手收到回写后将立即更新「AI 审查中心」（含脚本行级 Diff 预览、知识库草案与界面图跳转线索），并按 `decision` / `mode` 自动处理。');
     return `${lines.join('\n')}\n`;
   }
 
-  function buildLiveDebugBriefMd({ taskId, debugSession, projectInfo, flowBrief, goal }) {
+  function buildLiveDebugBriefMd({ taskId, debugSession, projectInfo, flowBrief, goal, engineReadiness = null, uiGraphs = [] }) {
     const ds = debugSession || {};
     const mode = ['full', 'unblock', 'speed'].includes(ds.review_mode) ? ds.review_mode : 'full';
     const effSpec = normalizeFlowSpec(ds.spec_snapshot || flowBrief?.spec);
@@ -614,16 +721,19 @@ function createAgentBridge({
       `- **协作任务 ID**: \`${taskId}\``,
       `- **实机调试会话 ID**: \`${ds.id || ''}\``,
       `- **审查模式**: \`${mode}\` — **${REVIEW_MODE_LABELS[mode]}**`,
-      `- **目标任务流**: ${flowBrief?.name || ds.flow_name || ds.flow_id} (\`${ds.flow_id || ''}\`)`,
+      `- **目标任务流**: ${flowBrief?.name || ds.flow_name || ds.flow_id} (\`${ds.flow_id || ''}\`) · 模式: \`${flowBrief?.mode || ds.flow_mode || 'blueprint'}\``,
       `- **运行环境**: \`${ds.execution_mode || 'local'}\`${ds.execution_mode === 'child_session' ? '（Windows 子会话真后台，宿主桌面无干扰）' : '（本机前台穿透）'}`,
       `- **迭代预算**: 最多 **${ds.max_rounds || 5} 轮**（单节点卡死检测阈值：**${ds.stall_seconds || 20} 秒**）`,
+      `- **调试前基线快照**: \`${ds.baseline_snapshot_ts || '已留存'}\`（用户可随时在审查中心一键回滚）`,
       `- **本次调试目标**: ${goal || ds.goal || '真实运行并持续盯屏修复卡住/报错点，直到验收通过。'}`,
       '',
+      ...formatEngineAndGraphContextMd({ engineReadiness: engineReadiness || ds.engine_readiness, uiGraphs, projectId: projectInfo?.id || ds.project || '' }),
       ...formatFlowSpecMd(effSpec, flowBrief?.description || ''),
-      ...formatProjectKnowledgeMd(projectInfo),
+      ...formatProjectKnowledgeMd(projectInfo, { linkedFlowId: flowBrief?.id || ds.flow_id || '' }),
       '## 环境机制利用与证据驱动求真规则（避免在错误假设里盲试）',
-      '1. **先核查已知机制与可信度**：设计修复或提速方案前，先阅读上方项目知识库，严格区分「已证实」与「待核实假设」；不确定按键/动作是否有效时，优先调用 `probe_action_effect` 1 秒因果实测，不要盲猜重试。',
-      '2. **多模态信号与基线对照**：若纯视觉识别噪声大或误报高，主动检查是否更适合引入 WASAPI 进程音频（`meo.audio.*`）、光标锁定态（`cursor_state`）、局部时序差分（`roi_diff`）或音画融合（`fusions`），必要时用 `start_demo_recording` + `analyze_demo_triggers` + `evaluate_sensors_on_demo` 离线标定，并用 `compare_run_with_baseline` 客观对标基线。',
+      '0. **先查满血与界面路由图**：若出现 OCR 漏字、找图慢或界面跳转失灵，先核查上方引擎满血状态（或调 `get_ai_status` / `get_ocr_status`）与项目界面路由图（`get_ui_graph` / `validate_ui_graph` / `test_ui_route`），不要把环境降级或路由图锚点漂移误当成脚本代码问题乱打补丁；若改动了引擎 `src/` 代码，用 `reload_engine` 热重载后单点复测。',
+      '1. **先核查已知机制与可信度**：设计修复或提速方案前，先阅读上方项目知识库（支持 `search_project_knowledge` BM25 精准检索），严格区分「已证实」与「待核实假设」；不确定按键/动作是否有效时，优先调用 `probe_action_effect` 1 秒因果实测，不要盲猜重试。',
+      '2. **多模态信号与基线对照**：若纯视觉识别噪声大或误报高，主动检查是否更适合引入 WASAPI 进程音频（`meo.audio.*`）、光标锁定态（`cursor_state`）、局部时序差分（`roi_diff`）或音画融合（`fusions`），实时控制场景核查 `ruleEfficacy` / 回执有效率，必要时用 `start_demo_recording` + `analyze_demo_triggers` + `evaluate_sensors_on_demo` 离线标定，并用 `compare_run_with_baseline` 客观对标基线。',
       '3. **连卡 2 轮主动请教机制**：如果同一个奇怪的物理、操控或界面现象连续修改 2 轮仍未破局，**不要继续盲改参数**——暂停并向用户明确询问“目标应用/游戏在此处是否存在未记录的特殊机制（如长按触发自动续跑、切换型按钮、特殊状态锁等）”。',
       `4. **新机制立刻沉淀并清理旧假设**：一旦用户告知关键机制或你在实机/探针中证实了可复用的应用/界面规律，立即调用 \`upsert_project_knowledge({ project_id: "${projectInfo?.id || ds.project || 'global'}", category: "controls|mechanics|ui_quirks|timing|pitfalls|workflow|strategy", title: "...", detail: "...", source: "live_debug", verification: "verified_probe|verified_user|verified_doc", evidence: "...", supersedes: [...] })\` 写入项目知识库；交付结论时须诚实报告已证实项、剩余 \`heuristic\` 假设与规则有效率（\`ruleEfficacy\`）。`,
       '',
@@ -867,6 +977,12 @@ function createAgentBridge({
           : (kind === 'create_flow' ? `新建任务流（${projectInfo?.name || projectId}）`
             : (flowBrief ? `优化任务流：${flowBrief.name}` : '妙妙助手 AI 协作任务'))));
 
+    const resolvedUiGraphs = Array.isArray(payload.ui_graphs)
+      ? payload.ui_graphs
+      : (uiGraphStore && typeof uiGraphStore.list === 'function'
+        ? (() => { try { return uiGraphStore.list({ project: projectInfo?.id || projectId || 'global' }); } catch { return []; } })()
+        : []);
+
     let briefMd = '';
     if (kind === 'live_debug') {
       briefMd = buildLiveDebugBriefMd({
@@ -875,6 +991,8 @@ function createAgentBridge({
         projectInfo,
         flowBrief,
         goal,
+        engineReadiness: payload.engine_readiness || payload.debug_session?.engine_readiness || null,
+        uiGraphs: resolvedUiGraphs,
       });
     } else if (kind === 'material_bundle' && col) {
       briefMd = buildMaterialBriefMd({ taskId, col, goal, intent, projectInfo, flowBrief, interactive });
@@ -888,6 +1006,11 @@ function createAgentBridge({
         runInfo: payload.run_info || null,
         stats: payload.stats || null,
         logs: payload.logs || [],
+        keyLogs: payload.key_logs || [],
+        perfSummary: payload.perf_summary || null,
+        engineReadiness: payload.engine_readiness || null,
+        uiGraphs: resolvedUiGraphs,
+        artifacts: payload.artifacts || [],
         screenshotPath: liveShotPath,
       });
     } else {

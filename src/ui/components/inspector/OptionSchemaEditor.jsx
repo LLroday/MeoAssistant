@@ -13,6 +13,7 @@ const OPT_TYPES = [
   { value: 'flow', label: '子流程 (flow)' },
   { value: 'priority_list', label: '优先级排序列表 (priority_list)' },
   { value: 'strategy_list', label: '生产产物策略列表 (strategy_list)' },
+  { value: 'plan_list', label: '排班/队列计划列表 (plan_list)' },
 ];
 
 export default function OptionSchemaEditor({

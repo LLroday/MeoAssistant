@@ -754,6 +754,9 @@ internal static partial class Program
             }
             _audioRecorded = null;
             _audioRecordEnabled = false;
+            _audioRing = null;
+            _audioRingPos = 0;
+            _audioTotalSamples = 0;
         }
         string savedPath = "";
         int recCount = recCopy != null ? recCopy.Count : 0;

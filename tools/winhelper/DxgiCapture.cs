@@ -139,6 +139,17 @@ internal static partial class Program
         _dxgiHasFrame = false;
     }
 
+    private static bool ReleaseIdleDxgi()
+    {
+        lock (DxgiLock)
+        {
+            bool wasActive = (_dxgiDevice != IntPtr.Zero || _dxgiStaging != IntPtr.Zero || _dxgiReuseBuf != null);
+            DisposeDxgiLocked();
+            _dxgiReuseBuf = null;
+            return wasActive;
+        }
+    }
+
     private static bool EnsureDxgiLocked()
     {
         if (_dxgiDupl != IntPtr.Zero && _dxgiDevice != IntPtr.Zero && _dxgiContext != IntPtr.Zero)

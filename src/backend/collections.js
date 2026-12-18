@@ -408,7 +408,10 @@ function createCollectionStore({ dataDir, storage, broadcast }) {
     }
     const buf = await fsp.readFile(srcPath);
     const baseName = String(assetName || '').trim() || safeName(item.title || item.id, '.png');
-    const savedAsset = await storage.saveAssetBuffer(baseName, buf);
+    const savedAsset = await storage.saveAssetBuffer(baseName, buf, {
+      project: col.project || '',
+      note: item.note || item.title || '',
+    });
     item.promoted_asset = savedAsset.name;
     writeCollectionSync(col);
     broadcast?.({ type: 'assets_updated', asset: savedAsset.name });

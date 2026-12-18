@@ -22,14 +22,15 @@ function executionModeBadge(executionMode, inputMode) {
 }
 
 function MainFlowCard({
-  flowSummary, isRunning, activeRun = null, isPinned = false, flowSchedule, now, onRun, onStop, onEdit, onSaveDefaults, onCancelSchedule,
-  catalogBar = null, childSessionStatus = null, onToggleChildPreview, toast,
+  flowSummary, isRunning, activeRun = null, isPinned = false, isSolo = false, flowSchedule, now, onRun, onStop, onEdit, onSaveDefaults, onCancelSchedule,
+  catalogBar = null, childSessionStatus = null, onToggleChildPreview, onOpenRouteStudio = null, toast,
 }) {
   const [fullFlow, setFullFlow] = useState(null);
   const [optValues, setOptValues] = useState({});
   const [paramValues, setParamValues] = useState({});
   const supportsChild = (fullFlow?.supports_child_session ?? flowSummary.supports_child_session) !== false;
   const [paramsOpen, setParamsOpen] = useState(false);
+  const [descExpanded, setDescExpanded] = useState(false);
   const [savingOpt, setSavingOpt] = useState(false);
   const [savingParam, setSavingParam] = useState(false);
   const [autoSaveStatus, setAutoSaveStatus] = useState('');
@@ -167,9 +168,22 @@ function MainFlowCard({
   const huBadge = huLabelMap[huMode] || '';
 
   const isRichCard = useMemo(
-    () => (fullFlow?.options || []).some((o) => o?.type === 'priority_list' || o?.type === 'strategy_list'),
+    () => (fullFlow?.options || []).some((o) => o?.type === 'priority_list' || o?.type === 'strategy_list' || o?.type === 'plan_list'),
     [fullFlow],
   );
+
+  const cleanWindowLabel = useMemo(() => {
+    const raw = String(flowSummary.window_title || '').trim();
+    if (!raw) return '';
+    if (!raw.startsWith('=')) return raw;
+    // Best-effort resolve simple "=opt.game_branch == 'local' ? param.a : param.b" or "=param.x"
+    const branch = String(optValues?.game_branch || '').trim();
+    if (branch === 'local' && paramValues?.local_window_title) return String(paramValues.local_window_title);
+    if (branch === 'cloud' && paramValues?.cloud_window_title) return String(paramValues.cloud_window_title);
+    const paramRef = raw.match(/^=\s*param\.([a-zA-Z0-9_]+)\s*$/);
+    if (paramRef && paramValues?.[paramRef[1]]) return String(paramValues[paramRef[1]]);
+    return '';
+  }, [flowSummary.window_title, optValues, paramValues]);
 
   const launchFlow = async (executionMode, dryRun = false) => {
     await flushPendingSaves();
@@ -177,10 +191,10 @@ function MainFlowCard({
   };
 
   return (
-    <div ref={cardRef} className={`dash-card ${isRunning ? 'running' : ''} ${isPinned ? 'pinned' : ''} ${isRichCard ? 'wide' : ''}`}>
+    <div ref={cardRef} className={`dash-card ${isRunning ? 'running' : ''} ${isPinned ? 'pinned' : ''} ${(isRichCard || isPinned || isSolo) ? 'wide' : ''}`}>
       <div className="dash-card-head">
-        <div className="dash-card-title-wrap">
-          <div className="row gap-6 wrap">
+        <div className="dash-card-title-row">
+          <div className="dash-card-badges">
             <span className="kind-badge main">主</span>
             {flowSummary.mode === 'script' && <span className="kind-badge script">JS</span>}
             {isPinned && (
@@ -201,60 +215,73 @@ function MainFlowCard({
                 {huBadge}
               </span>
             )}
-            <h3 className="dash-card-title">{flowSummary.name}</h3>
           </div>
-          <div className="dash-card-meta">
-            <span>{flowSummary.nodes} 节点</span>
-            {flowSummary.folder && <span>· {flowSummary.folder}</span>}
-            {flowSummary.window_title && <span>· {flowSummary.window_title}</span>}
-            <span>· 更新于 {formatAgo(flowSummary.updated_at)}</span>
-          </div>
+          <h3 className="dash-card-title" title={flowSummary.name}>{flowSummary.name}</h3>
         </div>
 
-        {/* Top-mounted quick launch actions: zero scroll required */}
+        <div className="dash-card-meta">
+          {flowSummary.mode !== 'script' && flowSummary.nodes > 0 && (
+            <span className="dash-meta-item">{flowSummary.nodes} 节点</span>
+          )}
+          {flowSummary.folder && <span className="dash-meta-item">{flowSummary.folder}</span>}
+          {cleanWindowLabel && (
+            <span className="dash-meta-item dash-meta-win" title={`目标窗口：${cleanWindowLabel}`}>
+              <Monitor size={11} /> {cleanWindowLabel}
+            </span>
+          )}
+          <span className="dash-meta-item">更新于 {formatAgo(flowSummary.updated_at)}</span>
+        </div>
+
+        {/* Dedicated sleek action bar: never squeezes the title */}
         <div className="dash-card-top-actions">
-          {isRunning ? (
-            <>
-              {activeRun?.execution_mode === 'child_session' && childOnline && onToggleChildPreview && (
+          <div className="dash-card-actions-primary">
+            {isRunning ? (
+              <>
+                {activeRun?.execution_mode === 'child_session' && childOnline && onToggleChildPreview && (
+                  <button
+                    type="button"
+                    className={`btn small ${previewVisible ? 'accent' : ''}`}
+                    onClick={onToggleChildPreview}
+                    title={previewVisible ? '隐藏子会话预览窗口' : '打开子会话实时预览窗口查看画面'}
+                  >
+                    {previewVisible ? <EyeOff size={13} /> : <Eye size={13} />} {previewVisible ? '隐藏预览' : '预览子会话'}
+                  </button>
+                )}
+                {activeRun?.run_id && onStop && (
+                  <button type="button" className="btn small danger" onClick={() => onStop(activeRun.run_id)}>
+                    <Square size={12} /> 停止运行
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
                 <button
                   type="button"
-                  className={`btn small ${previewVisible ? 'accent' : ''}`}
-                  onClick={onToggleChildPreview}
-                  title={previewVisible ? '隐藏子会话预览窗口' : '打开子会话实时预览窗口查看画面'}
+                  className="btn small primary"
+                  onClick={() => launchFlow('local', false)}
+                  title="在本机运行模式（默认前台点击穿透）下立即启动"
                 >
-                  {previewVisible ? <EyeOff size={13} /> : <Eye size={13} />} {previewVisible ? '隐藏预览' : '预览子会话'}
+                  <Play size={13} /> 本机运行
                 </button>
-              )}
-              {activeRun?.run_id && onStop && (
-                <button type="button" className="btn small danger" onClick={() => onStop(activeRun.run_id)}>
-                  <Square size={12} /> 停止运行
-                </button>
-              )}
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="btn small primary"
-                onClick={() => launchFlow('local', false)}
-                title="在本机运行模式（默认前台点击穿透）下立即启动"
-              >
-                <Play size={13} /> 本机运行
-              </button>
-              {supportsChild && (
-                <button
-                  type="button"
-                  className="btn small cs-launch-btn"
-                  onClick={() => launchFlow('child_session', false)}
-                  title={childOnline
-                    ? '在已连接的 Windows 子会话内真后台无感启动'
-                    : (childAutoConnect ? '在 Windows 子会话内启动（未连接时将自动连接子会话）' : '在 Windows 子会话内启动（需先连接子会话）')}
-                >
-                  <MonitorCog size={13} />
-                  <span>子会话运行</span>
-                  <span className={`tb-cs-dot ${childOnline ? 'online' : ''}`} />
-                </button>
-              )}
+                {supportsChild && (
+                  <button
+                    type="button"
+                    className="btn small cs-launch-btn"
+                    onClick={() => launchFlow('child_session', false)}
+                    title={childOnline
+                      ? '在已连接的 Windows 子会话内真后台无感启动'
+                      : (childAutoConnect ? '在 Windows 子会话内启动（未连接时将自动连接子会话）' : '在 Windows 子会话内启动（需先连接子会话）')}
+                  >
+                    <MonitorCog size={13} />
+                    <span>子会话运行</span>
+                    <span className={`tb-cs-dot ${childOnline ? 'online' : ''}`} />
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+          <div className="dash-card-actions-secondary">
+            {!isRunning && (
               <button
                 type="button"
                 className="btn small ghost"
@@ -263,16 +290,16 @@ function MainFlowCard({
               >
                 <FlaskConical size={13} /> 试运行
               </button>
-            </>
-          )}
-          <button
-            type="button"
-            className="btn small ghost"
-            onClick={async () => { await flushPendingSaves(); onEdit(flowSummary.id); }}
-            title="打开蓝图 / 脚本编辑器"
-          >
-            <GitBranch size={13} /> 编辑
-          </button>
+            )}
+            <button
+              type="button"
+              className="btn small ghost"
+              onClick={async () => { await flushPendingSaves(); onEdit(flowSummary.id); }}
+              title="打开蓝图 / 脚本编辑器"
+            >
+              <GitBranch size={13} /> 编辑
+            </button>
+          </div>
         </div>
       </div>
 
@@ -287,7 +314,13 @@ function MainFlowCard({
       )}
 
       {flowSummary.description && (
-        <p className="dash-card-desc">{flowSummary.description}</p>
+        <p
+          className={`dash-card-desc ${descExpanded ? 'expanded' : 'clamped'}`}
+          title={descExpanded ? '点击收起简介' : `${flowSummary.description}\n（点击展开全文）`}
+          onClick={() => setDescExpanded((v) => !v)}
+        >
+          {flowSummary.description}
+        </p>
       )}
 
       {fullFlow && (fullFlow.options || []).length > 0 && (
@@ -302,6 +335,8 @@ function MainFlowCard({
           saving={savingOpt}
           autoSaveStatus={autoSaveStatus}
           catalogBar={catalogBar}
+          projectId={flowSummary.project || fullFlow?.project || ''}
+          onOpenRouteStudio={onOpenRouteStudio}
           compact
         />
       )}
@@ -380,6 +415,7 @@ export default function Dashboard({
   onOpenChildSession,
   onToggleChildPreview,
   onOpenRunLogs,
+  onOpenRouteStudio,
   toast,
 }) {
   const [recentReviews, setRecentReviews] = useState([]);
@@ -624,6 +660,7 @@ export default function Dashboard({
                 isRunning={runningFlowIds.has(f.id)}
                 activeRun={activeRunByFlowId.get(f.id) || null}
                 isPinned={f.id === pinnedFlowId}
+                isSolo={mainFlows.length === 1}
                 flowSchedule={scheduleByFlowId.get(f.id) || null}
                 now={now}
                 onRun={onRunFlow}
@@ -638,6 +675,7 @@ export default function Dashboard({
                 } : null}
                 childSessionStatus={childSessionStatus}
                 onToggleChildPreview={onToggleChildPreview}
+                onOpenRouteStudio={onOpenRouteStudio}
                 toast={toast}
               />
             ))}

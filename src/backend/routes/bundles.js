@@ -2,16 +2,27 @@
 
 const { sendJson } = require('../http/util');
 const { exportBundle, importBundle } = require('../bundles');
+const { runBundleEnvCheck } = require('../bundle-env-check');
 
 function registerBundleRoutes(router) {
   router.add('POST', '/api/bundles/export', async (ctx) => {
     const body = await ctx.body();
-    const { storage, customNodeStore, sidecarStore, projectStore, dataDir } = ctx.services;
+    const {
+      storage, customNodeStore, sidecarStore, projectStore, uiGraphStore, autoTaskManager, dataDir,
+    } = ctx.services;
+    const autoTaskIds = Array.isArray(body?.auto_task_ids)
+      ? body.auto_task_ids
+      : (body?.auto_task_id ? [body.auto_task_id] : []);
     const bundle = await exportBundle(
-      { storage, customNodeStore, sidecarStore, projectStore, dataDir },
+      { storage, customNodeStore, sidecarStore, projectStore, uiGraphStore, autoTaskManager, dataDir },
       {
         flowIds: Array.isArray(body?.flow_ids) ? body.flow_ids : (body?.flow_id ? [body.flow_id] : []),
         projectId: body?.project_id || '',
+        autoTaskIds,
+        includeAutoTasks: body?.include_auto_tasks !== false,
+        includeKnowledge: body?.include_knowledge !== false,
+        sanitize: body?.sanitize !== false,
+        stripLocalPaths: body?.strip_local_paths !== false,
         includeDataFiles: Array.isArray(body?.include_data_files) ? body.include_data_files : [],
         includeSidecars: body?.include_sidecars !== false,
         maxFileBytes: body?.max_file_bytes,
@@ -25,25 +36,70 @@ function registerBundleRoutes(router) {
   });
 
   router.add('POST', '/api/bundles/import', async (ctx) => {
-    const body = await ctx.body(120 * 1024 * 1024);
-    const { storage, customNodeStore, sidecarStore, projectStore, dataDir, broadcast } = ctx.services;
+    const body = await ctx.body(140 * 1024 * 1024);
+    const {
+      storage, customNodeStore, sidecarStore, projectStore, uiGraphStore,
+      autoTaskManager, runner, childSession, dataDir, broadcast,
+    } = ctx.services;
     const bundle = body?.bundle && typeof body.bundle === 'object' ? body.bundle : body;
     const result = await importBundle(
-      { storage, customNodeStore, sidecarStore, projectStore, dataDir },
+      { storage, customNodeStore, sidecarStore, projectStore, uiGraphStore, autoTaskManager, dataDir },
       bundle,
       {
         targetProject: body?.target_project || '',
         conflict: body?.conflict || 'overwrite',
+        disableAutoTaskTriggers: body?.disable_auto_task_triggers !== false,
       },
     );
-    broadcast({ type: 'library_updated', source: 'bundle_import' });
-    if (result.imported.custom_nodes.length) {
-      broadcast({ type: 'node_types_updated' });
+    broadcast?.({ type: 'library_updated', source: 'bundle_import' });
+    if (result.imported.ui_graphs?.length) {
+      broadcast?.({ type: 'ui_graph_updated', source: 'bundle_import' });
     }
-    if (result.imported.assets.length) {
-      broadcast({ type: 'assets_updated' });
+    if (result.imported.custom_nodes?.length) {
+      broadcast?.({ type: 'node_types_updated' });
     }
-    sendJson(ctx.res, 200, result);
+    if (result.imported.assets?.length) {
+      broadcast?.({ type: 'assets_updated' });
+    }
+    if (result.imported.auto_tasks?.length && autoTaskManager?.getSnapshot) {
+      broadcast?.({ type: 'auto_tasks_updated', ...autoTaskManager.getSnapshot() });
+    }
+    if (result.imported.knowledge?.length) {
+      broadcast?.({ type: 'knowledge_updated', project_id: result.project_id });
+    }
+
+    let envCheck = null;
+    if (body?.run_env_check !== false) {
+      envCheck = await runBundleEnvCheck(
+        { runner, childSession, storage, projectStore, autoTaskManager },
+        {
+          projectId: result.project_id,
+          flowIds: result.imported.flows,
+          autoTaskIds: result.imported.auto_tasks,
+          importResult: result,
+        },
+      ).catch(() => null);
+    }
+
+    sendJson(ctx.res, 200, {
+      ...result,
+      ...(envCheck ? { env_check: envCheck } : {}),
+    });
+  });
+
+  router.add('POST', '/api/bundles/env-check', async (ctx) => {
+    const body = await ctx.body();
+    const { runner, childSession, storage, projectStore, autoTaskManager } = ctx.services;
+    const envCheck = await runBundleEnvCheck(
+      { runner, childSession, storage, projectStore, autoTaskManager },
+      {
+        projectId: String(body?.project_id || '').trim(),
+        flowIds: Array.isArray(body?.flow_ids) ? body.flow_ids : [],
+        autoTaskIds: Array.isArray(body?.auto_task_ids) ? body.auto_task_ids : [],
+        importResult: body?.import_result || null,
+      },
+    );
+    sendJson(ctx.res, 200, { ok: true, env_check: envCheck });
   });
 }
 

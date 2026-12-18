@@ -14,11 +14,13 @@ import Dashboard from './components/run/Dashboard.jsx';
 import EditorToolbar from './components/editor/EditorToolbar.jsx';
 import NodePalette from './components/editor/NodePalette.jsx';
 import Inspector from './components/inspector/Inspector.jsx';
-import ReviewPanel from './components/ai/ReviewPanel.jsx';
-import AssetsPanel from './components/ai/AssetsPanel.jsx';
 import CollectorPanel from './components/collector/CollectorPanel.jsx';
 
 const AutoTasksWorkspace = lazy(() => import('./components/autotasks/AutoTasksWorkspace.jsx'));
+const KnowledgeWorkspace = lazy(() => import('./components/knowledge/KnowledgeWorkspace.jsx'));
+const AssetsWorkspace = lazy(() => import('./components/assets/AssetsWorkspace.jsx'));
+const ReviewsWorkspace = lazy(() => import('./components/ai/ReviewsWorkspace.jsx'));
+const AgentWorkspace = lazy(() => import('./components/ai/AgentWorkspace.jsx'));
 const ChildSessionWorkspace = lazy(() => import('./components/session/ChildSessionWorkspace.jsx'));
 const FlowCanvas = lazy(() => import('./components/editor/FlowCanvas.jsx'));
 const CodeEditorPane = lazy(() => import('./components/editor/CodeEditorPane.jsx'));
@@ -28,9 +30,12 @@ const CollectorStudio = lazy(() => import('./components/collector/CollectorStudi
 const ScreenshotModal = lazy(() => import('./components/common/ScreenshotModal.jsx'));
 const SettingsModal = lazy(() => import('./components/settings/SettingsModal.jsx'));
 const RouteStudioModal = lazy(() => import('./components/modals/RouteStudioModal.jsx'));
+const UiGraphStudioModal = lazy(() => import('./components/modals/UiGraphStudioModal.jsx'));
 const DemoStudioModal = lazy(() => import('./components/modals/DemoStudioModal.jsx'));
 const RunReportsModal = lazy(() => import('./components/modals/RunReportsModal.jsx'));
 const EngineGuideModal = lazy(() => import('./components/modals/EngineGuideModal.jsx'));
+const BundleExportModal = lazy(() => import('./components/modals/BundleExportModal.jsx'));
+const BundleImportReportModal = lazy(() => import('./components/modals/BundleImportReportModal.jsx'));
 
 function LazyFallback() {
   return (
@@ -42,18 +47,27 @@ function LazyFallback() {
 
 function AppShell() {
   const [theme, setTheme] = useState(() => localStorage.getItem('meo_theme_pref') || 'light');
-  const [mode, setMode] = useState('autotasks'); // 'autotasks' | 'dashboard' | 'editor' | 'child_session'
+  const [mode, setMode] = useState('autotasks'); // 'autotasks' | 'dashboard' | 'editor' | 'knowledge' | 'assets' | 'child_session'
   const [pinnedMainFlowId, setPinnedMainFlowId] = useState('');
   const [editorView, setEditorView] = useState('canvas'); // 'canvas' | 'dsl'
-  const [sideTab, setSideTab] = useState('library'); // 'library' | 'nodes' | 'collector' | 'assets' | 'reviews'
+  const [sideTab, setSideTab] = useState('library'); // 'library' | 'nodes' | 'collector' | 'reviews'
   const [sideCollapsed, setSideCollapsed] = useState(true);
   const [bottomCollapsed, setBottomCollapsed] = useState(false);
   const [inspectorTab, setInspectorTab] = useState('flow');
   const [showAI, setShowAI] = useState(false);
   const [aiWizardMode, setAiWizardMode] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState('agent');
+  const openSettings = useCallback((initialTab = 'agent') => {
+    setSettingsInitialTab(typeof initialTab === 'string' ? initialTab : 'agent');
+    setShowSettings(true);
+  }, []);
   const [showGuide, setShowGuide] = useState(false);
   const [showRouteStudio, setShowRouteStudio] = useState(false);
+  const [showUiGraphStudio, setShowUiGraphStudio] = useState(false);
+  const [uiGraphLaunch, setUiGraphLaunch] = useState(null); // null | { project?, graphId?, screenId? }
+  const [knowledgeFocusReq, setKnowledgeFocusReq] = useState(null); // null | { projectId?, itemId?, createDraft? }
+  const [reviewLaunchReq, setReviewLaunchReq] = useState(null); // null | { tab?, flowId?, runId?, projectId?, reason?, autoTrigger? }
   const [showDemoStudio, setShowDemoStudio] = useState(false);
   const [artifactsModal, setArtifactsModal] = useState(null); // null | { runId? }
   const [shotState, setShotState] = useState(null); // null | { onPickRegion? }
@@ -61,10 +75,13 @@ function AppShell() {
   const [projectModal, setProjectModal] = useState(null); // null | { project? }
   const [createFlowModal, setCreateFlowModal] = useState(null); // null | { project, folder, kind }
   const [customNodeModal, setCustomNodeModal] = useState(null); // null | { nodeDef? }
+  const [bundleExportTarget, setBundleExportTarget] = useState(null); // null | { project_id?, flow_id?, auto_task_id?, name? }
+  const [bundleImportReport, setBundleImportReport] = useState(null); // null | importBundle response
 
   const [nodeTypes, setNodeTypes] = useState([]);
   const [metaMap, setMetaMap] = useState({});
   const [assets, setAssets] = useState([]);
+  const [assetsVersion, setAssetsVersion] = useState(0);
   const [windows, setWindows] = useState([]);
   const [config, setConfig] = useState(null);
   const [health, setHealth] = useState(null);
@@ -95,6 +112,7 @@ function AppShell() {
 
   const refreshAssets = useCallback(async () => {
     try { const r = await api.assets(); setAssets(r.assets || []); } catch { /* ignore */ }
+    setAssetsVersion((v) => v + 1);
   }, []);
 
   const runEv = useRunEvents({
@@ -264,6 +282,61 @@ function AppShell() {
     setCollectorModal({ collectionId: opts.collectionId });
   }, [lib.selectedProjectId, editor.flow]);
 
+  const openKnowledgeCenter = useCallback((opts = {}) => {
+    const pid = opts.projectId || lib.selectedProjectId || 'global';
+    if (pid && pid !== lib.selectedProjectId) lib.setSelectedProjectId(pid);
+    if (opts.itemId || opts.createDraft || opts.projectId) {
+      setKnowledgeFocusReq({
+        projectId: pid,
+        itemId: opts.itemId || '',
+        createDraft: opts.createDraft || null,
+        ts: Date.now(),
+      });
+    }
+    setMode('knowledge');
+    setSideCollapsed(true);
+    setShowUiGraphStudio(false);
+  }, [lib]);
+
+  useEffect(() => {
+    const desk = window.meoDesktop;
+    if (!desk?.onKnowledgeFocus) return undefined;
+    return desk.onKnowledgeFocus((payload) => {
+      openKnowledgeCenter(payload || {});
+    });
+  }, [openKnowledgeCenter]);
+
+  const [agentFocusSessionId, setAgentFocusSessionId] = useState('');
+  const openAgentStudio = useCallback((opts = {}) => {
+    const projectId = opts.projectId || lib.selectedProjectId || 'global';
+    const flowId = opts.flowId || editor.flow?.id || pinnedMainFlowId || '';
+    const tab = opts.tab || 'chat';
+    const sessionId = opts.sessionId || '';
+    if (window.meoDesktop?.openAgentWindow) {
+      void window.meoDesktop.openAgentWindow({ projectId, flowId, tab, sessionId });
+      return;
+    }
+    if (sessionId) setAgentFocusSessionId(sessionId);
+    setMode('agent');
+    setSideCollapsed(true);
+  }, [lib.selectedProjectId, editor.flow, pinnedMainFlowId]);
+
+  const openUiGraphStudio = useCallback((opts = null) => {
+    const targetOpts = (opts && typeof opts === 'object' && !('nativeEvent' in opts)) ? opts : {};
+    const projectId = targetOpts.project || targetOpts.projectId || lib.selectedProjectId || 'global';
+    const graphId = targetOpts.graphId || '';
+    const screenId = targetOpts.screenId || '';
+    const windowTitle = editor.flow?.target?.window_title
+      || lib.projects.find((p) => p.id === projectId)?.window_title
+      || '';
+    if (window.meoDesktop?.openUiGraphWindow) {
+      void window.meoDesktop.openUiGraphWindow({ projectId, graphId, screenId, windowTitle });
+      return;
+    }
+    setUiGraphLaunch({ project: projectId, graphId, screenId, ts: Date.now() });
+    setShowUiGraphStudio(true);
+  }, [lib.selectedProjectId, lib.projects, editor.flow]);
+
   const selectedProject = useMemo(
     () => lib.projects.find((p) => p.id === lib.selectedProjectId) || lib.projects[0] || null,
     [lib.projects, lib.selectedProjectId],
@@ -277,6 +350,14 @@ function AppShell() {
       if (opened.project) lib.setSelectedProjectId(opened.project);
     }
   }, [editor, lib]);
+
+  useEffect(() => {
+    const desk = window.meoDesktop;
+    if (!desk?.onOpenFlowInMain) return undefined;
+    return desk.onOpenFlowInMain((payload) => {
+      if (payload?.flowId) void handleOpenFlow(payload.flowId);
+    });
+  }, [handleOpenFlow]);
 
   const handleSelectLibraryFlow = useCallback(async (flowSummary) => {
     if (!flowSummary?.id) return;
@@ -351,30 +432,26 @@ function AppShell() {
     }
   }, [editor, toast]);
 
-  const handleRequestReview = useCallback(async (flowId, runId = '') => {
-    const fid = flowId || runEv.run?.flow_id || editor.flow?.id;
-    if (!fid) { toast('当前没有可审查的任务流', 'warn'); return; }
-    setSideTab('reviews');
-    setSideCollapsed(false);
-    try {
-      const bridgeCfg = config?.agent_bridge || {};
-      const res = await api.requestReview({
-        flow_id: fid,
-        run_id: runId || runEv.run?.run_id || '',
-        reason: '用户手动请求审查',
-        dispatch: (bridgeCfg.mode || 'local_agent') === 'local_agent',
-        delivery: bridgeCfg.default_delivery || 'window_paste',
-        agent_id: bridgeCfg.target_agent_id || '',
-      });
-      if (res.review?.status === 'awaiting_agent') {
-        toast(res.review.dispatch_message || '已打包现场推送给本机 Agent 审查', 'success');
-      } else if (!res.ok) {
-        toast(res.review?.diagnosis || '审查失败', 'warn');
-      }
-    } catch (e) {
-      toast(e.message, 'error');
+  const openReviewsCenter = useCallback((opts = {}) => {
+    setMode('reviews');
+    setSideCollapsed(true);
+    if (opts && typeof opts === 'object' && Object.keys(opts).length > 0) {
+      setReviewLaunchReq({ ...opts, _ts: Date.now() });
     }
-  }, [runEv.run, editor.flow, config, toast]);
+  }, []);
+
+  const handleRequestReview = useCallback(async (flowId, runId = '') => {
+    const fid = flowId || runEv.run?.flow_id || editor.flow?.id || '';
+    const rid = runId || runEv.run?.run_id || '';
+    openReviewsCenter({
+      tab: 'reviews',
+      flowId: fid,
+      runId: rid,
+      projectId: lib.selectedProjectId,
+      reason: '用户手动请求审查',
+      autoTrigger: Boolean(fid),
+    });
+  }, [runEv.run, editor.flow, lib.selectedProjectId, openReviewsCenter]);
 
   const handleDuplicateFlow = useCallback(async (id) => {
     try {
@@ -450,58 +527,69 @@ function AppShell() {
     } catch (e) { toast(e.message, 'error'); }
   }, [refreshConfig, toast]);
 
-  const handleExportBundle = useCallback(async ({ flow_id = '', project_id = '', name = '' } = {}) => {
-    try {
-      const bundle = await api.exportBundle({ flow_id, project_id, name });
-      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      const safeFile = String(name || flow_id || project_id || 'bundle').replace(/[\\/:*?"<>|]/g, '_');
-      a.href = url;
-      a.download = `${safeFile}.meobundle.json`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      const s = bundle.summary || {};
-      toast(`已导出资源包（${s.flows || 0} 流 / ${s.custom_nodes || 0} 自定义节点 / ${s.assets || 0} 素材 / ${s.data_files || 0} 数据文件 / ${s.sidecars || 0} 本地服务）`, 'success');
-    } catch (e) {
-      toast(`导出资源包失败：${e.message}`, 'error');
-    }
-  }, [toast]);
+  const handleExportBundle = useCallback(({ flow_id = '', project_id = '', auto_task_id = '', name = '' } = {}) => {
+    setBundleExportTarget({ flow_id, project_id, auto_task_id, name });
+  }, []);
 
   const handleImportBundle = useCallback(() => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.json,.meobundle.json';
+    input.accept = '.json,.meobundle.json,.meoauto.json';
     input.onchange = async () => {
       const file = input.files?.[0];
       if (!file) return;
       try {
         const text = await file.text();
-        const bundle = JSON.parse(text);
-        const res = await api.importBundle({ bundle, conflict: 'upgrade_preserve_user' });
+        const doc = JSON.parse(text);
+        if (doc?.format === 'meo-auto-task' || (doc?.task && !doc?.flows && doc?.format !== 'meo-flow-bundle')) {
+          const atRes = await api.importAutoTask(doc);
+          if (atRes?.tasks) {
+            runEv.setAutoTasksSnapshot({
+              tasks: atRes.tasks,
+              active_executions: atRes.active_executions || [],
+              pending_shutdown: atRes.pending_shutdown || null,
+            });
+          }
+          toast(`已导入轻量自动任务「${atRes?.task?.name || ''}」`, 'success');
+          return;
+        }
+        const res = await api.importBundle({
+          bundle: doc,
+          conflict: 'upgrade_preserve_user',
+          run_env_check: true,
+        });
         await lib.refreshLibrary();
         await refreshNodeTypes();
         await refreshAssets();
+        try {
+          const snap = await api.autoTasks();
+          if (snap?.tasks) runEv.setAutoTasksSnapshot(snap);
+        } catch { /* ignore */ }
+        if (res?.project_id) lib.setSelectedProjectId(res.project_id);
+        setBundleImportReport(res);
         const imp = res.imported || {};
-        const preservedNote = res.preserved_user_configs > 0 ? `（无损保留 ${res.preserved_user_configs} 项本地配置）` : '';
-        const warnNote = Array.isArray(res.dependency_warnings) && res.dependency_warnings.length > 0
-          ? `；${res.dependency_warnings.length} 项依赖提醒`
-          : '';
-        toast(`已导入资源包：${(imp.flows || []).length} 流 / ${(imp.custom_nodes || []).length} 节点 / ${(imp.assets || []).length} 素材 / ${(imp.data_files || []).length} 数据 / ${(imp.sidecars || []).length} 服务${preservedNote}${warnNote}`, warnNote ? 'warn' : 'success');
+        toast(
+          `已导入资源包：${(imp.flows || []).length} 流 / ${(imp.auto_tasks || []).length} 自动任务 / ${(imp.assets || []).length} 素材 / ${(imp.data_files || []).length} 数据`,
+          res.env_check?.overall === 'error' ? 'warn' : 'success',
+        );
       } catch (e) {
         toast(`导入资源包失败：${e.message}`, 'error');
       }
     };
     input.click();
-  }, [lib, refreshNodeTypes, refreshAssets, toast]);
+  }, [lib, refreshNodeTypes, refreshAssets, runEv, toast]);
 
   const pendingSchedulesCount = useMemo(() => {
     const legacyPending = (runEv.schedules || []).filter((s) => s.status === 'pending').length;
     const autoEnabled = (runEv.autoTasksSnapshot?.tasks || []).filter((t) => t.enabled).length;
     return legacyPending + autoEnabled;
   }, [runEv.schedules, runEv.autoTasksSnapshot]);
+
+  const knowledgePendingCount = useMemo(() => {
+    const kh = selectedProject?.knowledge_health;
+    if (!kh) return 0;
+    return (kh.pending_proposals_count || 0) + (kh.corrupted_count || 0);
+  }, [selectedProject]);
 
   return (
     <div className="app-shell">
@@ -512,7 +600,7 @@ function AppShell() {
         mode={mode}
         onChangeMode={(m) => {
           setMode(m);
-          if (m === 'autotasks' || m === 'child_session') {
+          if (m === 'autotasks' || m === 'child_session' || m === 'knowledge' || m === 'assets' || m === 'reviews' || m === 'agent') {
             setSideCollapsed(true);
           } else if (m === 'dashboard' || m === 'editor') {
             setSideCollapsed(false);
@@ -536,12 +624,13 @@ function AppShell() {
         onToggleAI={() => { setAiWizardMode(false); setShowAI((v) => !v); }}
         onOpenCollector={() => openCollector('')}
         onOpenRouteStudio={() => setShowRouteStudio(true)}
+        onOpenUiGraphStudio={openUiGraphStudio}
         onOpenDemoStudio={() => setShowDemoStudio(true)}
         demoRecorderStatus={runEv.demoRecorderStatus}
         onOpenArtifacts={(rid) => handleOpenRunLogs(typeof rid === 'string' ? rid : (runEv.selectedRunId || ''))}
         artifactBadgeCount={runEv.runArtifacts?.length || 0}
         onOpenGuide={() => setShowGuide(true)}
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={() => openSettings('agent')}
         hotkeys={config?.settings?.hotkeys}
         schedules={runEv.schedules}
         autoTasksSnapshot={runEv.autoTasksSnapshot}
@@ -549,6 +638,7 @@ function AppShell() {
         onCancelSchedule={handleCancelSchedule}
         childSessionStatus={runEv.childSessionStatus}
         onToggleChildPreview={handleToggleChildPreview}
+        knowledgePendingCount={knowledgePendingCount}
       />
 
       <div className="workspace">
@@ -557,10 +647,15 @@ function AppShell() {
           activeTab={sideTab}
           collapsed={sideCollapsed}
           onSelectAutoTasks={() => { setMode('autotasks'); setSideCollapsed(true); }}
+          onSelectAgent={() => openAgentStudio()}
+          onSelectKnowledge={() => { setMode('knowledge'); setSideCollapsed(true); }}
+          onSelectAssets={() => { setMode('assets'); setSideCollapsed(true); }}
+          onSelectReviews={() => openReviewsCenter()}
           onSelectChildSession={() => { setMode('child_session'); setSideCollapsed(true); }}
           onSelectTab={setSideTab}
           onToggleCollapse={() => setSideCollapsed((c) => !c)}
           pendingSchedules={pendingSchedulesCount}
+          knowledgePendingCount={knowledgePendingCount}
           childSessionConnected={Boolean(runEv.childSessionStatus?.connected || runEv.childSessionStatus?.rdpConnected)}
         />
 
@@ -623,25 +718,6 @@ function AppShell() {
                 toast={toast}
               />
             )}
-            {sideTab === 'assets' && (
-              <AssetsPanel
-                assets={assets}
-                onRefresh={refreshAssets}
-                onOpenScreenshot={() => setShotState({})}
-                onOpenCollector={() => openCollector('')}
-                toast={toast}
-              />
-            )}
-            {sideTab === 'reviews' && (
-              <ReviewPanel
-                activeFlowId={editor.flow?.id || runEv.run?.flow_id || ''}
-                activeRunId={runEv.run?.run_id || ''}
-                reviewsVersion={runEv.reviewsVersion}
-                config={config}
-                onApplied={() => { void editor.reloadCurrentFlow(); void lib.refreshLibrary(); }}
-                toast={toast}
-              />
-            )}
           </aside>
         )}
 
@@ -678,12 +754,13 @@ function AppShell() {
                 onOpenFlow={handleOpenFlow}
                 onCreateFlow={handleCreateFlow}
                 onOpenAIGenerator={() => { setAiWizardMode(true); setShowAI(true); }}
-                onOpenReviewsTab={() => { setSideTab('reviews'); setSideCollapsed(false); }}
+                onOpenReviewsTab={() => openReviewsCenter({ flowId: pinnedMainFlowId || editor.flow?.id || '' })}
                 pinnedFlowId={pinnedMainFlowId}
                 childSessionStatus={runEv.childSessionStatus}
                 onOpenChildSession={() => { setMode('child_session'); setSideCollapsed(true); }}
                 onToggleChildPreview={handleToggleChildPreview}
                 onOpenRunLogs={handleOpenRunLogs}
+                onOpenRouteStudio={() => setShowRouteStudio(true)}
                 toast={toast}
               />
             ) : mode === 'autotasks' ? (
@@ -697,9 +774,80 @@ function AppShell() {
                 projects={lib.projects}
                 flows={lib.flows}
                 onOpenRunLogs={handleOpenRunLogs}
+                onOpenRouteStudio={() => setShowRouteStudio(true)}
                 childSessionStatus={runEv.childSessionStatus}
                 onOpenChildSession={() => { setMode('child_session'); setSideCollapsed(true); }}
                 onToggleChildPreview={handleToggleChildPreview}
+                onExportBundle={handleExportBundle}
+                onImportBundle={handleImportBundle}
+                onSendToReview={(opts) => openReviewsCenter(opts)}
+                toast={toast}
+              />
+            ) : mode === 'knowledge' ? (
+              <KnowledgeWorkspace
+                projects={lib.projects}
+                selectedProjectId={lib.selectedProjectId}
+                onSelectProject={lib.setSelectedProjectId}
+                focusRequest={knowledgeFocusReq}
+                onClearFocusRequest={() => setKnowledgeFocusReq(null)}
+                onOpenUiGraph={(opts) => openUiGraphStudio(opts)}
+                onOpenFlow={handleOpenFlow}
+                onLibraryRefresh={lib.refreshLibrary}
+                toast={toast}
+              />
+            ) : mode === 'assets' ? (
+              <AssetsWorkspace
+                projects={lib.projects}
+                selectedProjectId={lib.selectedProjectId}
+                onSelectProject={lib.setSelectedProjectId}
+                onOpenCollector={() => openCollector('')}
+                onOpenScreenshot={() => setShotState({})}
+                onOpenRouteStudio={() => setShowRouteStudio(true)}
+                onOpenFlow={handleOpenFlow}
+                onOpenUiGraph={(opts) => openUiGraphStudio(opts)}
+                onOpenKnowledge={openKnowledgeCenter}
+                assetsVersion={assetsVersion}
+                onAssetsChanged={refreshAssets}
+                toast={toast}
+              />
+            ) : mode === 'agent' ? (
+              <AgentWorkspace
+                projects={lib.projects}
+                flows={lib.flows}
+                selectedProjectId={lib.selectedProjectId}
+                onSelectProject={lib.setSelectedProjectId}
+                activeFlowId={editor.flow?.id || pinnedMainFlowId || ''}
+                initialSessionId={agentFocusSessionId}
+                config={config}
+                onConfigSaved={(saved) => { if (saved) setConfig(saved); }}
+                collectionsVersion={runEv.collectionsVersion}
+                onFlowUpdated={(fid) => {
+                  if (editor.flow?.id === fid) void editor.reloadCurrentFlow();
+                }}
+                onLibraryRefresh={lib.refreshLibrary}
+                onOpenFlow={handleOpenFlow}
+                onOpenExternalDrawer={() => { setAiWizardMode(false); setShowAI(true); }}
+                onOpenSettings={(tabName) => openSettings(tabName || 'ai')}
+                toast={toast}
+              />
+            ) : mode === 'reviews' ? (
+              <ReviewsWorkspace
+                projects={lib.projects}
+                flows={lib.flows}
+                selectedProjectId={lib.selectedProjectId}
+                onSelectProject={lib.setSelectedProjectId}
+                activeFlowId={editor.flow?.id || runEv.run?.flow_id || pinnedMainFlowId || ''}
+                activeRunId={runEv.run?.run_id || ''}
+                reviewsVersion={runEv.reviewsVersion}
+                config={config}
+                aiStatus={health?.ai}
+                launchRequest={reviewLaunchReq}
+                onClearLaunchRequest={() => setReviewLaunchReq(null)}
+                onApplied={() => { void editor.reloadCurrentFlow(); void lib.refreshLibrary(); }}
+                onOpenFlow={handleOpenFlow}
+                onOpenKnowledge={openKnowledgeCenter}
+                onOpenUiGraph={(opts) => openUiGraphStudio(opts)}
+                onOpenBuiltinAgent={openAgentStudio}
                 toast={toast}
               />
             ) : mode === 'child_session' ? (
@@ -792,6 +940,7 @@ function AppShell() {
                     onRestoredFlow={(f, v) => { void editor.openFlow(f.id, { skipSave: true, shouldFit: false }); }}
                     onFocusNode={editor.focusNode}
                     onPickRegion={(cb) => setShotState({ onPickRegion: cb })}
+                    onOpenKnowledge={openKnowledgeCenter}
                     toast={toast}
                   />
                 </div>
@@ -835,7 +984,8 @@ function AppShell() {
             onOpenCollector={(cid) => openCollector(cid || '')}
             ensureSaved={() => editor.saveFlow()}
             aiStatus={health?.ai}
-            onOpenSettings={() => setShowSettings(true)}
+            onOpenSettings={(tabName) => openSettings(tabName || 'agent')}
+            onOpenBuiltInAgent={() => { setShowAI(false); openAgentStudio(); }}
             toast={toast}
           />
         )}
@@ -908,6 +1058,7 @@ function AppShell() {
             projects={lib.projects}
             flows={lib.flows}
             selectedProjectId={lib.selectedProjectId}
+            onSendToReview={(opts) => { setArtifactsModal(null); openReviewsCenter(opts); }}
             onClose={() => setArtifactsModal(null)}
             toast={toast}
           />
@@ -927,6 +1078,21 @@ function AppShell() {
           />
         )}
 
+        {showUiGraphStudio && (
+          <UiGraphStudioModal
+            windows={windows}
+            projects={lib.projects}
+            selectedProjectId={uiGraphLaunch?.project || lib.selectedProjectId}
+            initialGraphId={uiGraphLaunch?.graphId || ''}
+            initialFocusScreenId={uiGraphLaunch?.screenId || ''}
+            defaultWindowTitle={editor.flow?.target?.window_title || lib.projects.find((p) => p.id === lib.selectedProjectId)?.window_title || ''}
+            onRefreshWindows={refreshWindows}
+            onOpenKnowledge={openKnowledgeCenter}
+            onClose={() => { setShowUiGraphStudio(false); setUiGraphLaunch(null); }}
+            toast={toast}
+          />
+        )}
+
         {showDemoStudio && (
           <DemoStudioModal
             windows={windows}
@@ -937,6 +1103,26 @@ function AppShell() {
             liveStatus={runEv.demoRecorderStatus}
             onRefreshWindows={refreshWindows}
             onClose={() => setShowDemoStudio(false)}
+            toast={toast}
+          />
+        )}
+
+        {bundleExportTarget && (
+          <BundleExportModal
+            target={bundleExportTarget}
+            onClose={() => setBundleExportTarget(null)}
+            toast={toast}
+          />
+        )}
+
+        {bundleImportReport && (
+          <BundleImportReportModal
+            report={bundleImportReport}
+            onClose={() => setBundleImportReport(null)}
+            onOpenSettings={() => setShowSettings(true)}
+            onOpenChildSession={() => { setMode('child_session'); setSideCollapsed(true); }}
+            onOpenFlow={(fid) => { setPinnedMainFlowId(fid); setMode('dashboard'); setSideCollapsed(false); void editor.openFlow(fid); }}
+            onOpenAutoTasks={() => { setMode('autotasks'); setSideCollapsed(true); }}
             toast={toast}
           />
         )}
@@ -959,6 +1145,7 @@ function AppShell() {
             config={config}
             health={health}
             windows={windows}
+            initialTab={settingsInitialTab}
             onClose={() => setShowSettings(false)}
             onSave={async (payload) => {
               await api.saveConfig(payload);

@@ -332,23 +332,26 @@ internal static partial class Program
         {
             double moveDur = Math.Max(0, GetDouble(p, "moveDuration", 0));
             bool curve = GetBool(p, "curve", false);
+            int settleMs = GetInt(p, "settleMs", -1);
             if (hasPoint)
             {
                 if (!MoveTo(sx, sy, moveDur, curve))
                 {
                     return Ok("ok", false, "aborted", true);
                 }
-                System.Threading.Thread.Sleep(moveDur > 0.01 ? 15 : 35);
+                int effSettle = settleMs >= 0 ? Math.Min(2000, settleMs) : (moveDur > 0.01 ? 15 : 35);
+                if (effSettle > 0) System.Threading.Thread.Sleep(effSettle);
             }
-            double hold = Math.Max(0.01, GetDouble(p, "hold", 0.06));
+            double hold = Math.Max(0.005, GetDouble(p, "hold", 0.06));
             Send(new[] { MouseInput(btn[0], 0, 0, 0) });
-            System.Threading.Thread.Sleep((int)(hold * 1000));
+            System.Threading.Thread.Sleep((int)Math.Max(1, Math.Round(hold * 1000.0)));
             Send(new[] { MouseInput(btn[1], 0, 0, 0) });
             if (GetBool(p, "double", false))
             {
-                System.Threading.Thread.Sleep(50);
+                int doubleGapMs = Math.Max(10, Math.Min(500, GetInt(p, "doubleGapMs", 50)));
+                System.Threading.Thread.Sleep(doubleGapMs);
                 Send(new[] { MouseInput(btn[0], 0, 0, 0) });
-                System.Threading.Thread.Sleep((int)(hold * 1000));
+                System.Threading.Thread.Sleep((int)Math.Max(1, Math.Round(hold * 1000.0)));
                 Send(new[] { MouseInput(btn[1], 0, 0, 0) });
             }
             return Ok("ok", true, "penetrated", raisedTopmost);
@@ -866,24 +869,31 @@ internal static partial class Program
                 System.Threading.Thread.Sleep(8 + (int)(NextRand() * 10));
             }
         }
+        bool fast = GetBool(p, "fast", false);
+        int settleMs = GetInt(p, "settleMs", -1);
+        int pre1 = settleMs >= 0 ? Math.Min(500, (int)Math.Round(settleMs * 0.7)) : (fast ? 8 : 28);
+        int pre2 = settleMs >= 0 ? Math.Min(500, Math.Max(0, settleMs - pre1)) : (fast ? 4 : 12);
         // Settle cursor at target coordinates across at least one game/emulator frame before press.
         PostMessageW(target, WM_MOUSEMOVE, IntPtr.Zero, lp);
-        System.Threading.Thread.Sleep(28);
+        if (pre1 > 0) System.Threading.Thread.Sleep(pre1);
         PostMessageW(target, WM_MOUSEMOVE, IntPtr.Zero, lp);
         PostMessageW(target, WM_SETCURSOR, target, MakeLParam(1, (int)msgs[0]));
-        System.Threading.Thread.Sleep(12);
-        // Ensure hold duration spans multiple frames in Android VM / Unity games (minimum 85ms).
-        int holdMs = Math.Max(85, (int)Math.Round(hold * 1000));
+        if (pre2 > 0) System.Threading.Thread.Sleep(pre2);
+        // Ensure hold duration spans multiple frames in Android VM / Unity games (minimum 85ms default, 25ms in fast mode).
+        int minHoldMs = fast ? 25 : 85;
+        int holdMs = Math.Max(minHoldMs, (int)Math.Round(hold * 1000));
         int halfHold = holdMs / 2;
         PostMessageW(target, msgs[0], new IntPtr(mk), lp);
         System.Threading.Thread.Sleep(halfHold);
         PostMessageW(target, WM_MOUSEMOVE, new IntPtr(mk), lp);
-        System.Threading.Thread.Sleep(Math.Max(10, holdMs - halfHold));
+        System.Threading.Thread.Sleep(Math.Max(5, holdMs - halfHold));
         PostMessageW(target, msgs[1], IntPtr.Zero, lp);
-        System.Threading.Thread.Sleep(15);
+        int postMs = fast ? 5 : 15;
+        if (postMs > 0) System.Threading.Thread.Sleep(postMs);
         if (isDouble)
         {
-            System.Threading.Thread.Sleep(40);
+            int doubleGapMs = Math.Max(10, Math.Min(500, GetInt(p, "doubleGapMs", fast ? 25 : 40)));
+            System.Threading.Thread.Sleep(doubleGapMs);
             PostMessageW(target, msgs[2], new IntPtr(mk), lp);
             System.Threading.Thread.Sleep(holdMs);
             PostMessageW(target, msgs[1], IntPtr.Zero, lp);

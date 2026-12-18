@@ -50,12 +50,16 @@ test('Parallel Runner: two background flows on different targets run concurrentl
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meo-parallel-'));
   const origCall = winhelper.call;
   let runner = null;
+  // Keep fixture flows alive until admission checks finish, independent of host load.
+  let releaseFlows;
+  const admissionChecked = new Promise(resolve => { releaseFlows = resolve; });
   try {
     // Mock winhelper.call for deterministic parallel scheduling test without touching real desktop
     const mockHwnds = new Map();
     winhelper.call = async (method, params = {}) => {
       if (method === 'find_window') {
         const t = String(params.title || 'Mock');
+        if (t.startsWith('MockAdmissionBarrier_')) await admissionChecked;
         if (!mockHwnds.has(t)) mockHwnds.set(t, 1000 + mockHwnds.size);
         return { hwnd: mockHwnds.get(t), title: t, client_x: 0, client_y: 0, client_width: 800, client_height: 600 };
       }
@@ -65,22 +69,22 @@ test('Parallel Runner: two background flows on different targets run concurrentl
     const configStore = createConfigStore(tmpDir);
     runner = createRunner({ storage, configStore, llm: { providerReady: () => false }, broadcast() {} });
 
-    const makeScriptFlow = async (name, winTitle, inputMode, sleepSec = 0.25) => {
+    const makeScriptFlow = async (name, winTitle, inputMode) => {
       const f = newFlow({ name, window_title: winTitle, mode: 'script' });
       f.settings.input_mode = inputMode;
       f.script = `
         meo.setVar("started", Date.now());
-        await meo.sleep(${sleepSec});
+        await meo.findWindow('MockAdmissionBarrier_${winTitle}');
         meo.setVar("finished", Date.now());
       `;
       return storage.saveFlow(f, { snapshot: false });
     };
 
-    const flowBgA = await makeScriptFlow('后台流A', 'WinA_Mock_Unique', 'background_msg', 0.3);
-    const flowBgB = await makeScriptFlow('后台流B', 'WinB_Mock_Unique', 'background_msg', 0.3);
-    const flowBgA2 = await makeScriptFlow('后台流A冲突', 'WinA_Mock_Unique', 'background_msg', 0.2);
-    const flowFg1 = await makeScriptFlow('前台流1', 'WinC_Mock_Unique', 'foreground', 0.3);
-    const flowFg2 = await makeScriptFlow('前台流2', 'WinD_Mock_Unique', 'foreground', 0.2);
+    const flowBgA = await makeScriptFlow('后台流A', 'WinA_Mock_Unique', 'background_msg');
+    const flowBgB = await makeScriptFlow('后台流B', 'WinB_Mock_Unique', 'background_msg');
+    const flowBgA2 = await makeScriptFlow('后台流A冲突', 'WinA_Mock_Unique', 'background_msg');
+    const flowFg1 = await makeScriptFlow('前台流1', 'WinC_Mock_Unique', 'foreground');
+    const flowFg2 = await makeScriptFlow('前台流2', 'WinD_Mock_Unique', 'foreground');
 
     // 1. Start two background flows on different targets concurrently
     const rA = await runner.start(flowBgA.id, { dryRun: false });
@@ -103,6 +107,7 @@ test('Parallel Runner: two background flows on different targets run concurrentl
       /前台物理键鼠任务/,
     );
 
+    releaseFlows();
     // Wait for all 3 to complete cleanly
     const deadline = Date.now() + 5000;
     while (runner.activeRuns().length > 0 && Date.now() < deadline) {
@@ -113,6 +118,7 @@ test('Parallel Runner: two background flows on different targets run concurrentl
     assert.equal(runner.getRun(rB.run_id).status, 'success');
     assert.equal(runner.getRun(rFg1.run_id).status, 'success');
   } finally {
+    releaseFlows();
     try { if (runner) await runner.shutdown(); } catch { /* ignore */ }
     winhelper.call = origCall;
     try { winhelper.shutdown(); } catch { /* ignore */ }

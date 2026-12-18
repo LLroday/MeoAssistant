@@ -2,17 +2,11 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-
-const DEFAULT_HOTKEYS = {
-  enabled: true,
-  toggle_pause: 'F9',
-  stop_active: 'F10',
-  stop_all: 'Ctrl+F10',
-  capture_target: 'Ctrl+Alt+1',
-  capture_focused: 'Ctrl+Alt+2',
-  capture_focused_add: 'Ctrl+Alt+3',
-  toggle_demo_record: 'F8',
-};
+const {
+  DEFAULT_HOTKEYS,
+  normalizeHotkeyCombo,
+  migrateLegacyHotkeyConflicts,
+} = require('../shared/hotkeys');
 
 const DEFAULT_HUMANIZE = {
   mode: 'off',
@@ -102,8 +96,14 @@ const DEFAULT_SETTINGS = {
 
 const DEFAULT_ASSISTANT = {
   provider_id: '',
-  temperature: 0.2,
-  max_tool_rounds: 30,
+  model_id: '',
+  temperature: null,
+  max_tool_rounds: 250,
+  default_mode: 'act', // 'plan' | 'act' | 'goal'
+  approval_policy: 'auto_read_confirm_exec', // 'auto_read_confirm_exec' | 'confirm_all_writes' | 'auto_all'
+  max_inline_images: 3,
+  auto_compact_ratio: 0.75,
+  enable_web_fetch: false,
 };
 
 const DEFAULT_AGENT_BRIDGE = {
@@ -262,15 +262,20 @@ function createConfigStore(dataDir = '') {
     ).trim() || DEFAULT_SETTINGS.ap_products_catalog_path;
 
     const hkSrc = src.hotkeys && typeof src.hotkeys === 'object' ? src.hotkeys : {};
+    const normHk = (k) => normalizeHotkeyCombo(hkSrc[k] !== undefined ? hkSrc[k] : DEFAULT_HOTKEYS[k]);
     next.hotkeys = {
       enabled: hkSrc.enabled !== false,
-      toggle_pause: String(hkSrc.toggle_pause !== undefined ? hkSrc.toggle_pause : DEFAULT_HOTKEYS.toggle_pause).trim(),
-      stop_active: String(hkSrc.stop_active !== undefined ? hkSrc.stop_active : DEFAULT_HOTKEYS.stop_active).trim(),
-      stop_all: String(hkSrc.stop_all !== undefined ? hkSrc.stop_all : DEFAULT_HOTKEYS.stop_all).trim(),
-      capture_target: String(hkSrc.capture_target !== undefined ? hkSrc.capture_target : DEFAULT_HOTKEYS.capture_target).trim(),
-      capture_focused: String(hkSrc.capture_focused !== undefined ? hkSrc.capture_focused : DEFAULT_HOTKEYS.capture_focused).trim(),
-      capture_focused_add: String(hkSrc.capture_focused_add !== undefined ? hkSrc.capture_focused_add : DEFAULT_HOTKEYS.capture_focused_add).trim(),
-      toggle_demo_record: String(hkSrc.toggle_demo_record !== undefined ? hkSrc.toggle_demo_record : DEFAULT_HOTKEYS.toggle_demo_record).trim(),
+      toggle_pause: normHk('toggle_pause'),
+      stop_active: normHk('stop_active'),
+      stop_all: normHk('stop_all'),
+      capture_target: normHk('capture_target'),
+      capture_focused: normHk('capture_focused'),
+      capture_focused_add: normHk('capture_focused_add'),
+      toggle_demo_record: normHk('toggle_demo_record'),
+      toggle_uigraph_record: normHk('toggle_uigraph_record'),
+      uigraph_capture_screen: normHk('uigraph_capture_screen'),
+      uigraph_capture_standalone: normHk('uigraph_capture_standalone'),
+      uigraph_undo_step: normHk('uigraph_undo_step'),
     };
 
     const huSrc = src.humanize && typeof src.humanize === 'object' ? src.humanize : {};
@@ -298,6 +303,93 @@ function createConfigStore(dataDir = '') {
     return next;
   }
 
+  function inferLegacyVision(modelId, kind = 'openai', fallbackVision = 'auto') {
+    if (fallbackVision === true) return true;
+    if (fallbackVision === false) return false;
+    const id = String(modelId || '').toLowerCase();
+    if (kind === 'anthropic' || kind === 'gemini') return !/(embedding|imagen|tts|whisper)/i.test(id);
+    if (/(deepseek-(chat|reasoner|coder|v3|r1|v4-pro)|qwen.*coder|kimi-k2|embedding)/i.test(id)) return false;
+    return /(vl|vision|4o|4\.1|4\.5|gpt-5|gpt-6|claude|gemini|grok|pixtral|llava|internvl|glm-4v|glm-4\.5v|step-1v|deepseek-flash)/i.test(id);
+  }
+
+  function normalizeProviderModels(rawModels, fallbackModel = '', fallbackCtx = 0, fallbackVision = 'auto', kind = 'openai', fallbackMeta = null) {
+    const out = [];
+    const seen = new Set();
+    const list = Array.isArray(rawModels) ? rawModels : [];
+    for (const m of list) {
+      if (!m) continue;
+      const obj = typeof m === 'string' ? { id: m } : m;
+      const id = String(obj.id || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const ctx = Number(obj.context_window || obj.contextWindow || 0);
+      const normCtx = Number.isFinite(ctx) && ctx >= 4096 ? Math.min(4000000, Math.trunc(ctx)) : 128000;
+      const maxCtxRaw = Number(obj.max_context_window || obj.maxContextWindow || 0);
+      const maxCtx = Number.isFinite(maxCtxRaw) && maxCtxRaw >= 4096 ? Math.max(normCtx, Math.min(4000000, Math.trunc(maxCtxRaw))) : normCtx;
+      const maxOutRaw = Number(obj.max_output_tokens || obj.maxOutputTokens || 0);
+      const maxOut = Number.isFinite(maxOutRaw) && maxOutRaw >= 256 ? Math.min(1000000, Math.trunc(maxOutRaw)) : 0;
+      const efforts = Array.isArray(obj.efforts)
+        ? obj.efforts.map((e) => String(e || '').trim()).filter(Boolean)
+        : [];
+      const acrRaw = obj.auto_compact_ratio;
+      const acr = acrRaw !== null && acrRaw !== undefined && acrRaw !== '' && Number.isFinite(Number(acrRaw))
+        ? Math.max(0.4, Math.min(0.95, Number(acrRaw)))
+        : null;
+      const pricing = obj.pricing && typeof obj.pricing === 'object' ? obj.pricing : null;
+      const modalities = obj.modalities && typeof obj.modalities === 'object' ? obj.modalities : null;
+      const wireApi = ['auto', 'chat_completions', 'responses'].includes(obj.wire_api) ? obj.wire_api : 'auto';
+      out.push({
+        id,
+        name: String(obj.name || id).trim() || id,
+        enabled: obj.enabled !== false,
+        context_window: normCtx,
+        max_context_window: maxCtx,
+        ...(maxOut ? { max_output_tokens: maxOut } : {}),
+        supports_vision: obj.supports_vision === true || obj.supports_vision === false
+          ? Boolean(obj.supports_vision)
+          : inferLegacyVision(id, kind, fallbackVision),
+        reasoning: Boolean(obj.reasoning || efforts.length > 0),
+        supports_fast_mode: Boolean(obj.supports_fast_mode),
+        ...(wireApi !== 'auto' ? { wire_api: wireApi } : {}),
+        ...(modalities ? { modalities } : {}),
+        ...(pricing ? { pricing } : {}),
+        ...(acr !== null ? { auto_compact_ratio: acr } : {}),
+        ...(efforts.length ? { efforts, default_effort: String(obj.default_effort || efforts[0]) } : (obj.default_effort ? { default_effort: String(obj.default_effort) } : {})),
+        source: String(obj.source || 'preset'),
+      });
+    }
+    const fb = String(fallbackModel || '').trim();
+    if (out.length === 0 && fb) {
+      const legacyReasoning = fallbackMeta?.reasoning !== undefined
+        ? Boolean(fallbackMeta.reasoning)
+        : /(reasoner|r1|thinking|o1|o3|o4|v4|deepseek-flash|gpt-5|gpt-6|claude|gemini-3|gemini-4)/i.test(fb);
+      const legacyEffort = String(fallbackMeta?.reasoning_effort || fallbackMeta?.default_effort || '').trim();
+      const legacyMaxOut = Number(fallbackMeta?.max_output_tokens || 0);
+      out.push({
+        id: fb,
+        name: fb,
+        enabled: true,
+        context_window: Number.isFinite(Number(fallbackCtx)) && Number(fallbackCtx) >= 4096 ? Math.trunc(Number(fallbackCtx)) : 128000,
+        ...(Number.isFinite(legacyMaxOut) && legacyMaxOut >= 256 ? { max_output_tokens: Math.trunc(legacyMaxOut) } : {}),
+        supports_vision: inferLegacyVision(fb, kind, fallbackVision),
+        reasoning: legacyReasoning,
+        ...(legacyEffort ? { default_effort: legacyEffort } : {}),
+        source: 'legacy',
+      });
+    }
+    return out;
+  }
+
+  function hydrateProvider(raw) {
+    const p = { ...(raw || {}) };
+    p.enabled = p.enabled !== false;
+    p.models = normalizeProviderModels(p.models, p.model, p.context_window, p.supports_vision, p.kind, p);
+    if (!p.model && p.models.length) {
+      p.model = (p.models.find((m) => m.enabled) || p.models[0]).id;
+    }
+    return p;
+  }
+
   function loadConfig() {
     ensureDirs();
     const base = defaultConfig();
@@ -305,14 +397,24 @@ function createConfigStore(dataDir = '') {
     try {
       const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
       if (!parsed || typeof parsed !== 'object') return base;
-      return {
-        providers: Array.isArray(parsed.providers) ? parsed.providers : [],
+      const loaded = {
+        providers: Array.isArray(parsed.providers) ? parsed.providers.map(hydrateProvider) : [],
         active_provider: String(parsed.active_provider || ''),
         assistant: { ...DEFAULT_ASSISTANT, ...(parsed.assistant || {}) },
         agent_bridge: sanitizeAgentBridge(parsed.agent_bridge),
         supervisor: sanitizeSupervisor(parsed.supervisor),
         settings: sanitizeSettings(parsed.settings),
       };
+      const hkMig = migrateLegacyHotkeyConflicts(loaded.settings.hotkeys);
+      if (hkMig.migrated.length > 0) {
+        loaded.settings.hotkeys = hkMig.hotkeys;
+        try {
+          const tmp = `${CONFIG_PATH}.tmp.${process.pid}.${Date.now()}`;
+          fs.writeFileSync(tmp, JSON.stringify(loaded, null, 2), 'utf8');
+          fs.renameSync(tmp, CONFIG_PATH);
+        } catch { /* ignore */ }
+      }
+      return loaded;
     } catch {
       return base;
     }
@@ -362,12 +464,32 @@ function createConfigStore(dataDir = '') {
         const item = { ...(p || {}) };
         const id = String(item.id || '').trim() || `prov_${Math.random().toString(16).slice(2, 10)}`;
         item.id = id;
+        item.preset_id = String(item.preset_id || '').trim();
         item.name = String(item.name || '未命名配置');
         item.kind = ['openai', 'anthropic', 'gemini'].includes(item.kind) ? item.kind : 'openai';
         item.base_url = String(item.base_url || '').trim();
+        item.models_url = String(item.models_url || '').trim();
+        item.docs_url = String(item.docs_url || '').trim();
+        item.region = String(item.region || '').trim();
+        item.enabled = item.enabled !== false;
         item.model = String(item.model || '').trim();
         item.temperature = Number.isFinite(Number(item.temperature)) ? Number(item.temperature) : 0.2;
-        item.max_tokens = Number.isFinite(Number(item.max_tokens)) ? Math.trunc(Number(item.max_tokens)) : 2048;
+        item.max_tokens = Number.isFinite(Number(item.max_tokens)) ? Math.max(256, Math.min(65536, Math.trunc(Number(item.max_tokens)))) : 4096;
+        if (item.context_window !== undefined && item.context_window !== '' && Number.isFinite(Number(item.context_window))) {
+          item.context_window = Math.max(4096, Math.min(2000000, Math.trunc(Number(item.context_window))));
+        } else {
+          delete item.context_window;
+        }
+        if (item.supports_vision === true || item.supports_vision === false) {
+          item.supports_vision = Boolean(item.supports_vision);
+        } else {
+          item.supports_vision = 'auto';
+        }
+        item.prompt_caching = item.prompt_caching !== false;
+        item.models = normalizeProviderModels(item.models, item.model, item.context_window, item.supports_vision, item.kind);
+        if (item.models.length > 0 && (!item.model || !item.models.some((m) => m.id === item.model))) {
+          item.model = (item.models.find((m) => m.enabled) || item.models[0]).id;
+        }
         if (item._clear_key) {
           item.api_key = '';
         } else if (item.api_key === '__KEEP__') {
@@ -391,7 +513,15 @@ function createConfigStore(dataDir = '') {
     const assistant = payload.assistant && typeof payload.assistant === 'object'
       ? { ...DEFAULT_ASSISTANT, ...current.assistant, ...payload.assistant }
       : current.assistant;
-    assistant.max_tool_rounds = Math.max(1, Math.min(60, Math.trunc(Number(assistant.max_tool_rounds) || 30)));
+    assistant.max_tool_rounds = Math.max(1, Math.min(500, Math.trunc(Number(assistant.max_tool_rounds) || 250)));
+    if (!['plan', 'act', 'goal'].includes(assistant.default_mode)) assistant.default_mode = 'act';
+    if (!['auto_read_confirm_exec', 'confirm_all_writes', 'auto_all', 'full_auto'].includes(assistant.approval_policy)) {
+      assistant.approval_policy = 'auto_read_confirm_exec';
+    }
+    assistant.max_inline_images = Math.max(1, Math.min(8, Math.trunc(Number(assistant.max_inline_images) || 3)));
+    const acr = Number(assistant.auto_compact_ratio);
+    assistant.auto_compact_ratio = Number.isFinite(acr) ? Math.max(0.4, Math.min(0.92, acr)) : 0.75;
+    assistant.enable_web_fetch = Boolean(assistant.enable_web_fetch);
 
     const agent_bridge = payload.agent_bridge && typeof payload.agent_bridge === 'object'
       ? sanitizeAgentBridge({ ...current.agent_bridge, ...payload.agent_bridge })
@@ -430,20 +560,44 @@ function createConfigStore(dataDir = '') {
     return item;
   }
 
-  function getProvider(providerId = '') {
+  function getProvider(providerId = '', modelId = '') {
     const cfg = loadConfig();
     const id = String(providerId || cfg.active_provider || '').trim();
-    if (id) {
-      const hit = cfg.providers.find((p) => p.id === id);
-      if (hit) return hit;
-    }
-    return cfg.providers[0] || null;
+    let hit = id ? cfg.providers.find((p) => p.id === id) : null;
+    if (!hit) hit = cfg.providers.find((p) => p.enabled !== false) || cfg.providers[0] || null;
+    if (!hit) return null;
+    const reqModel = String(modelId || '').trim();
+    const models = Array.isArray(hit.models) ? hit.models : [];
+    const matchedModel = (reqModel && models.find((m) => m.id === reqModel))
+      || models.find((m) => m.id === hit.model)
+      || models.find((m) => m.enabled)
+      || models[0]
+      || null;
+    if (!matchedModel) return hit;
+    return {
+      ...hit,
+      model: reqModel || matchedModel.id || hit.model,
+      model_name: matchedModel.name || reqModel || matchedModel.id,
+      context_window: matchedModel.context_window || hit.context_window,
+      max_context_window: matchedModel.max_context_window || matchedModel.context_window || hit.context_window,
+      ...(matchedModel.max_output_tokens ? { max_output_tokens: matchedModel.max_output_tokens } : {}),
+      supports_vision: matchedModel.supports_vision !== undefined ? matchedModel.supports_vision : hit.supports_vision,
+      reasoning: Boolean(matchedModel.reasoning),
+      efforts: matchedModel.efforts || [],
+      default_effort: matchedModel.default_effort || '',
+      reasoning_effort: matchedModel.default_effort || '',
+      ...(matchedModel.auto_compact_ratio ? { auto_compact_ratio: matchedModel.auto_compact_ratio } : {}),
+      ...(matchedModel.wire_api ? { wire_api: matchedModel.wire_api } : {}),
+      ...(matchedModel.pricing ? { pricing: matchedModel.pricing } : {}),
+      ...(matchedModel.modalities ? { modalities: matchedModel.modalities } : {}),
+    };
   }
 
-  function getAssistantProvider() {
+  function getAssistantProvider(providerId = '', modelId = '') {
     const cfg = loadConfig();
-    const pref = String(cfg.assistant?.provider_id || '').trim();
-    return getProvider(pref);
+    const pref = String(providerId || cfg.assistant?.provider_id || '').trim();
+    const prefModel = String(modelId || cfg.assistant?.model_id || '').trim();
+    return getProvider(pref, prefModel);
   }
 
   function getSettings() {

@@ -68,39 +68,6 @@ function registerLibraryRoutes(router) {
     sendJson(ctx.res, 200, { ok: true, moved_flows: moved });
   });
 
-  router.add('GET', /^\/api\/projects\/([^/]+)\/knowledge$/, async (ctx, match) => {
-    const { projectStore } = ctx.services;
-    const id = decodeURIComponent(match[1]);
-    const category = ctx.url.searchParams.get('category') || '';
-    const knowledge = projectStore.listKnowledge(id, { category });
-    if (knowledge === null) { sendError(ctx.res, 404, '项目不存在'); return; }
-    sendJson(ctx.res, 200, { ok: true, project_id: id, knowledge });
-  });
-
-  router.add('POST', /^\/api\/projects\/([^/]+)\/knowledge$/, async (ctx, match) => {
-    const { projectStore, broadcast } = ctx.services;
-    const id = decodeURIComponent(match[1]);
-    const body = await ctx.body();
-    try {
-      const res = projectStore.upsertKnowledge(id, body || {});
-      if (!res) { sendError(ctx.res, 404, '项目不存在'); return; }
-      broadcast({ type: 'library_updated', source: 'ui' });
-      sendJson(ctx.res, 200, { ok: true, project_id: id, item: res.item, knowledge: res.knowledge });
-    } catch (e) {
-      sendError(ctx.res, 400, e.message || String(e));
-    }
-  });
-
-  router.add('DELETE', /^\/api\/projects\/([^/]+)\/knowledge\/([^/]+)$/, async (ctx, match) => {
-    const { projectStore, broadcast } = ctx.services;
-    const id = decodeURIComponent(match[1]);
-    const itemId = decodeURIComponent(match[2]);
-    const res = projectStore.deleteKnowledge(id, itemId);
-    if (!res) { sendError(ctx.res, 404, '项目不存在'); return; }
-    if (res.deleted) broadcast({ type: 'library_updated', source: 'ui' });
-    sendJson(ctx.res, 200, { ok: true, deleted: res.deleted, knowledge: res.knowledge });
-  });
-
   router.add('PUT', /^\/api\/flows\/([^/]+)\/meta$/, async (ctx, match) => {
     const { storage, broadcast } = ctx.services;
     const flowId = decodeURIComponent(match[1]);

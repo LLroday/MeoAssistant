@@ -1,25 +1,22 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Settings, Cpu, ShieldAlert, Gauge, PlugZap, Plus, Trash2, Eye, EyeOff,
+  Settings, Cpu, ShieldAlert, Gauge, PlugZap, Plus, Trash2,
   Loader2, Check, ClipboardCopy, Play, Keyboard, RotateCcw, Radio, RefreshCw, Server, Bell, Download,
+  AlertTriangle, X,
 } from 'lucide-react';
 import Modal from '../common/Modal.jsx';
 import { Select, WindowSelectInput } from '../common/Select.jsx';
 import SidecarsTab from './SidecarsTab.jsx';
 import EngineBackendsTab from './EngineBackendsTab.jsx';
 import UpdatesAboutTab from './UpdatesAboutTab.jsx';
+import ProvidersManager from '../ai/ProvidersManager.jsx';
 import { api } from '../../api.js';
-
-const DEFAULT_HOTKEYS = {
-  enabled: true,
-  toggle_pause: 'F9',
-  stop_active: 'F10',
-  stop_all: 'Ctrl+F10',
-  capture_target: 'Ctrl+Alt+1',
-  capture_focused: 'Ctrl+Alt+2',
-  capture_focused_add: 'Ctrl+Alt+3',
-  toggle_demo_record: 'F8',
-};
+import {
+  DEFAULT_HOTKEYS,
+  HOTKEY_ACTION_META,
+  findHotkeyConflicts,
+  normalizeHotkeyCombo,
+} from '../../../shared/hotkeys.js';
 
 const HUMANIZE_PRESET_SUMMARY = {
   off: '关闭拟人：严格按节点指定坐标与间隔执行，适合需要精确像素校准的流程。',
@@ -46,8 +43,9 @@ function formatKeyEventCombo(e) {
   return parts.join('+');
 }
 
-function HotkeyInput({ value = '', onChange, placeholder = '点击后按键录制…' }) {
+function HotkeyInput({ value = '', onChange, placeholder = '点击后按键录制…', conflicts = [] }) {
   const [recording, setRecording] = useState(false);
+  const hasConflict = Array.isArray(conflicts) && conflicts.length > 0;
 
   useEffect(() => {
     if (!recording) return undefined;
@@ -61,7 +59,7 @@ function HotkeyInput({ value = '', onChange, placeholder = '点击后按键录�
         setRecording(false);
         return;
       }
-      onChange?.(combo);
+      onChange?.(combo ? normalizeHotkeyCombo(combo) : '');
       setRecording(false);
     };
     const onBlur = () => setRecording(false);
@@ -75,71 +73,41 @@ function HotkeyInput({ value = '', onChange, placeholder = '点击后按键录�
   }, [recording, onChange]);
 
   return (
-    <div className="hotkey-recorder">
-      <button
-        type="button"
-        className={`hotkey-capture-btn ${recording ? 'recording' : ''}`}
-        onClick={() => setRecording((v) => !v)}
-        title="点击后直接按下想要绑定的快捷键组合（Esc 取消，Backspace 清空）"
-      >
-        {recording ? '请按下快捷键组合… (Esc 取消)' : (value || placeholder)}
-      </button>
-      {value && !recording && (
-        <button type="button" className="btn tiny ghost" onClick={() => onChange?.('')} title="清空此快捷键">
-          清空
+    <div className="hotkey-field-wrap">
+      <div className="hotkey-recorder">
+        <button
+          type="button"
+          className={`hotkey-capture-btn ${recording ? 'recording' : ''} ${hasConflict && !recording ? 'conflict' : ''} ${!value && !recording ? 'empty' : ''}`}
+          onClick={() => setRecording((v) => !v)}
+          title="点击后直接按下想要绑定的快捷键组合（Esc 取消，Backspace 清空）"
+        >
+          {recording ? '请按下快捷键组合… (Esc 取消)' : (value || placeholder)}
         </button>
+        {value && !recording && (
+          <button type="button" className="icon-btn tiny hotkey-clear-btn" onClick={() => onChange?.('')} title="清空此快捷键">
+            <X size={12} />
+          </button>
+        )}
+      </div>
+      {hasConflict && (
+        <div className="hotkey-conflict-msg">
+          <AlertTriangle size={11} /> 与「{conflicts.map((c) => c.label).join('、')}」冲突
+        </div>
       )}
     </div>
   );
 }
 
-const KIND_OPTIONS = [
-  { value: 'openai', label: 'OpenAI 兼容' },
-  { value: 'anthropic', label: 'Anthropic Claude' },
-  { value: 'gemini', label: 'Google Gemini' },
-];
-const BASE_DEFAULT = {
-  openai: 'https://api.openai.com/v1',
-  anthropic: 'https://api.anthropic.com',
-  gemini: 'https://generativelanguage.googleapis.com',
-};
-const MODEL_DEFAULT = {
-  openai: 'gpt-4o-mini',
-  anthropic: 'claude-sonnet-4-20250514',
-  gemini: 'gemini-2.0-flash',
-};
-
-function newProvider() {
-  return {
-    id: `prov_${Math.random().toString(16).slice(2, 10)}`,
-    name: '新的 AI 配置',
-    kind: 'openai',
-    base_url: BASE_DEFAULT.openai,
-    model: MODEL_DEFAULT.openai,
-    api_key: '',
-    temperature: 0.2,
-    max_tokens: 2048,
-    _hasKey: false,
-    _keyMask: '',
-    _clearKey: false,
-  };
-}
-
 function initDraft(config) {
-  const providers = (config?.providers || []).map((p) => ({
-    ...p,
-    api_key: '',
-    _hasKey: Boolean(p.has_key),
-    _keyMask: p.api_key || '',
-    _clearKey: false,
-  }));
   return {
-    providers,
-    active_provider: config?.active_provider || providers[0]?.id || '',
     assistant: {
       provider_id: config?.assistant?.provider_id || '',
-      temperature: config?.assistant?.temperature ?? 0.2,
-      max_tool_rounds: config?.assistant?.max_tool_rounds ?? 30,
+      model_id: config?.assistant?.model_id || '',
+      default_mode: config?.assistant?.default_mode || 'act',
+      approval_policy: config?.assistant?.approval_policy || 'auto_read_confirm_exec',
+      max_inline_images: config?.assistant?.max_inline_images ?? 3,
+      auto_compact_ratio: config?.assistant?.auto_compact_ratio ?? 0.75,
+      enable_web_fetch: Boolean(config?.assistant?.enable_web_fetch),
     },
     agent_bridge: {
       mode: 'local_agent',
@@ -206,13 +174,11 @@ function initDraft(config) {
   };
 }
 
-export default function SettingsModal({ config, health, windows = [], onClose, onSave, toast }) {
-  const [tab, setTab] = useState('agent');
+export default function SettingsModal({ config, health, windows = [], initialTab = 'agent', onClose, onSave, toast }) {
+  const [tab, setTab] = useState(initialTab || 'agent');
   const [draft, setDraft] = useState(() => initDraft(config));
+  const [liveAiConfig, setLiveAiConfig] = useState(config);
   const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState('');
-  const [testResults, setTestResults] = useState({});
-  const [showKeys, setShowKeys] = useState({});
   const [benchWin, setBenchWin] = useState('');
   const [benching, setBenching] = useState(false);
   const [benchResult, setBenchResult] = useState(null);
@@ -220,6 +186,10 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
   const [discoveringAgents, setDiscoveringAgents] = useState(false);
   const [visionStatus, setVisionStatus] = useState(null);
   const [ocrStatus, setOcrStatus] = useState(null);
+
+  useEffect(() => {
+    setLiveAiConfig(config);
+  }, [config]);
 
   useEffect(() => {
     if (tab === 'perf') {
@@ -294,44 +264,6 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
     },
   }));
 
-  const updateProvider = (idx, patch) => setDraft((d) => ({
-    ...d,
-    providers: d.providers.map((p, i) => (i === idx ? { ...p, ...patch } : p)),
-  }));
-
-  const removeProvider = (idx) => setDraft((d) => {
-    const providers = d.providers.filter((_, i) => i !== idx);
-    return {
-      ...d,
-      providers,
-      active_provider: providers.some((p) => p.id === d.active_provider) ? d.active_provider : (providers[0]?.id || ''),
-    };
-  });
-
-  const addProvider = () => setDraft((d) => {
-    const p = newProvider();
-    return { ...d, providers: [...d.providers, p], active_provider: d.active_provider || p.id };
-  });
-
-  const providerPayload = (p) => ({
-    id: p.id, name: p.name, kind: p.kind, base_url: p.base_url, model: p.model,
-    temperature: p.temperature, max_tokens: p.max_tokens,
-    api_key: p._clearKey ? '' : (p.api_key?.trim() ? p.api_key : (p._hasKey ? '__KEEP__' : '')),
-    _clear_key: Boolean(p._clearKey),
-  });
-
-  const test = async (p) => {
-    setTesting(p.id);
-    try {
-      const res = await api.testAI({ provider: providerPayload(p) });
-      setTestResults((prev) => ({ ...prev, [p.id]: res }));
-    } catch (e) {
-      setTestResults((prev) => ({ ...prev, [p.id]: { ok: false, error: e.message } }));
-    } finally {
-      setTesting('');
-    }
-  };
-
   const runBench = async () => {
     setBenching(true);
     setBenchResult(null);
@@ -345,12 +277,21 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
     }
   };
 
+  const hotkeyConflicts = useMemo(
+    () => findHotkeyConflicts(draft.settings.hotkeys || {}),
+    [draft.settings.hotkeys],
+  );
+
   const save = async () => {
+    if (draft.settings.hotkeys?.enabled !== false && hotkeyConflicts.hasConflicts) {
+      setTab('controls');
+      const summary = hotkeyConflicts.groups.map((g) => g.combo).join(' / ');
+      toast?.(`存在 ${hotkeyConflicts.conflictCount} 组全局快捷键冲突（${summary}），请先调整或点击「一键修复冲突」`, 'error');
+      return;
+    }
     setSaving(true);
     try {
       await onSave({
-        providers: draft.providers.map(providerPayload),
-        active_provider: draft.active_provider,
         assistant: draft.assistant,
         agent_bridge: draft.agent_bridge,
         supervisor: draft.supervisor,
@@ -410,6 +351,7 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
       subtitle="配置大模型服务商、AI 监督默认策略、引擎截图性能与外部 MCP 接入"
       icon={<Settings size={18} />}
       xl
+      className="settings-modal"
       onClose={onClose}
       footer={(
         <>
@@ -426,13 +368,20 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
       <div className="settings-layout">
         <div className="settings-nav">
           <button className={tab === 'agent' ? 'active' : ''} onClick={() => setTab('agent')}><Radio size={14} /> 本机 Agent 协作</button>
-          <button className={tab === 'controls' ? 'active' : ''} onClick={() => setTab('controls')}><Keyboard size={14} /> 快捷键与拟人</button>
+          <button className={tab === 'controls' ? 'active' : ''} onClick={() => setTab('controls')}>
+            <Keyboard size={14} /> 快捷键与拟人
+            {hotkeyConflicts.hasConflicts && (
+              <span className="settings-nav-badge" title={`存在 ${hotkeyConflicts.conflictCount} 组快捷键冲突`}>
+                {hotkeyConflicts.conflictCount}
+              </span>
+            )}
+          </button>
           <button className={tab === 'supervisor' ? 'active' : ''} onClick={() => setTab('supervisor')}><ShieldAlert size={14} /> AI 监督默认</button>
           <button className={tab === 'perf' ? 'active' : ''} onClick={() => setTab('perf')}><Gauge size={14} /> 性能与基准</button>
           <button className={tab === 'backends' ? 'active' : ''} onClick={() => setTab('backends')}><Bell size={14} /> 通知与后端</button>
           <button className={tab === 'sidecars' ? 'active' : ''} onClick={() => setTab('sidecars')}><Server size={14} /> 本地服务</button>
           <button className={tab === 'mcp' ? 'active' : ''} onClick={() => setTab('mcp')}><PlugZap size={14} /> MCP 配置接入</button>
-          <button className={tab === 'ai' ? 'active' : ''} onClick={() => setTab('ai')}><Cpu size={14} /> 内置 API（可选）</button>
+          <button className={tab === 'ai' ? 'active' : ''} onClick={() => setTab('ai')}><Cpu size={14} /> 模型与内置 Agent</button>
           <button className={tab === 'about' ? 'active' : ''} onClick={() => setTab('about')}><Download size={14} /> 更新与关于</button>
         </div>
 
@@ -441,7 +390,7 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
             <div className="form-grid">
               <h3>本机 Agent 协作模式（推荐 · 免 API Key 配置）</h3>
               <p className="muted-sm">
-                将「素材快速收集包」「创建/优化任务流」「AI 运行审查」直接打包推送至本机运行的 Antigravity / Codex / DeepSeek Harness / Cindy / Claude / Cursor 等桌面或 CLI Agent，由其通过 MCP 读写任务流、审查现场并回写结果。
+                将「素材快速收集包」「创建/优化任务流」「AI 运行审查」直接打包推送至本机运行的 Antigravity / Codex / Claude / Cursor 等外部桌面或 CLI Agent，由其通过 MCP 读写任务流、审查现场并回写结果。
               </p>
 
               <div className="grid-2 gap-8">
@@ -452,7 +401,7 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
                     onChange={(e) => setDraft((d) => ({ ...d, agent_bridge: { ...d.agent_bridge, mode: e.target.value } }))}
                   >
                     <option value="local_agent">本机 Agent 协作（MCP + 一键推送，推荐）</option>
-                    <option value="builtin_api">内置 API 直连（旧版兼容）</option>
+                    <option value="builtin_api">内置妙妙 Agent（自配 API / 本地 Ollama）</option>
                   </Select>
                 </div>
                 <div className="field">
@@ -470,29 +419,38 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
                 </div>
               </div>
 
-              <div className="row gap-12">
-                <label className="switch-inline">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(draft.agent_bridge.auto_submit_window)}
-                    onChange={(e) => setDraft((d) => ({ ...d, agent_bridge: { ...d.agent_bridge, auto_submit_window: e.target.checked } }))}
-                  />
+              <div className="settings-toggle-grid">
+                <label className="settings-toggle-pill">
+                  <span className="meo-switch sm">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.agent_bridge.auto_submit_window)}
+                      onChange={(e) => setDraft((d) => ({ ...d, agent_bridge: { ...d.agent_bridge, auto_submit_window: e.target.checked } }))}
+                    />
+                    <span className="meo-switch-track" />
+                  </span>
                   <span>窗口直推粘贴后自动按 Enter 提交</span>
                 </label>
-                <label className="switch-inline">
-                  <input
-                    type="checkbox"
-                    checked={draft.agent_bridge.notify_on_review !== false}
-                    onChange={(e) => setDraft((d) => ({ ...d, agent_bridge: { ...d.agent_bridge, notify_on_review: e.target.checked } }))}
-                  />
+                <label className="settings-toggle-pill">
+                  <span className="meo-switch sm">
+                    <input
+                      type="checkbox"
+                      checked={draft.agent_bridge.notify_on_review !== false}
+                      onChange={(e) => setDraft((d) => ({ ...d, agent_bridge: { ...d.agent_bridge, notify_on_review: e.target.checked } }))}
+                    />
+                    <span className="meo-switch-track" />
+                  </span>
                   <span>运行审查触发时蜂鸣提醒</span>
                 </label>
-                <label className="switch-inline">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(draft.agent_bridge.auto_dispatch_review)}
-                    onChange={(e) => setDraft((d) => ({ ...d, agent_bridge: { ...d.agent_bridge, auto_dispatch_review: e.target.checked } }))}
-                  />
+                <label className="settings-toggle-pill">
+                  <span className="meo-switch sm">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.agent_bridge.auto_dispatch_review)}
+                      onChange={(e) => setDraft((d) => ({ ...d, agent_bridge: { ...d.agent_bridge, auto_dispatch_review: e.target.checked } }))}
+                    />
+                    <span className="meo-switch-track" />
+                  </span>
                   <span>看门狗触发审查时自动推送默认 Agent</span>
                 </label>
               </div>
@@ -541,7 +499,7 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
                   </div>
                   <div className="grid-2 gap-8">
                     <div className="field">
-                      <label>显示名称（如 Cindy / DeepSeek Harness）</label>
+                      <label>显示名称（如自定义桌面 / CLI Agent）</label>
                       <input className="input" value={ca.name} onChange={(e) => updateCustomAgent(idx, { name: e.target.value })} />
                     </div>
                     <div className="field">
@@ -556,7 +514,7 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
                   {ca.kind === 'window' && (
                     <div className="field mt-8">
                       <label>窗口标题关键词（部分匹配）</label>
-                      <input className="input" value={ca.window_match || ''} placeholder="例如：Antigravity / Cindy / DeepSeek" onChange={(e) => updateCustomAgent(idx, { window_match: e.target.value })} />
+                      <input className="input" value={ca.window_match || ''} placeholder="例如：Antigravity / Cursor / Claude" onChange={(e) => updateCustomAgent(idx, { window_match: e.target.value })} />
                     </div>
                   )}
                   {ca.kind === 'cli' && (
@@ -577,423 +535,438 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
           )}
 
           {tab === 'ai' && (
-            <div className="form-grid">
-              <div className="row justify-between">
-                <h3>模型服务商 ({draft.providers.length})</h3>
-                <button className="btn small primary" onClick={addProvider}><Plus size={12} /> 添加服务商</button>
-              </div>
-              {draft.providers.map((p, idx) => (
-                <div key={p.id} className="provider-card">
-                  <div className="row justify-between mb-8">
-                    <label className="switch-inline">
-                      <input type="radio" name="active_prov" checked={draft.active_provider === p.id} onChange={() => setDraft((d) => ({ ...d, active_provider: p.id }))} />
-                      <strong>{p.name}</strong>
-                    </label>
-                    <div className="row gap-6">
-                      <button className="btn tiny" disabled={testing === p.id} onClick={() => test(p)}>
-                        {testing === p.id ? <Loader2 size={11} className="spin" /> : '测试连接'}
-                      </button>
-                      <button className="icon-btn micro danger" onClick={() => removeProvider(idx)}><Trash2 size={12} /></button>
-                    </div>
-                  </div>
-                  <div className="grid-2 gap-8">
-                    <div className="field">
-                      <label>配置名称</label>
-                      <input className="input" value={p.name} onChange={(e) => updateProvider(idx, { name: e.target.value })} />
-                    </div>
-                    <div className="field">
-                      <label>协议类型</label>
-                      <Select value={p.kind} onChange={(e) => {
-                        const kind = e.target.value;
-                        updateProvider(idx, { kind, base_url: BASE_DEFAULT[kind], model: MODEL_DEFAULT[kind] });
-                      }}>
-                        {KIND_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-                      </Select>
-                    </div>
-                    <div className="field">
-                      <label>API Base URL</label>
-                      <input className="input mono" value={p.base_url} onChange={(e) => updateProvider(idx, { base_url: e.target.value })} />
-                    </div>
-                    <div className="field">
-                      <label>模型名</label>
-                      <input className="input mono" value={p.model} onChange={(e) => updateProvider(idx, { model: e.target.value })} />
-                    </div>
-                  </div>
-                  <div className="field mt-8">
-                    <label>API Key {p._hasKey && !p._clearKey ? `(已保存: ${p._keyMask})` : ''}</label>
-                    <div className="row gap-4">
-                      <input
-                        className="input mono flex-1"
-                        type={showKeys[p.id] ? 'text' : 'password'}
-                        value={p.api_key}
-                        placeholder={p._hasKey ? '留空保持已保存的 Key 不变' : '输入 API Key'}
-                        onChange={(e) => updateProvider(idx, { api_key: e.target.value, _clearKey: false })}
-                      />
-                      <button type="button" className="icon-btn tiny" onClick={() => setShowKeys((s) => ({ ...s, [p.id]: !s[p.id] }))}>
-                        {showKeys[p.id] ? <EyeOff size={13} /> : <Eye size={13} />}
-                      </button>
-                    </div>
-                  </div>
-                  {testResults[p.id] && (
-                    <div className={`alert mt-8 ${testResults[p.id].ok ? 'success' : 'error'}`}>
-                      {testResults[p.id].ok ? `✓ 连接成功（${testResults[p.id].latency_ms || 0}ms）` : `✕ ${testResults[p.id].error}`}
-                    </div>
-                  )}
-                </div>
-              ))}
+            <div className="form-grid" style={{ gap: 14 }}>
+              <ProvidersManager
+                config={liveAiConfig || config}
+                compact
+                onConfigSaved={(saved) => {
+                  const next = saved?.config || saved;
+                  if (next) setLiveAiConfig(next);
+                }}
+                toast={toast}
+              />
 
-              <div className="grid-2 gap-8 mt-8">
-                <div className="field">
-                  <label>AI 助手最大工具轮次 (1–60)</label>
-                  <input
-                    type="number"
-                    className="input"
-                    min="1"
-                    max="60"
-                    value={draft.assistant.max_tool_rounds}
-                    onChange={(e) => setDraft((d) => ({ ...d, assistant: { ...d.assistant, max_tool_rounds: Number(e.target.value) || 30 } }))}
-                  />
-                </div>
-                <div className="field">
-                  <label>AI 助手温度</label>
-                  <input
-                    type="number"
-                    className="input"
-                    step="0.1"
-                    min="0"
-                    max="2"
-                    value={draft.assistant.temperature}
-                    onChange={(e) => setDraft((d) => ({ ...d, assistant: { ...d.assistant, temperature: Number(e.target.value) } }))}
-                  />
+              <div className="settings-card">
+                <h3 style={{ marginBottom: 10 }}>内置 Agent 默认策略</h3>
+                <div className="grid-2 gap-8">
+                  <div className="field">
+                    <label>默认启动模式</label>
+                    <Select
+                      value={draft.assistant.default_mode || 'act'}
+                      onChange={(e) => setDraft((d) => ({ ...d, assistant: { ...d.assistant, default_mode: e.target.value } }))}
+                    >
+                      <option value="act">Act 执行模式（250 步极端保险丝 + 死循环熔断）</option>
+                      <option value="goal">Goal 持久自主模式（无轮次上限，持续推进直至达标）</option>
+                      <option value="plan">Plan 规划模式（仅只读调研出方案，确认后再动手）</option>
+                    </Select>
+                  </div>
+                  <div className="field">
+                    <label>默认工具审批策略</label>
+                    <Select
+                      value={draft.assistant.approval_policy || 'auto_read_confirm_exec'}
+                      onChange={(e) => setDraft((d) => ({ ...d, assistant: { ...d.assistant, approval_policy: e.target.value } }))}
+                    >
+                      <option value="auto_read_confirm_exec">智能放行（读/改自动，实机与删除确认）</option>
+                      <option value="confirm_all_writes">严格确认（所有写入与实机均需确认）</option>
+                      <option value="auto_all">高效托管（除删除外自动放行）</option>
+                      <option value="full_auto">完全自由（含实机与删除全放行 · 无人值守推荐配 Goal）</option>
+                    </Select>
+                  </div>
+                  <div className="field">
+                    <label>上下文最多保留原图张数 (1–8 · 防止视觉 Token 爆炸)</label>
+                    <input
+                      type="number"
+                      className="input"
+                      min="1"
+                      max="8"
+                      value={draft.assistant.max_inline_images ?? 3}
+                      onChange={(e) => setDraft((d) => ({ ...d, assistant: { ...d.assistant, max_inline_images: Number(e.target.value) || 3 } }))}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>自动折叠压缩触发阈值 (0.40–0.92)</label>
+                    <input
+                      type="number"
+                      className="input"
+                      step="0.05"
+                      min="0.4"
+                      max="0.92"
+                      value={draft.assistant.auto_compact_ratio ?? 0.75}
+                      onChange={(e) => setDraft((d) => ({ ...d, assistant: { ...d.assistant, auto_compact_ratio: Number(e.target.value) || 0.75 } }))}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>只读网页抓取（可选扩展）</label>
+                    <label className="settings-toggle-pill" style={{ marginTop: 2 }}>
+                      <span className="meo-switch sm">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(draft.assistant.enable_web_fetch)}
+                          onChange={(e) => setDraft((d) => ({ ...d, assistant: { ...d.assistant, enable_web_fetch: e.target.checked } }))}
+                        />
+                        <span className="meo-switch-track" />
+                      </span>
+                      <span>允许调用 web_fetch 查阅公开网页</span>
+                    </label>
+                  </div>
                 </div>
               </div>
             </div>
           )}
 
           {tab === 'controls' && (
-            <div className="form-grid">
-              <h3>系统托盘与开机自启（桌面常驻）</h3>
-              <div className="row gap-12" style={{ flexWrap: 'wrap' }}>
-                <label className="switch-inline">
-                  <input
-                    type="checkbox"
-                    checked={draft.settings.close_to_tray !== false}
-                    onChange={(e) => setDraft((d) => ({
-                      ...d,
-                      settings: { ...d.settings, close_to_tray: e.target.checked },
-                    }))}
-                  />
-                  <span>点击关闭按钮时最小化到系统托盘（定时任务与子会话持续运行）</span>
-                </label>
-                <label className="switch-inline">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(draft.settings.auto_start)}
-                    onChange={(e) => setDraft((d) => ({
-                      ...d,
-                      settings: { ...d.settings, auto_start: e.target.checked },
-                    }))}
-                  />
-                  <span>开机自动启动妙妙助手</span>
-                </label>
-                <label className="switch-inline">
-                  <input
-                    type="checkbox"
-                    checked={draft.settings.start_minimized !== false}
-                    disabled={!draft.settings.auto_start}
-                    onChange={(e) => setDraft((d) => ({
-                      ...d,
-                      settings: { ...d.settings, start_minimized: e.target.checked },
-                    }))}
-                  />
-                  <span>开机自启时静默驻留托盘（不弹出主窗口）</span>
-                </label>
-              </div>
-
-              <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '8px 0' }} />
-
-              <div className="row justify-between">
-                <h3>全局紧急控制快捷键</h3>
-                <button
-                  type="button"
-                  className="btn tiny ghost"
-                  onClick={() => setDraft((d) => ({
-                    ...d,
-                    settings: { ...d.settings, hotkeys: { ...DEFAULT_HOTKEYS } },
-                  }))}
-                >
-                  <RotateCcw size={11} /> 恢复默认
-                </button>
-              </div>
-              <label className="switch-inline">
-                <input
-                  type="checkbox"
-                  checked={draft.settings.hotkeys?.enabled !== false}
-                  onChange={(e) => setDraft((d) => ({
-                    ...d,
-                    settings: { ...d.settings, hotkeys: { ...d.settings.hotkeys, enabled: e.target.checked } },
-                  }))}
-                />
-                <span>启用 OS 级全局热键（即使游戏窗口在前台或键鼠被高频占用，按键也能立即生效并中止当前输入轨迹）</span>
-              </label>
-
-              <div className="grid-2 gap-8">
-                <div className="field">
-                  <label>暂停 / 继续当前任务</label>
-                  <HotkeyInput
-                    value={draft.settings.hotkeys?.toggle_pause || ''}
-                    onChange={(v) => setDraft((d) => ({
-                      ...d,
-                      settings: { ...d.settings, hotkeys: { ...d.settings.hotkeys, toggle_pause: v } },
-                    }))}
-                  />
+            <div className="form-grid settings-stack">
+              <div className="settings-card">
+                <div className="settings-card-head">
+                  <h3>系统托盘与开机自启（桌面常驻）</h3>
                 </div>
-                <div className="field">
-                  <label>停止当前活动任务</label>
-                  <HotkeyInput
-                    value={draft.settings.hotkeys?.stop_active || ''}
-                    onChange={(v) => setDraft((d) => ({
-                      ...d,
-                      settings: { ...d.settings, hotkeys: { ...d.settings.hotkeys, stop_active: v } },
-                    }))}
-                  />
-                </div>
-                <div className="field">
-                  <label>紧急停止全部并行任务</label>
-                  <HotkeyInput
-                    value={draft.settings.hotkeys?.stop_all || ''}
-                    onChange={(v) => setDraft((d) => ({
-                      ...d,
-                      settings: { ...d.settings, hotkeys: { ...d.settings.hotkeys, stop_all: v } },
-                    }))}
-                  />
-                </div>
-              </div>
-
-              <h3 className="mt-8">素材快速收集全局快捷键（任意游戏窗口内直接生效）</h3>
-              <div className="grid-2 gap-8">
-                <div className="field">
-                  <label>截取收集台当前目标画面 → 载入画布</label>
-                  <HotkeyInput
-                    value={draft.settings.hotkeys?.capture_target || ''}
-                    onChange={(v) => setDraft((d) => ({
-                      ...d,
-                      settings: { ...d.settings, hotkeys: { ...d.settings.hotkeys, capture_target: v } },
-                    }))}
-                  />
-                </div>
-                <div className="field">
-                  <label>截取当前焦点窗口画面 → 载入画布</label>
-                  <HotkeyInput
-                    value={draft.settings.hotkeys?.capture_focused || ''}
-                    onChange={(v) => setDraft((d) => ({
-                      ...d,
-                      settings: { ...d.settings, hotkeys: { ...d.settings.hotkeys, capture_focused: v } },
-                    }))}
-                  />
-                </div>
-                <div className="field">
-                  <label>截取当前焦点窗口 → 直接加入素材袋</label>
-                  <HotkeyInput
-                    value={draft.settings.hotkeys?.capture_focused_add || ''}
-                    onChange={(v) => setDraft((d) => ({
-                      ...d,
-                      settings: { ...d.settings, hotkeys: { ...d.settings.hotkeys, capture_focused_add: v } },
-                    }))}
-                  />
-                </div>
-                <div className="field">
-                  <label>开始 / 停止多模态示教录制（画面 + 游戏音频 + 键鼠）</label>
-                  <HotkeyInput
-                    value={draft.settings.hotkeys?.toggle_demo_record || ''}
-                    onChange={(v) => setDraft((d) => ({
-                      ...d,
-                      settings: { ...d.settings, hotkeys: { ...d.settings.hotkeys, toggle_demo_record: v } },
-                    }))}
-                  />
-                </div>
-              </div>
-
-              <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '8px 0' }} />
-
-              <h3>全局拟人化输入防检测</h3>
-              <div className="field">
-                <label>默认拟人化档位（单个任务流可在流程设置中单独覆写）</label>
-                <Select
-                  value={draft.settings.humanize?.mode || 'off'}
-                  onChange={(e) => {
-                    const mode = e.target.value;
-                    setDraft((d) => ({
-                      ...d,
-                      settings: {
-                        ...d.settings,
-                        humanize: mode === 'custom'
-                          ? {
-                            jitterPx: 5,
-                            timingPct: 20,
-                            holdJitterPct: 20,
-                            preDelayMinMs: 20,
-                            preDelayMaxMs: 70,
-                            curveMove: true,
-                            curveDurationMs: 160,
-                            hoverApproach: true,
-                            hoverSteps: 2,
-                            ...(d.settings.humanize || {}),
-                            mode: 'custom',
-                          }
-                          : { ...(d.settings.humanize || {}), mode },
-                      },
-                    }));
-                  }}
-                >
-                  <option value="off">关闭（精准像素坐标与固定间隔）</option>
-                  <option value="light">轻度拟人（±3px · 12% 间隔波动 · 轻贝塞尔轨迹）</option>
-                  <option value="medium">标准拟人（±6px · 22% 波动 · 贝塞尔 + 后台逼近）</option>
-                  <option value="heavy">强拟人（±10px · 35% 波动 · 明显反应延时）</option>
-                  <option value="custom">自定义精细参数…</option>
-                </Select>
-                <div className="field-help">{HUMANIZE_PRESET_SUMMARY[draft.settings.humanize?.mode || 'off']}</div>
-              </div>
-
-              {draft.settings.humanize?.mode === 'custom' && (
-                <div className="grid-2 gap-8">
-                  <div className="field">
-                    <label>落点高斯偏移最大半径 (px, 0–60)</label>
-                    <input
-                      type="number"
-                      className="input"
-                      min="0"
-                      max="60"
-                      value={draft.settings.humanize.jitterPx ?? 5}
-                      onChange={(e) => setDraft((d) => ({
-                        ...d,
-                        settings: { ...d.settings, humanize: { ...d.settings.humanize, jitterPx: Number(e.target.value) || 0 } },
-                      }))}
-                    />
-                  </div>
-                  <div className="field">
-                    <label>等待/重试间隔波动比例 (%, 0–80)</label>
-                    <input
-                      type="number"
-                      className="input"
-                      min="0"
-                      max="80"
-                      value={draft.settings.humanize.timingPct ?? 20}
-                      onChange={(e) => setDraft((d) => ({
-                        ...d,
-                        settings: { ...d.settings, humanize: { ...d.settings.humanize, timingPct: Number(e.target.value) || 0 } },
-                      }))}
-                    />
-                  </div>
-                  <div className="field">
-                    <label>按键/点击按住时长波动 (%, 0–80)</label>
-                    <input
-                      type="number"
-                      className="input"
-                      min="0"
-                      max="80"
-                      value={draft.settings.humanize.holdJitterPct ?? 20}
-                      onChange={(e) => setDraft((d) => ({
-                        ...d,
-                        settings: { ...d.settings, humanize: { ...d.settings.humanize, holdJitterPct: Number(e.target.value) || 0 } },
-                      }))}
-                    />
-                  </div>
-                  <div className="field">
-                    <label>前台贝塞尔移动基准耗时 (ms)</label>
-                    <input
-                      type="number"
-                      className="input"
-                      min="0"
-                      max="1500"
-                      value={draft.settings.humanize.curveDurationMs ?? 160}
-                      onChange={(e) => setDraft((d) => ({
-                        ...d,
-                        settings: { ...d.settings, humanize: { ...d.settings.humanize, curveDurationMs: Number(e.target.value) || 0 } },
-                      }))}
-                    />
-                  </div>
-                  <div className="field">
-                    <label>操作前反应延时最小 (ms)</label>
-                    <input
-                      type="number"
-                      className="input"
-                      min="0"
-                      max="2000"
-                      value={draft.settings.humanize.preDelayMinMs ?? 20}
-                      onChange={(e) => setDraft((d) => ({
-                        ...d,
-                        settings: { ...d.settings, humanize: { ...d.settings.humanize, preDelayMinMs: Number(e.target.value) || 0 } },
-                      }))}
-                    />
-                  </div>
-                  <div className="field">
-                    <label>操作前反应延时最大 (ms)</label>
-                    <input
-                      type="number"
-                      className="input"
-                      min="0"
-                      max="3000"
-                      value={draft.settings.humanize.preDelayMaxMs ?? 70}
-                      onChange={(e) => setDraft((d) => ({
-                        ...d,
-                        settings: { ...d.settings, humanize: { ...d.settings.humanize, preDelayMaxMs: Number(e.target.value) || 0 } },
-                      }))}
-                    />
-                  </div>
-                  <div className="field">
-                    <label>后台逼近 hover 步数 (0–6)</label>
-                    <input
-                      type="number"
-                      className="input"
-                      min="0"
-                      max="6"
-                      value={draft.settings.humanize.hoverSteps ?? 2}
-                      onChange={(e) => setDraft((d) => ({
-                        ...d,
-                        settings: { ...d.settings, humanize: { ...d.settings.humanize, hoverSteps: Number(e.target.value) || 0 } },
-                      }))}
-                    />
-                  </div>
-                  <div className="row gap-12 align-end" style={{ paddingBottom: 6 }}>
-                    <label className="switch-inline">
+                <div className="settings-toggle-list">
+                  <label className="settings-toggle-row">
+                    <span className="meo-switch sm">
                       <input
                         type="checkbox"
-                        checked={Boolean(draft.settings.humanize.curveMove)}
+                        checked={draft.settings.close_to_tray !== false}
                         onChange={(e) => setDraft((d) => ({
                           ...d,
-                          settings: { ...d.settings, humanize: { ...d.settings.humanize, curveMove: e.target.checked } },
+                          settings: { ...d.settings, close_to_tray: e.target.checked },
                         }))}
                       />
-                      <span>启用贝塞尔轨迹</span>
-                    </label>
-                    <label className="switch-inline">
+                      <span className="meo-switch-track" />
+                    </span>
+                    <span className="settings-toggle-text">
+                      <strong>点击关闭按钮时最小化到系统托盘</strong>
+                      <span className="settings-toggle-desc">保持定时任务与子会话后台运行，双击托盘图标随时恢复主界面</span>
+                    </span>
+                  </label>
+                  <label className="settings-toggle-row">
+                    <span className="meo-switch sm">
                       <input
                         type="checkbox"
-                        checked={Boolean(draft.settings.humanize.hoverApproach)}
+                        checked={Boolean(draft.settings.auto_start)}
                         onChange={(e) => setDraft((d) => ({
                           ...d,
-                          settings: { ...d.settings, humanize: { ...d.settings.humanize, hoverApproach: e.target.checked } },
+                          settings: { ...d.settings, auto_start: e.target.checked },
                         }))}
                       />
-                      <span>启用后台逼近</span>
-                    </label>
-                  </div>
+                      <span className="meo-switch-track" />
+                    </span>
+                    <span className="settings-toggle-text">
+                      <strong>开机自动启动妙妙助手</strong>
+                      <span className="settings-toggle-desc">登录 Windows 后自动拉起引擎，配合定时自动任务实现无人值守</span>
+                    </span>
+                  </label>
+                  <label className={`settings-toggle-row ${!draft.settings.auto_start ? 'disabled' : ''}`}>
+                    <span className="meo-switch sm">
+                      <input
+                        type="checkbox"
+                        checked={draft.settings.start_minimized !== false}
+                        disabled={!draft.settings.auto_start}
+                        onChange={(e) => setDraft((d) => ({
+                          ...d,
+                          settings: { ...d.settings, start_minimized: e.target.checked },
+                        }))}
+                      />
+                      <span className="meo-switch-track" />
+                    </span>
+                    <span className="settings-toggle-text">
+                      <strong>开机自启时静默驻留托盘</strong>
+                      <span className="settings-toggle-desc">不弹出主窗口打扰桌面（需先开启「开机自动启动」）</span>
+                    </span>
+                  </label>
                 </div>
-              )}
+              </div>
+
+              <div className="settings-card">
+                <div className="settings-card-head">
+                  <div>
+                    <h3>全局 OS 级快捷键（任意游戏窗口内直接生效）</h3>
+                    <div className="settings-toggle-desc">即使游戏在前台或键鼠被高频占用，按键仍可即时触发；所有组别自动检测冲突</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => {
+                      setDraft((d) => ({
+                        ...d,
+                        settings: { ...d.settings, hotkeys: { ...DEFAULT_HOTKEYS } },
+                      }));
+                      toast?.('已恢复全部无冲突默认快捷键（点击「保存设置」生效）', 'info');
+                    }}
+                  >
+                    <RotateCcw size={12} /> 恢复默认
+                  </button>
+                </div>
+
+                <label className="settings-toggle-row mb-8">
+                  <span className="meo-switch sm">
+                    <input
+                      type="checkbox"
+                      checked={draft.settings.hotkeys?.enabled !== false}
+                      onChange={(e) => setDraft((d) => ({
+                        ...d,
+                        settings: { ...d.settings, hotkeys: { ...d.settings.hotkeys, enabled: e.target.checked } },
+                      }))}
+                    />
+                    <span className="meo-switch-track" />
+                  </span>
+                  <span className="settings-toggle-text">
+                    <strong>启用 OS 级全局热键监听</strong>
+                  </span>
+                </label>
+
+                {hotkeyConflicts.hasConflicts && (
+                  <div className="settings-conflict-banner">
+                    <div className="row gap-8 flex-1 min-w-0">
+                      <AlertTriangle size={15} className="shrink-0" />
+                      <div className="min-w-0">
+                        <strong>检测到 {hotkeyConflicts.conflictCount} 组快捷键冲突</strong>
+                        <div className="settings-conflict-detail">
+                          {hotkeyConflicts.groups.map((g) => (
+                            `${g.combo}（${g.items.map((x) => x.label).join(' / ')}）`
+                          )).join('；')}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn tiny primary"
+                      onClick={() => {
+                        setDraft((d) => ({
+                          ...d,
+                          settings: { ...d.settings, hotkeys: { ...DEFAULT_HOTKEYS } },
+                        }));
+                        toast?.('已一键重置为无冲突方案，请点击右下角「保存设置」生效', 'success');
+                      }}
+                    >
+                      一键修复冲突
+                    </button>
+                  </div>
+                )}
+
+                {[
+                  { id: 'runtime', title: '任务紧急控制' },
+                  { id: 'uigraph', title: '界面路由录图' },
+                  { id: 'demo', title: '多模态示教录制' },
+                  { id: 'collector', title: '素材快速收集' },
+                ].map((grp) => {
+                  const items = HOTKEY_ACTION_META.filter((m) => m.group === grp.id);
+                  return (
+                    <div key={grp.id} className="settings-hk-group">
+                      <div className="settings-hk-group-title">{grp.title}</div>
+                      <div className="grid-2 gap-10">
+                        {items.map((meta) => (
+                          <div key={meta.key} className="field">
+                            <label title={meta.desc}>{meta.label}</label>
+                            <HotkeyInput
+                              value={draft.settings.hotkeys?.[meta.key] || ''}
+                              conflicts={hotkeyConflicts.conflictsByAction[meta.key] || []}
+                              onChange={(v) => setDraft((d) => ({
+                                ...d,
+                                settings: { ...d.settings, hotkeys: { ...d.settings.hotkeys, [meta.key]: v } },
+                              }))}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="settings-card">
+                <div className="settings-card-head">
+                  <h3>全局拟人化输入防检测</h3>
+                </div>
+                <div className="field">
+                  <label>默认拟人化档位（单个任务流可在流程设置中单独覆写）</label>
+                  <Select
+                    value={draft.settings.humanize?.mode || 'off'}
+                    onChange={(e) => {
+                      const mode = e.target.value;
+                      setDraft((d) => ({
+                        ...d,
+                        settings: {
+                          ...d.settings,
+                          humanize: mode === 'custom'
+                            ? {
+                              jitterPx: 5,
+                              timingPct: 20,
+                              holdJitterPct: 20,
+                              preDelayMinMs: 20,
+                              preDelayMaxMs: 70,
+                              curveMove: true,
+                              curveDurationMs: 160,
+                              hoverApproach: true,
+                              hoverSteps: 2,
+                              ...(d.settings.humanize || {}),
+                              mode: 'custom',
+                            }
+                            : { ...(d.settings.humanize || {}), mode },
+                        },
+                      }));
+                    }}
+                  >
+                    <option value="off">关闭（精准像素坐标与固定间隔）</option>
+                    <option value="light">轻度拟人（±3px · 12% 间隔波动 · 轻贝塞尔轨迹）</option>
+                    <option value="medium">标准拟人（±6px · 22% 波动 · 贝塞尔 + 后台逼近）</option>
+                    <option value="heavy">强拟人（±10px · 35% 波动 · 明显反应延时）</option>
+                    <option value="custom">自定义精细参数…</option>
+                  </Select>
+                  <div className="field-help">{HUMANIZE_PRESET_SUMMARY[draft.settings.humanize?.mode || 'off']}</div>
+                </div>
+
+                {draft.settings.humanize?.mode === 'custom' && (
+                  <div className="grid-2 gap-8 mt-8">
+                    <div className="field">
+                      <label>落点高斯偏移最大半径 (px, 0–60)</label>
+                      <input
+                        type="number"
+                        className="input"
+                        min="0"
+                        max="60"
+                        value={draft.settings.humanize.jitterPx ?? 5}
+                        onChange={(e) => setDraft((d) => ({
+                          ...d,
+                          settings: { ...d.settings, humanize: { ...d.settings.humanize, jitterPx: Number(e.target.value) || 0 } },
+                        }))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>等待/重试间隔波动比例 (%, 0–80)</label>
+                      <input
+                        type="number"
+                        className="input"
+                        min="0"
+                        max="80"
+                        value={draft.settings.humanize.timingPct ?? 20}
+                        onChange={(e) => setDraft((d) => ({
+                          ...d,
+                          settings: { ...d.settings, humanize: { ...d.settings.humanize, timingPct: Number(e.target.value) || 0 } },
+                        }))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>按键/点击按住时长波动 (%, 0–80)</label>
+                      <input
+                        type="number"
+                        className="input"
+                        min="0"
+                        max="80"
+                        value={draft.settings.humanize.holdJitterPct ?? 20}
+                        onChange={(e) => setDraft((d) => ({
+                          ...d,
+                          settings: { ...d.settings, humanize: { ...d.settings.humanize, holdJitterPct: Number(e.target.value) || 0 } },
+                        }))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>前台贝塞尔移动基准耗时 (ms)</label>
+                      <input
+                        type="number"
+                        className="input"
+                        min="0"
+                        max="1500"
+                        value={draft.settings.humanize.curveDurationMs ?? 160}
+                        onChange={(e) => setDraft((d) => ({
+                          ...d,
+                          settings: { ...d.settings, humanize: { ...d.settings.humanize, curveDurationMs: Number(e.target.value) || 0 } },
+                        }))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>操作前反应延时最小 (ms)</label>
+                      <input
+                        type="number"
+                        className="input"
+                        min="0"
+                        max="2000"
+                        value={draft.settings.humanize.preDelayMinMs ?? 20}
+                        onChange={(e) => setDraft((d) => ({
+                          ...d,
+                          settings: { ...d.settings, humanize: { ...d.settings.humanize, preDelayMinMs: Number(e.target.value) || 0 } },
+                        }))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>操作前反应延时最大 (ms)</label>
+                      <input
+                        type="number"
+                        className="input"
+                        min="0"
+                        max="3000"
+                        value={draft.settings.humanize.preDelayMaxMs ?? 70}
+                        onChange={(e) => setDraft((d) => ({
+                          ...d,
+                          settings: { ...d.settings, humanize: { ...d.settings.humanize, preDelayMaxMs: Number(e.target.value) || 0 } },
+                        }))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>后台逼近 hover 步数 (0–6)</label>
+                      <input
+                        type="number"
+                        className="input"
+                        min="0"
+                        max="6"
+                        value={draft.settings.humanize.hoverSteps ?? 2}
+                        onChange={(e) => setDraft((d) => ({
+                          ...d,
+                          settings: { ...d.settings, humanize: { ...d.settings.humanize, hoverSteps: Number(e.target.value) || 0 } },
+                        }))}
+                      />
+                    </div>
+                    <div className="settings-toggle-grid align-end">
+                      <label className="settings-toggle-pill">
+                        <span className="meo-switch sm">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(draft.settings.humanize.curveMove)}
+                            onChange={(e) => setDraft((d) => ({
+                              ...d,
+                              settings: { ...d.settings, humanize: { ...d.settings.humanize, curveMove: e.target.checked } },
+                            }))}
+                          />
+                          <span className="meo-switch-track" />
+                        </span>
+                        <span>启用贝塞尔轨迹</span>
+                      </label>
+                      <label className="settings-toggle-pill">
+                        <span className="meo-switch sm">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(draft.settings.humanize.hoverApproach)}
+                            onChange={(e) => setDraft((d) => ({
+                              ...d,
+                              settings: { ...d.settings, humanize: { ...d.settings.humanize, hoverApproach: e.target.checked } },
+                            }))}
+                          />
+                          <span className="meo-switch-track" />
+                        </span>
+                        <span>启用后台逼近</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
           {tab === 'supervisor' && (
             <div className="form-grid">
               <h3>全局 AI 监督默认策略</h3>
-              <label className="switch-inline">
-                <input
-                  type="checkbox"
-                  checked={Boolean(draft.supervisor.enabled)}
-                  onChange={(e) => setDraft((d) => ({ ...d, supervisor: { ...d.supervisor, enabled: e.target.checked } }))}
-                />
-                <span>默认启用运行监督看门狗（单个任务流可在流程配置中单独覆写）</span>
+              <label className="settings-toggle-row">
+                <span className="meo-switch sm">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.supervisor.enabled)}
+                    onChange={(e) => setDraft((d) => ({ ...d, supervisor: { ...d.supervisor, enabled: e.target.checked } }))}
+                  />
+                  <span className="meo-switch-track" />
+                </span>
+                <span className="settings-toggle-text">
+                  <strong>默认启用运行监督看门狗</strong>
+                  <span className="settings-toggle-desc">单个任务流可在流程配置中单独覆写是否启用</span>
+                </span>
               </label>
 
               <div className="grid-2 gap-8">
@@ -1035,17 +1008,26 @@ export default function SettingsModal({ config, health, windows = [], onClose, o
                 </div>
               </div>
 
-              <div className="row gap-12">
-                <label className="switch-inline">
-                  <input type="checkbox" checked={draft.supervisor.on_failure !== false} onChange={(e) => setDraft((d) => ({ ...d, supervisor: { ...d.supervisor, on_failure: e.target.checked } }))} />
+              <div className="settings-toggle-grid">
+                <label className="settings-toggle-pill">
+                  <span className="meo-switch sm">
+                    <input type="checkbox" checked={draft.supervisor.on_failure !== false} onChange={(e) => setDraft((d) => ({ ...d, supervisor: { ...d.supervisor, on_failure: e.target.checked } }))} />
+                    <span className="meo-switch-track" />
+                  </span>
                   <span>任务失败时自动审查</span>
                 </label>
-                <label className="switch-inline">
-                  <input type="checkbox" checked={draft.supervisor.pause_during_review !== false} onChange={(e) => setDraft((d) => ({ ...d, supervisor: { ...d.supervisor, pause_during_review: e.target.checked } }))} />
+                <label className="settings-toggle-pill">
+                  <span className="meo-switch sm">
+                    <input type="checkbox" checked={draft.supervisor.pause_during_review !== false} onChange={(e) => setDraft((d) => ({ ...d, supervisor: { ...d.supervisor, pause_during_review: e.target.checked } }))} />
+                    <span className="meo-switch-track" />
+                  </span>
                   <span>审查期间暂停任务</span>
                 </label>
-                <label className="switch-inline">
-                  <input type="checkbox" checked={Boolean(draft.supervisor.restart_after_fix)} onChange={(e) => setDraft((d) => ({ ...d, supervisor: { ...d.supervisor, restart_after_fix: e.target.checked } }))} />
+                <label className="settings-toggle-pill">
+                  <span className="meo-switch sm">
+                    <input type="checkbox" checked={Boolean(draft.supervisor.restart_after_fix)} onChange={(e) => setDraft((d) => ({ ...d, supervisor: { ...d.supervisor, restart_after_fix: e.target.checked } }))} />
+                    <span className="meo-switch-track" />
+                  </span>
                   <span>自动修复后重启任务流</span>
                 </label>
               </div>

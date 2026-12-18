@@ -10,12 +10,68 @@ let proBuffer = '';
 let proSeq = 0;
 let proRestarts = 0;
 let proInfoCache = null;
+let proInfoCacheExe = '';
+let proInfoCacheMtime = 0;
+const proOcrStatusCache = new Map(); // cacheKey -> { status, exe, mtime }
+let proIdleTimer = null;
+let proIdleReleased = false;
+let proIdleReleaseCount = 0;
+let lastProActivityAt = 0;
+let proIdleTimeoutMs = (() => {
+  const raw = Number(process.env.MEO_VISIONPRO_IDLE_MS);
+  if (Number.isFinite(raw) && raw >= 0) return Math.round(raw);
+  return 180_000; // Default 3 min idle auto-release (0 = disabled)
+})();
 const proPending = new Map();
 const proSourceKeys = new Set();
 const proTemplateKeys = new Set();
 const builtinSourceKeys = new Set();
 const deferredBuiltinImages = new Map(); // key -> original register params for lazy Tier 0 fallback
 let lastHelperRestart = winhelper.restartCount();
+
+function clearProIdleTimer() {
+  if (proIdleTimer) {
+    clearTimeout(proIdleTimer);
+    proIdleTimer = null;
+  }
+}
+
+function scheduleProIdleRelease() {
+  clearProIdleTimer();
+  if (!proChild || proChild.killed) return;
+  if (!Number.isFinite(proIdleTimeoutMs) || proIdleTimeoutMs <= 0) return;
+  proIdleTimer = setTimeout(() => {
+    proIdleTimer = null;
+    if (!proChild || proChild.killed) return;
+    if (proPending.size > 0) {
+      scheduleProIdleRelease();
+      return;
+    }
+    const elapsed = Date.now() - lastProActivityAt;
+    if (elapsed + 50 < proIdleTimeoutMs) {
+      scheduleProIdleRelease();
+      return;
+    }
+    shutdownPro({ preserveStatusCache: true, reason: 'idle_release' });
+  }, proIdleTimeoutMs);
+  proIdleTimer.unref?.();
+}
+
+function getExeMtime(exePathStr) {
+  if (!exePathStr) return 0;
+  try { return Math.round(fs.statSync(exePathStr).mtimeMs || 0); } catch { return 0; }
+}
+
+function isProRunning() {
+  return Boolean(proChild && !proChild.killed);
+}
+
+function setIdleTimeoutMs(ms) {
+  const n = Number(ms);
+  proIdleTimeoutMs = (Number.isFinite(n) && n >= 0) ? Math.round(n) : 180_000;
+  if (isProRunning()) scheduleProIdleRelease();
+  return proIdleTimeoutMs;
+}
 
 function syncBuiltinCache() {
   const cur = winhelper.restartCount();
@@ -79,6 +135,8 @@ function ensureProChild(customPath = '') {
     throw new Error('未安装视觉加速内核 (native/visionpro/meo-vision-pro.exe)，请运行 npm run build:visionpro 或安装官方 Pro 视觉扩展包');
   }
   proRestarts += 1;
+  proIdleReleased = false;
+  lastProActivityAt = Date.now();
   proSourceKeys.clear();
   proTemplateKeys.clear();
   proChild = spawn(exe, [], {
@@ -102,6 +160,8 @@ function ensureProChild(customPath = '') {
       if (!item) continue;
       proPending.delete(msg.id);
       clearTimeout(item.timer);
+      lastProActivityAt = Date.now();
+      if (proPending.size === 0) scheduleProIdleRelease();
       if (msg.ok) item.resolve(msg.result);
       else item.reject(new Error(msg.error || 'VisionPro 执行失败'));
     }
@@ -121,12 +181,14 @@ function ensureProChild(customPath = '') {
   });
   proc.on('exit', () => {
     if (proChild === proc) {
+      clearProIdleTimer();
       const err = new Error('VisionPro 进程已退出');
       for (const item of proPending.values()) { clearTimeout(item.timer); item.reject(err); }
       proPending.clear();
       proChild = null;
     }
   });
+  scheduleProIdleRelease();
   return proChild;
 }
 
@@ -134,10 +196,13 @@ function callPro(method, params = {}, timeout = 60000, customPath = '') {
   return new Promise((resolve, reject) => {
     let proc;
     try { proc = ensureProChild(customPath); } catch (e) { reject(e); return; }
+    lastProActivityAt = Date.now();
+    clearProIdleTimer();
     const id = ++proSeq;
     const timer = setTimeout(() => {
       if (proPending.has(id)) {
         proPending.delete(id);
+        if (proPending.size === 0) scheduleProIdleRelease();
         reject(new Error(`VisionPro 响应超时：${method}`));
       }
     }, timeout);
@@ -147,15 +212,28 @@ function callPro(method, params = {}, timeout = 60000, customPath = '') {
     } catch (e) {
       clearTimeout(timer);
       proPending.delete(id);
+      if (proPending.size === 0) scheduleProIdleRelease();
       reject(e);
     }
   });
 }
 
-function shutdownPro() {
+function shutdownPro(opts = {}) {
+  const preserveStatusCache = Boolean(opts && opts.preserveStatusCache);
+  const reason = String(opts?.reason || 'shutdown');
+  clearProIdleTimer();
   const ref = proChild;
   proChild = null;
-  proInfoCache = null;
+  if (!preserveStatusCache) {
+    proInfoCache = null;
+    proInfoCacheExe = '';
+    proInfoCacheMtime = 0;
+    proOcrStatusCache.clear();
+    proIdleReleased = false;
+  } else if (ref && !ref.killed && reason === 'idle_release') {
+    proIdleReleased = true;
+    proIdleReleaseCount += 1;
+  }
   proSourceKeys.clear();
   proTemplateKeys.clear();
   if (ref && !ref.killed) {
@@ -169,12 +247,39 @@ function shutdownPro() {
   }
 }
 
+async function trimProMemory(opts = {}, { customPath = '' } = {}) {
+  if (!isProRunning()) return { ok: true, skipped: true, running: false, idle_released: proIdleReleased };
+  try {
+    const clearCaches = Boolean(opts?.clearCaches);
+    const res = await callPro('trim_memory', {
+      clearCaches,
+      unloadModels: Boolean(opts?.unloadModels),
+      compactLoh: opts?.compactLoh !== false,
+      trimWorkingSet: opts?.trimWorkingSet !== false,
+    }, 10000, customPath);
+    if (clearCaches) {
+      proSourceKeys.clear();
+      proTemplateKeys.clear();
+    }
+    return res;
+  } catch (e) {
+    return { ok: false, error: e.message || String(e) };
+  }
+}
+
+function releaseIdleNow() {
+  if (!isProRunning() || proPending.size > 0) return false;
+  shutdownPro({ preserveStatusCache: true, reason: 'idle_release' });
+  return true;
+}
+
 async function getStatus({ mode = 'auto', customPath = '' } = {}) {
   const exe = resolveProExePath(customPath);
+  const exeMtime = getExeMtime(exe);
   const tier0 = {
     ok: true,
     engine: 'winhelper',
-    capabilities: ['register_image', 'match_template', 'fft_masked_ncc', 'sobel_gradient', 'auto_mask', 'hsv_blob_analyze'],
+    capabilities: ['register_image', 'match_template', 'fft_masked_ncc', 'sobel_gradient', 'auto_mask', 'hsv_blob_analyze', 'trim_memory', 'memory_stats'],
   };
   try {
     const p = await winhelper.call('ping', {}, 3000);
@@ -183,16 +288,23 @@ async function getStatus({ mode = 'auto', customPath = '' } = {}) {
     tier0.ok = false;
   }
 
+  const cacheValid = Boolean(exe && proInfoCache && proInfoCacheExe === exe && proInfoCacheMtime === exeMtime);
   const tier1 = {
     available: Boolean(exe),
-    running: Boolean(proChild && !proChild.killed),
+    running: isProRunning(),
+    idle_released: Boolean(!isProRunning() && proIdleReleased && cacheValid),
+    idle_timeout_ms: proIdleTimeoutMs,
+    idle_releases: proIdleReleaseCount,
     path: exe || '',
-    info: proInfoCache,
+    info: cacheValid ? proInfoCache : null,
   };
-  if (exe && !proInfoCache) {
+  if (exe && !cacheValid) {
     try {
       proInfoCache = await callPro('ping', {}, 6000, customPath);
-      tier1.running = true;
+      proInfoCacheExe = exe;
+      proInfoCacheMtime = exeMtime;
+      tier1.running = isProRunning();
+      tier1.idle_released = false;
       tier1.info = proInfoCache;
     } catch (e) {
       tier1.error = e.message || String(e);
@@ -374,7 +486,18 @@ async function hsvBlobAnalyze(params, { mode = 'auto', customPath = '' } = {}) {
       }
       delete payload.captureId;
     }
-    const res = await callPro('hsv_blob_analyze', payload, 30000, customPath);
+    let res;
+    try {
+      res = await callPro('hsv_blob_analyze', payload, 30000, customPath);
+    } catch (e) {
+      if (String(e?.message || '').includes('source_not_cached') && payload.sourceKey && deferredBuiltinImages.has(payload.sourceKey)) {
+        await callPro('register_image', deferredBuiltinImages.get(payload.sourceKey), 30000, customPath);
+        proSourceKeys.add(payload.sourceKey);
+        res = await callPro('hsv_blob_analyze', payload, 30000, customPath);
+      } else {
+        throw e;
+      }
+    }
     if (res && (ox || oy)) {
       if (res.found) {
         res.x = Math.round((Number(res.x || 0) + ox) * 100) / 100;
@@ -417,7 +540,18 @@ async function featureMatch(params, { customPath = '' } = {}) {
     delete payload.templateCaptureId;
     delete payload.templateRegion;
   }
-  const res = await callPro('feature_match', payload, 60000, customPath);
+  let res;
+  try {
+    res = await callPro('feature_match', payload, 60000, customPath);
+  } catch (e) {
+    if (String(e?.message || '').includes('source_not_cached') && payload.sourceKey && deferredBuiltinImages.has(payload.sourceKey)) {
+      await callPro('register_image', deferredBuiltinImages.get(payload.sourceKey), 30000, customPath);
+      proSourceKeys.add(payload.sourceKey);
+      res = await callPro('feature_match', payload, 60000, customPath);
+    } else {
+      throw e;
+    }
+  }
   if (res && res.found && (ox || oy)) {
     res.centerX = Math.round((Number(res.centerX || 0) + ox) * 100) / 100;
     res.centerY = Math.round((Number(res.centerY || 0) + oy) * 100) / 100;
@@ -442,7 +576,18 @@ async function detectOnnx(params, { customPath = '' } = {}) {
     }
     delete payload.captureId;
   }
-  const res = await callPro('detect_onnx', payload, 60000, customPath);
+  let res;
+  try {
+    res = await callPro('detect_onnx', payload, 60000, customPath);
+  } catch (e) {
+    if (String(e?.message || '').includes('source_not_cached') && payload.sourceKey && deferredBuiltinImages.has(payload.sourceKey)) {
+      await callPro('register_image', deferredBuiltinImages.get(payload.sourceKey), 30000, customPath);
+      proSourceKeys.add(payload.sourceKey);
+      res = await callPro('detect_onnx', payload, 60000, customPath);
+    } else {
+      throw e;
+    }
+  }
   if (res && Array.isArray(res.boxes) && (ox || oy)) {
     for (const b of res.boxes) {
       b.x = Math.round((Number(b.x || 0) + ox) * 10) / 10;
@@ -520,13 +665,35 @@ async function verticalMotionProbe(params, { customPath = '' } = {}) {
   return callPro('vertical_motion_probe', payload, 15000, customPath);
 }
 
-async function ocrOnnxStatus(modelDir = '', { customPath = '' } = {}) {
-  if (!isProAvailable(customPath)) {
+function isCachedOcrFilesValid(cachedStatus) {
+  if (!cachedStatus || !cachedStatus.ready) return false;
+  try {
+    if (cachedStatus.recPath && !fs.existsSync(cachedStatus.recPath)) return false;
+    if (cachedStatus.dictPath && !fs.existsSync(cachedStatus.dictPath)) return false;
+    if (cachedStatus.hasDet && cachedStatus.detPath && !fs.existsSync(cachedStatus.detPath)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ocrOnnxStatus(modelDir = '', { customPath = '', force = false } = {}) {
+  const exe = resolveProExePath(customPath);
+  if (!exe) {
     return { ok: false, ready: false, available: false, engine: 'onnx-ocr', reason: 'visionpro_unavailable' };
+  }
+  const exeMtime = getExeMtime(exe);
+  const cacheKey = `${String(modelDir || '')}|${exe}`;
+  const cached = proOcrStatusCache.get(cacheKey);
+  // When VisionPro has been idle-released, serve verified ready status without waking the process
+  // as long as the binary & model files remain intact on disk (unless force=true).
+  if (!force && !isProRunning() && cached && cached.mtime === exeMtime && isCachedOcrFilesValid(cached.status)) {
+    return { available: true, ...cached.status, idle_released: true };
   }
   try {
     const res = await callPro('ocr_onnx_status', { modelDir: String(modelDir || '') }, 10000, customPath);
-    return { available: true, ...res };
+    proOcrStatusCache.set(cacheKey, { status: res, exe, mtime: exeMtime });
+    return { available: true, ...res, idle_released: false };
   } catch (e) {
     return { ok: false, ready: false, available: true, engine: 'onnx-ocr', error: e.message || String(e) };
   }
@@ -542,8 +709,12 @@ async function ocrOnnx(params, { customPath = '' } = {}) {
 module.exports = {
   resolveProExePath,
   isProAvailable,
+  isProRunning,
   callPro,
   shutdownPro,
+  trimProMemory,
+  setIdleTimeoutMs,
+  releaseIdleNow,
   getStatus,
   registerImage,
   matchTemplate,

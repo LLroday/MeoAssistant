@@ -432,6 +432,303 @@ function segmentCrossesPolygon(ax, ay, bx, by, polygon) {
   return false;
 }
 
+function isArrayLikeList(v) {
+  return Array.isArray(v) || Object.prototype.toString.call(v) === '[object Array]';
+}
+
+function readWaypointXY(pt) {
+  if (!pt) return null;
+  if (isArrayLikeList(pt)) {
+    const x = Number(pt[0]);
+    const y = Number(pt[1]);
+    return (Number.isFinite(x) && Number.isFinite(y)) ? [x, y] : null;
+  }
+  const x = Number(pt.x);
+  const y = Number(pt.y);
+  return (Number.isFinite(x) && Number.isFinite(y)) ? [x, y] : null;
+}
+
+/**
+ * GAP-103: Fast O(1) Digital Elevation Model (DEM) sampler for terrain-elevation feedforward.
+ *
+ * Accepts:
+ *  1) A dense `buildTerrainGrid(...)` object (with `hasElevation === true`) -> bilinear interpolation;
+ *  2) A sparse grid object `{ cellPx, worldSize?, cells: [{ x, y, z, spread? }] }` -> hashed IDW interpolation;
+ *  3) A plain array of `{ x, y, z, spread? }` 3D elevation samples -> hashed IDW interpolation.
+ *
+ * Fails loud when `source` is missing, malformed, or contains zero valid elevation samples.
+ */
+function createElevationSampler(source, opts = {}) {
+  const o = (opts && typeof opts === 'object') ? opts : {};
+  if (!source || typeof source !== 'object') {
+    throw new Error('meo.nav.createElevationSampler 需要有效的 DEM 数据源（buildTerrainGrid 结果、{ cells: [{x,y,z}] } 或 [{x,y,z}] 数组）');
+  }
+  // Pass-through if caller already passed a sampler instance
+  if (typeof source.sample === 'function' && typeof source.sampleAlongPath === 'function') {
+    return source;
+  }
+
+  const maxSearchRadiusCells = Math.max(0, Math.min(12, Math.round(num(o.maxSearchRadiusCells, 3))));
+  const defaultLookahead = [80, 180, 300];
+
+  let sourceKind = 'sparse_cells';
+  let cellPx = Math.max(1, num(o.cellPx ?? source.cellPx, DEFAULTS.cellPx));
+  let count = 0;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  let sampleFn = null;
+
+  if (isTerrainGrid(source) && source.cells && source.cells.z) {
+    if (!source.hasElevation) {
+      throw new Error('meo.nav.createElevationSampler 传入的 terrainGrid 不包含高程数据（hasElevation=false）');
+    }
+    sourceKind = 'dense_grid';
+    cellPx = Math.max(1, num(source.cellPx, DEFAULTS.cellPx));
+    const { cols, rows, cells } = source;
+    const zArr = cells.z;
+    const spreadArr = cells.spread || null;
+    count = cols * rows;
+    for (let i = 0; i < count; i += 1) {
+      const z = Number(zArr[i]);
+      if (Number.isFinite(z)) {
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+    }
+    if (!Number.isFinite(minZ)) {
+      throw new Error('meo.nav.createElevationSampler 的 dense terrainGrid 中无有效有限高程值');
+    }
+
+    sampleFn = (rawX, rawY) => {
+      const x = Number(rawX);
+      const y = Number(rawY);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return { found: false, z: null, spread: 0, distPx: Infinity, samples: 0 };
+      }
+      // Continuous cell-center coordinates for bilinear interpolation
+      const fx = (x / cellPx) - 0.5;
+      const fy = (y / cellPx) - 0.5;
+      if (fx < -1 || fy < -1 || fx > cols || fy > rows) {
+        return { found: false, z: null, spread: 0, distPx: Infinity, samples: 0 };
+      }
+      const x0 = clamp(Math.floor(fx), 0, cols - 1);
+      const y0 = clamp(Math.floor(fy), 0, rows - 1);
+      const x1 = clamp(x0 + 1, 0, cols - 1);
+      const y1 = clamp(y0 + 1, 0, rows - 1);
+      const tx = clamp(fx - x0, 0, 1);
+      const ty = clamp(fy - y0, 0, 1);
+
+      const i00 = y0 * cols + x0;
+      const i10 = y0 * cols + x1;
+      const i01 = y1 * cols + x0;
+      const i11 = y1 * cols + x1;
+      const z00 = Number(zArr[i00]);
+      const z10 = Number(zArr[i10]);
+      const z01 = Number(zArr[i01]);
+      const z11 = Number(zArr[i11]);
+      if (!Number.isFinite(z00) || !Number.isFinite(z10) || !Number.isFinite(z01) || !Number.isFinite(z11)) {
+        const zNear = Number(zArr[clamp(Math.floor(y / cellPx), 0, rows - 1) * cols + clamp(Math.floor(x / cellPx), 0, cols - 1)]);
+        return Number.isFinite(zNear)
+          ? { found: true, z: zNear, spread: 0, distPx: 0, samples: 1 }
+          : { found: false, z: null, spread: 0, distPx: Infinity, samples: 0 };
+      }
+      const zTop = z00 * (1 - tx) + z10 * tx;
+      const zBot = z01 * (1 - tx) + z11 * tx;
+      const z = zTop * (1 - ty) + zBot * ty;
+      const spread = spreadArr
+        ? Math.max(Number(spreadArr[i00]) || 0, Number(spreadArr[i10]) || 0, Number(spreadArr[i01]) || 0, Number(spreadArr[i11]) || 0)
+        : 0;
+      return { found: true, z, spread, distPx: 0, samples: 4 };
+    };
+  } else {
+    const rawList = isArrayLikeList(source)
+      ? source
+      : (isArrayLikeList(source.cells) ? source.cells : (isArrayLikeList(source.samples) ? source.samples : null));
+    if (!rawList) {
+      throw new Error('meo.nav.createElevationSampler 需要包含 cells / samples 数组或直接传入点云数组');
+    }
+    sourceKind = isArrayLikeList(source) ? 'points' : 'sparse_cells';
+    const buckets = new Map();
+    for (let i = 0; i < rawList.length; i += 1) {
+      const item = rawList[i];
+      const sx = Number(item?.x);
+      const sy = Number(item?.y);
+      const sz = Number(item?.z);
+      if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sz)) continue;
+      const gx = Math.floor(sx / cellPx);
+      const gy = Math.floor(sy / cellPx);
+      const key = `${gx},${gy}`;
+      const sp = Number(item?.spread);
+      const validSp = Number.isFinite(sp) && sp > 0 ? sp : 0;
+      const prev = buckets.get(key);
+      if (!prev) {
+        buckets.set(key, { xSum: sx, ySum: sy, zSum: sz, spread: validSp, n: 1 });
+      } else {
+        prev.xSum += sx;
+        prev.ySum += sy;
+        prev.zSum += sz;
+        prev.n += 1;
+        if (validSp > prev.spread) prev.spread = validSp;
+      }
+    }
+    if (buckets.size === 0) {
+      throw new Error('meo.nav.createElevationSampler 未找到任何包含有限 x / y / z 的有效高程点');
+    }
+    const cellMap = new Map();
+    for (const [key, b] of buckets.entries()) {
+      const z = b.zSum / b.n;
+      const cell = { x: b.xSum / b.n, y: b.ySum / b.n, z, spread: b.spread };
+      cellMap.set(key, cell);
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    count = cellMap.size;
+    const epsSq = (cellPx * 0.25) * (cellPx * 0.25);
+    const maxDistPx = (maxSearchRadiusCells + 0.85) * cellPx;
+
+    sampleFn = (rawX, rawY) => {
+      const x = Number(rawX);
+      const y = Number(rawY);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return { found: false, z: null, spread: 0, distPx: Infinity, samples: 0 };
+      }
+      const gx = Math.floor(x / cellPx);
+      const gy = Math.floor(y / cellPx);
+      let wSum = 0;
+      let wzSum = 0;
+      let maxSp = 0;
+      let minDist = Infinity;
+      let hits = 0;
+      let firstHitRing = -1;
+
+      for (let ring = 0; ring <= maxSearchRadiusCells; ring += 1) {
+        if (firstHitRing >= 0 && ring > firstHitRing + 1) break;
+        for (let dy = -ring; dy <= ring; dy += 1) {
+          for (let dx = -ring; dx <= ring; dx += 1) {
+            if (ring > 0 && Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+            const c = cellMap.get(`${gx + dx},${gy + dy}`);
+            if (!c) continue;
+            const d = Math.hypot(x - c.x, y - c.y);
+            if (d > maxDistPx) continue;
+            const w = 1 / (d * d + epsSq);
+            wSum += w;
+            wzSum += w * c.z;
+            if (c.spread > maxSp) maxSp = c.spread;
+            if (d < minDist) minDist = d;
+            hits += 1;
+          }
+        }
+        if (hits > 0 && firstHitRing < 0) firstHitRing = ring;
+      }
+      if (hits === 0 || wSum <= 0) {
+        return { found: false, z: null, spread: 0, distPx: Infinity, samples: 0 };
+      }
+      return {
+        found: true,
+        z: wzSum / wSum,
+        spread: maxSp,
+        distPx: round1(minDist),
+        samples: hits,
+      };
+    };
+  }
+
+  const sampleZ = (x, y) => {
+    const r = sampleFn(x, y);
+    return r.found ? r.z : null;
+  };
+
+  /**
+   * Sample elevation at `(posX, posY)` and forward along the upcoming route polyline at every
+   * requested lookahead distance (plus intermediate vertices so ridge crests are never skipped).
+   */
+  const sampleAlongPath = (waypoints, startIdx = 0, posX, posY, lookaheadDistancesPx = defaultLookahead) => {
+    const nowSample = sampleFn(posX, posY);
+    const distances = (isArrayLikeList(lookaheadDistancesPx) ? Array.from(lookaheadDistancesPx) : defaultLookahead)
+      .map((d) => Number(d))
+      .filter((d) => Number.isFinite(d) && d > 0)
+      .sort((a, b) => a - b);
+    const maxDist = distances.length ? distances[distances.length - 1] : 300;
+
+    const samples = [];
+    let zMaxAhead = nowSample.found ? nowSample.z : -Infinity;
+    let zMinAhead = nowSample.found ? nowSample.z : Infinity;
+    let zAtMaxDist = null;
+    let peakDistPx = 0;
+
+    const recordAhead = (distPx, sx, sy) => {
+      const r = sampleFn(sx, sy);
+      if (!r.found) return;
+      samples.push({ distPx: round1(distPx), x: round1(sx), y: round1(sy), z: round1(r.z) });
+      if (r.z > zMaxAhead) {
+        zMaxAhead = r.z;
+        peakDistPx = round1(distPx);
+      }
+      if (r.z < zMinAhead) zMinAhead = r.z;
+      zAtMaxDist = r.z;
+    };
+
+    const wpList = isArrayLikeList(waypoints) ? waypoints : [];
+    const idxStart = Math.max(0, Math.round(Number(startIdx) || 0));
+    let curX = Number(posX);
+    let curY = Number(posY);
+    let traveled = 0;
+    let nextTargetIdx = 0;
+
+    if (Number.isFinite(curX) && Number.isFinite(curY)) {
+      for (let i = idxStart; i < wpList.length && traveled < maxDist; i += 1) {
+        const pt = readWaypointXY(wpList[i]);
+        if (!pt) continue;
+        const segLen = Math.hypot(pt[0] - curX, pt[1] - curY);
+        if (segLen < 1e-6) continue;
+        const segEnd = traveled + segLen;
+        while (nextTargetIdx < distances.length && distances[nextTargetIdx] <= segEnd) {
+          const d = distances[nextTargetIdx];
+          const t = (d - traveled) / segLen;
+          recordAhead(d, curX + (pt[0] - curX) * t, curY + (pt[1] - curY) * t);
+          nextTargetIdx += 1;
+        }
+        // Also sample the vertex itself if it lies inside our lookahead horizon (catches ridge peaks)
+        if (segEnd <= maxDist) {
+          recordAhead(segEnd, pt[0], pt[1]);
+        }
+        curX = pt[0];
+        curY = pt[1];
+        traveled = segEnd;
+      }
+    }
+
+    const foundAny = nowSample.found || samples.length > 0;
+    const zNowVal = nowSample.found ? nowSample.z : (samples.length ? samples[0].z : null);
+    const maxVal = Number.isFinite(zMaxAhead) ? zMaxAhead : zNowVal;
+    const minVal = Number.isFinite(zMinAhead) ? zMinAhead : zNowVal;
+
+    return {
+      found: foundAny,
+      zNow: zNowVal,
+      zNowSampled: nowSample.found,
+      zMaxAhead: maxVal,
+      zMinAhead: minVal,
+      zAtMaxDist,
+      maxDeltaUp: (zNowVal !== null && maxVal !== null) ? round1(maxVal - zNowVal) : 0,
+      maxDeltaDown: (zNowVal !== null && minVal !== null) ? round1(zNowVal - minVal) : 0,
+      peakDistPx,
+      samples,
+    };
+  };
+
+  return {
+    sourceKind,
+    cellPx,
+    count,
+    minZ: round1(minZ),
+    maxZ: round1(maxZ),
+    sample: sampleFn,
+    sampleZ,
+    sampleAlongPath,
+  };
+}
+
 module.exports = {
   DEFAULTS,
   num,
@@ -441,6 +738,7 @@ module.exports = {
   normalizePolygon,
   isTerrainGrid,
   buildTerrainGrid,
+  createElevationSampler,
   gridZAtWorld,
   snapToWalkableCell,
   segmentCrossesPolygon,

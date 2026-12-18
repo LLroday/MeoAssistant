@@ -44,6 +44,28 @@ function sanitizeFileName(name, fallback = 'recorded_route') {
   return cleaned || fallback;
 }
 
+function userDataMediaUrl(relPath) {
+  const clean = normalizeRelPath(relPath);
+  if (!clean) return '';
+  const encoded = clean.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+  return `/media/user-data/${encoded}`;
+}
+
+function normalizeWorldSize(raw, fallback = 8192) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.max(256, Math.round(raw));
+  }
+  if (raw && typeof raw === 'object') {
+    const w = Number(raw.width ?? raw.w ?? 0);
+    const h = Number(raw.height ?? raw.h ?? 0);
+    const mx = Math.max(Number.isFinite(w) ? w : 0, Number.isFinite(h) ? h : 0);
+    if (mx > 0) return Math.max(256, Math.round(mx));
+  }
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed > 0) return Math.max(256, Math.round(parsed));
+  return Math.max(256, Number(fallback || 8192));
+}
+
 function normalizeRouteDoc(raw, relPath = '') {
   const doc = (raw && typeof raw === 'object') ? raw : {};
   const rawStrokes = Array.isArray(doc.strokes) ? doc.strokes : [];
@@ -56,7 +78,7 @@ function normalizeRouteDoc(raw, relPath = '') {
     } else if (s && typeof s === 'object' && Array.isArray(s.points)) {
       const pts = normalizeWaypoints(s.points);
       strokes.push({
-        label: String(s.label || `第 ${i + 1} 段`),
+        label: String(s.label || s.name || `第 ${i + 1} 段`),
         points: pts,
         ...(s.startTeleport ? { startTeleport: s.startTeleport } : {}),
         ...(s.note ? { note: String(s.note) } : {}),
@@ -74,20 +96,36 @@ function normalizeRouteDoc(raw, relPath = '') {
     project: String(rawScope.project || doc.project || '').trim(),
     flowId: String(rawScope.flowId || doc.flowId || '').trim(),
   };
+  const meta = (doc.meta && typeof doc.meta === 'object') ? { ...doc.meta } : {};
+  if (doc.region && !meta.region) meta.region = String(doc.region);
   return {
     format: doc.format === 'meo-route' ? 'meo-route' : (doc.format || 'meo-route'),
     version: Number(doc.version || 1),
     name: String(doc.name || baseName),
+    ...(doc.region ? { region: String(doc.region) } : {}),
     createdAt: doc.createdAt || null,
     updatedAt: doc.updatedAt || null,
     scope,
-    worldSize: Math.max(256, Number(doc.worldSize || 8192)),
+    worldSize: normalizeWorldSize(doc.worldSize, 8192),
     metersPerPixel: Math.max(0.01, Number(doc.metersPerPixel || 1)),
     map: (doc.map && typeof doc.map === 'object') ? { ...doc.map } : {},
-    meta: (doc.meta && typeof doc.meta === 'object') ? { ...doc.meta } : {},
+    meta,
     noGoZones: Array.isArray(doc.noGoZones) ? doc.noGoZones : [],
     strokes,
   };
+}
+
+function inferRegionFromMapPath(mapPath = '') {
+  const s = String(mapPath || '').trim();
+  if (!s) return '';
+  const base = path.posix.basename(s.replace(/\\/g, '/')).replace(/\.[a-z0-9]+$/i, '');
+  const stripped = base
+    .replace(/_z\d+_d\d+$/i, '')
+    .replace(/_d\d+$/i, '')
+    .replace(/_z\d+$/i, '')
+    .replace(/_map$/i, '')
+    .trim();
+  return stripped;
 }
 
 function computeRouteStats(route) {
@@ -108,7 +146,7 @@ function computeRouteStats(route) {
       if (p.y < minY) minY = p.y;
       if (p.x > maxX) maxX = p.x;
       if (p.y > maxY) maxY = p.y;
-      if ((p.climbMs || 0) > 0 || (p.descendMs || 0) > 0 || (p.pauseSec || 0) > 0 || p.tag) {
+      if (Math.abs(p.deltaZ || 0) >= 0.25 || (p.climbMs || 0) > 0 || (p.descendMs || 0) > 0 || (p.pauseSec || 0) > 0 || p.tag) {
         actionCount += 1;
       }
       if (i > 0) {
@@ -169,10 +207,12 @@ function inferMapAssetsForRoute(userDataDir, relPath, route) {
   let coarseDataPath = route?.map?.coarseDataPath || '';
   let fineDataPath = route?.map?.fineDataPath || '';
 
-  if (!coarseDataPath && relPath) {
-    // Match by shared stem tokens (e.g. "gzhzr-xysg-1" -> "gzhzr_xysg_1_d8.png")
-    const base = path.posix.basename(relPath).toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  if (!coarseDataPath && (relPath || route?.region || route?.meta?.region)) {
+    // Match by shared stem tokens + explicit route region (e.g. "ap_flat_xysg_full" / region="xysg" -> "xysg_z7_d8.png")
+    const base = path.posix.basename(relPath || '').toLowerCase().replace(/[^a-z0-9]+/g, '_');
     const tokens = base.split('_').filter((t) => t.length >= 2 && !/^(full|json|route|smooth|[a-z0-9_-]*route)$/i.test(t));
+    const regionTok = String(route?.region || route?.meta?.region || '').trim().toLowerCase();
+    if (regionTok && !tokens.includes(regionTok)) tokens.unshift(regionTok);
     let bestCoarse = '';
     let bestScore = 0;
     for (const img of mapImages) {
@@ -250,9 +290,9 @@ function listAvailableMapPresets(userDataDir, filter = {}) {
       coarseFactor: coarse.factor,
       fineDataPath: fine && fine.factor < coarse.factor ? fine.path : '',
       fineFactor: fine && fine.factor < coarse.factor ? fine.factor : 0,
-      previewUrl: `/api/user-data/file?path=${encodeURIComponent(coarse.path)}`,
+      previewUrl: userDataMediaUrl(coarse.path),
       finePreviewUrl: fine && fine.factor < coarse.factor
-        ? `/api/user-data/file?path=${encodeURIComponent(fine.path)}`
+        ? userDataMediaUrl(fine.path)
         : '',
     });
   }
@@ -274,9 +314,9 @@ function listAvailableMapPresets(userDataDir, filter = {}) {
       coarseFactor: Math.max(1, Number(m.coarseFactor || 1)),
       fineDataPath: String(m.fineDataPath || ''),
       fineFactor: Math.max(0, Number(m.fineFactor || 0)),
-      previewUrl: `/api/user-data/file?path=${encodeURIComponent(m.coarseDataPath)}`,
+      previewUrl: userDataMediaUrl(m.coarseDataPath),
       finePreviewUrl: m.fineDataPath
-        ? `/api/user-data/file?path=${encodeURIComponent(m.fineDataPath)}`
+        ? userDataMediaUrl(m.fineDataPath)
         : '',
     });
   }
@@ -310,7 +350,7 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
     const captureFresh = async (fresh = true) => {
       if (!fresh && lastCap) return lastCap;
       const prevId = lastCap?.captureId || 0;
-      const cap = await winhelper.call('capture_client', { hwnd }, 10000);
+      const cap = await winhelper.call('capture_client', { hwnd, mode: 'auto' }, 10000);
       if (prevId && prevId !== cap?.captureId) {
         winhelper.call('release_capture', { captureId: prevId }, 3000).catch(() => {});
       }
@@ -349,7 +389,8 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
           grayscale: opts.grayscale !== false,
           feature: String(opts.feature || ''),
           autoMask: opts.autoMask,
-          maxResults: 1,
+          // CRITICAL: MapTracker needs maxResults >= 2 to compute top1-top2 margin for single-frame strong locks!
+          maxResults: Math.max(1, Number(opts.maxResults ?? 2)),
         };
         return visionBackend.matchTemplate(params, vOpts);
       },
@@ -376,6 +417,21 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
           ...(opts.nearY !== undefined ? { nearY: Number(opts.nearY) } : {}),
         }, vOpts);
       },
+      encodeRegionPreview: async (regionStr) => {
+        if (!lastCap?.captureId) return '';
+        try {
+          const enc = await winhelper.call('encode', {
+            captureId: lastCap.captureId,
+            region: String(regionStr || ''),
+            format: 'jpeg',
+            quality: 85,
+            maxWidth: 240,
+          }, 4000);
+          return enc?.png ? `data:image/jpeg;base64,${enc.png}` : '';
+        } catch {
+          return '';
+        }
+      },
       release: () => {
         if (lastCap?.captureId) {
           winhelper.call('release_capture', { captureId: lastCap.captureId }, 3000).catch(() => {});
@@ -385,6 +441,245 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
       captureFresh,
     };
     return sdk;
+  }
+
+  async function resolveTargetWindow(windowTitle) {
+    const title = String(windowTitle || '').trim();
+    let win = null;
+    if (title) {
+      win = await winhelper.call('find_window', {
+        title,
+        minWidth: 320,
+        minHeight: 240,
+      }, 5000);
+    } else {
+      try {
+        const fg = await winhelper.call('get_foreground_window', {}, 3000);
+        if (fg && fg.hwnd && Number(fg.client_width || fg.width || 0) >= 320) win = fg;
+      } catch { /* fallback */ }
+      if (!win) {
+        win = await winhelper.call('find_window', { title: '', minWidth: 320, minHeight: 240 }, 5000);
+      }
+    }
+    if (!win || !win.hwnd) {
+      throw new Error(`未找到目标窗口${title ? `「${title}」` : '（请先选择游戏窗口或保持目标窗口打开）'}`);
+    }
+    return win;
+  }
+
+  /**
+   * Aspect-aware circular minimap geometry detection + centered player-arrow calibration.
+   * Works across 720p / 1080p / 1440p / 4K / ultrawide / browser-inset viewports.
+   */
+  async function detectMinimapGeometryForRecorder(sdk, cap, explicitRegion = '') {
+    const explicit = String(explicitRegion || '').trim();
+    if (explicit) {
+      const parts = explicit.split(/[,;\s]+/).map(Number).filter(Number.isFinite);
+      if (parts.length === 4 && parts[2] >= 24 && parts[3] >= 24) {
+        const [x, y, w, h] = parts.map((v) => Math.round(v));
+        const r = Math.max(16, Math.round(Math.min(w, h) / 2));
+        return {
+          region: `${x},${y},${w},${h}`,
+          rect: { x, y, w, h },
+          radiusPx: r,
+          scaleNorm: r / 123,
+          source: 'manual',
+          gameW: cap.width,
+          gameH: cap.height,
+        };
+      }
+    }
+
+    let vp = { gameX: 0, gameY: 0, gameW: cap.width, gameH: cap.height, topOffset: 0 };
+    try {
+      const det = await winhelper.call('detect_game_viewport', { captureId: cap.captureId }, 5000);
+      if (det && det.ok && det.gameW > 100 && det.gameH > 100) {
+        vp = {
+          gameX: Number(det.gameX ?? det.leftOffset ?? 0),
+          gameY: Number(det.gameY ?? det.topOffset ?? 0),
+          gameW: Number(det.gameW),
+          gameH: Number(det.gameH),
+          topOffset: Number(det.topOffset ?? det.gameY ?? 0),
+        };
+      }
+    } catch { /* fallback to full client */ }
+
+    const baseDim = Math.min(vp.gameH, vp.gameW * 9 / 16);
+    const isNarrow = (vp.gameW / Math.max(1, vp.gameH)) < 1.45;
+    let cx = Math.round(vp.gameX + (isNarrow ? 0.1849 : 0.1338) * baseDim);
+    let cy = Math.round(vp.gameY + (isNarrow ? 0.1568 : 0.1144) * baseDim);
+    const r = Math.max(24, Math.round((isNarrow ? 0.1065 : 0.0855) * baseDim));
+    let source = 'prior';
+
+    // Generic centered bright warm-marker refinement (snaps center onto player arrow if present)
+    const scanX = Math.max(0, Math.round(cx - r * 0.45));
+    const scanY = Math.max(vp.gameY, Math.round(cy - r * 0.45));
+    const scanW = Math.min(cap.width - scanX, Math.round(r * 0.90));
+    const scanH = Math.min(cap.height - scanY, Math.round(r * 0.90));
+    if (scanW >= 36 && scanH >= 36) {
+      try {
+        const arrow = await sdk.hsvBlobAnalyze({
+          fresh: false,
+          region: `${scanX},${scanY},${scanW},${scanH}`,
+          hsvSpace: 'opencv',
+          hMin: 12, hMax: 42, sMin: 100, sMax: 255, vMin: 185, vMax: 255,
+          minArea: 8, maxArea: 600,
+          nearX: cx - scanX, nearY: cy - scanY, sortBy: 'near',
+          computeHeading: false,
+        });
+        if (arrow && arrow.found && dist2d(arrow.x, arrow.y, cx, cy) <= r * 0.35) {
+          cx = Math.round(arrow.x);
+          cy = Math.round(arrow.y);
+          source = 'arrow_calibrated';
+        }
+      } catch { /* keep prior */ }
+    }
+
+    const left = Math.max(0, cx - r);
+    const top = Math.max(vp.gameY, cy - r);
+    const mw = Math.min(cap.width - left, r * 2);
+    const mh = Math.min(cap.height - top, r * 2);
+    return {
+      region: `${left},${top},${mw},${mh}`,
+      rect: { x: left, y: top, w: mw, h: mh },
+      radiusPx: r,
+      scaleNorm: r / 123,
+      source,
+      gameW: vp.gameW,
+      gameH: vp.gameH,
+    };
+  }
+
+  /**
+   * Universal resolution- & zoom-adaptive worldScale discovery on the coarse map level.
+   * Eliminates hardcoded 1440p scale mismatch (e.g. 1080p needs ~2.33, 720p needs ~3.48).
+   */
+  async function discoverWorldScales(sdk, { coarseDataPath, coarseFactor, minimapRegion, geom, feature, autoMask, explicitScales }) {
+    if (explicitScales && explicitScales.length > 0) {
+      return {
+        worldScales: explicitScales,
+        lockedWorldScale: explicitScales[Math.floor(explicitScales.length / 2)],
+        probeScore: null,
+        testedScales: explicitScales,
+      };
+    }
+
+    const priorScale = Number(Math.max(0.5, Math.min(5.0, 1.74 / Math.max(0.25, geom.scaleNorm || 0.75))).toFixed(3));
+    const coarseKey = 'rec_scale_probe_coarse';
+    const testedSet = new Set();
+    let bestWorldScale = priorScale;
+    let bestScore = 0;
+
+    try {
+      await sdk.registerImage(coarseKey, { dataPath: coarseDataPath });
+      const toCoarseStr = (wsList) => wsList
+        .map((ws) => Number((ws / Math.max(1, coarseFactor)).toFixed(4)))
+        .filter((s) => s > 0.05 && s <= 4.0)
+        .join(',');
+
+      // Pass 1: fast tight probe around resolution-normalized prior (covers both 2100m & 2500m map zooms in <250ms)
+      const fastList = [0.92, 1.0, 1.08, 1.15].map((k) => Number((priorScale * k).toFixed(3)));
+      fastList.forEach((s) => testedSet.add(s));
+      const fastHit = await sdk.matchInImage(coarseKey, {
+        fresh: false,
+        templateRegion: minimapRegion,
+        scales: toCoarseStr(fastList),
+        threshold: 0.32,
+        feature,
+        grayscale: feature !== 'color',
+        autoMask,
+        maxResults: 2,
+      });
+      if (fastHit && fastHit.found && Number(fastHit.score || 0) > bestScore) {
+        bestScore = Number(fastHit.score || 0);
+        bestWorldScale = Number((Number(fastHit.scale || (priorScale / coarseFactor)) * coarseFactor).toFixed(3));
+      }
+
+      // Pass 2: wide geometric sweep if fast pass didn't lock strongly (handles arbitrary games/zooms!)
+      if (bestScore < 0.48) {
+        const wideList = [0.8, 1.0, 1.25, 1.5, 1.75, 2.05, 2.33, 2.65, 3.05, 3.55, 4.1]
+          .filter((ws) => (ws / Math.max(1, coarseFactor)) > 0.06 && (ws / Math.max(1, coarseFactor)) <= 3.9);
+        wideList.forEach((s) => testedSet.add(s));
+        const wideHit = await sdk.matchInImage(coarseKey, {
+          fresh: false,
+          templateRegion: minimapRegion,
+          scales: toCoarseStr(wideList),
+          threshold: 0.30,
+          feature,
+          grayscale: feature !== 'color',
+          autoMask,
+          maxResults: 2,
+        });
+        if (wideHit && wideHit.found && Number(wideHit.score || 0) > bestScore) {
+          bestScore = Number(wideHit.score || 0);
+          bestWorldScale = Number((Number(wideHit.scale || (priorScale / coarseFactor)) * coarseFactor).toFixed(3));
+        }
+      }
+    } catch { /* fall back gracefully to resolution-adapted prior */ }
+
+    const worldScales = bestScore >= 0.36
+      ? [0.94, 1.0, 1.06].map((k) => Number((bestWorldScale * k).toFixed(3)))
+      : Array.from(new Set([
+        Number((priorScale * 0.94).toFixed(3)),
+        priorScale,
+        Number((priorScale * 1.06).toFixed(3)),
+        1.74,
+        2.33,
+      ]));
+
+    return {
+      worldScales,
+      lockedWorldScale: bestWorldScale,
+      probeScore: Math.round(bestScore * 1000) / 1000,
+      testedScales: Array.from(testedSet).sort((a, b) => a - b),
+    };
+  }
+
+  async function applyPitchLockSafe(enabled, hwnd = 0) {
+    try {
+      const res = await winhelper.call('set_mouse_axis_lock', {
+        enabled: Boolean(enabled),
+        lockY: true,
+        lockX: false,
+        hwnd: Number(hwnd || 0),
+        onlyWhenPointerLocked: true,
+      }, 2500);
+      return {
+        ok: true,
+        mode: String(res?.mode || 'raw_input_cancel'),
+        enabled: Boolean(res?.enabled),
+        activeNow: Boolean(res?.activeNow),
+        clampedEvents: Number(res?.clampedEvents || 0),
+        canceledDy: Number(res?.canceledDy || 0),
+        error: '',
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        mode: 'raw_input_cancel',
+        enabled: false,
+        activeNow: false,
+        clampedEvents: 0,
+        canceledDy: 0,
+        error: e.message || String(e),
+      };
+    }
+  }
+
+  function burstToDeltaZ(s, b) {
+    if (!s || !b) return 0;
+    const vc = s.verticalCalib || { mode: 'hold', upRateMps: 8, downRateMps: 8, forwardClimbGain: 1.5, jumpHeightM: 3.5 };
+    if (vc.mode === 'multi_jump' && b.kind === 'climb') {
+      const taps = Math.max(1, Number(b.taps || 1));
+      return Math.round(taps * vc.jumpHeightM * 10) / 10;
+    }
+    const sec = Math.max(0, Number(b.ms || 0)) / 1000;
+    const movingRatio = b.totalTicks > 0 ? (b.movingTicks / b.totalTicks) : 1;
+    if (b.kind === 'climb') {
+      const effRate = vc.upRateMps * (movingRatio >= 0.35 ? vc.forwardClimbGain : 1.0);
+      return Math.round(sec * effRate * 10) / 10;
+    }
+    return -Math.round(sec * vc.downRateMps * 10) / 10;
   }
 
   function buildStatus() {
@@ -399,9 +694,17 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
         strokeCount: 0,
         waypointCount: 0,
         lastPose: null,
+        lastScore: 0,
+        locateAttempts: 0,
+        locateHits: 0,
+        minimapRegion: '',
+        minimapSource: '',
+        lockedWorldScale: null,
         keyStates: {},
+        pendingDeltaZ: 0,
         pendingClimbMs: 0,
         pendingDescendMs: 0,
+        pitchLock: { enabled: false, activeNow: false, clampedEvents: 0, canceledDy: 0, error: '' },
         startedAt: null,
         elapsedSec: 0,
         map: {},
@@ -410,6 +713,9 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
     }
     const strokes = session.route.strokes || [];
     const waypointCount = strokes.reduce((acc, s) => acc + (s.points?.length || 0), 0);
+    const liveDeltaZ = session.activeBurst
+      ? burstToDeltaZ(session, session.activeBurst)
+      : (session.pendingDeltaZ || 0);
     return {
       recording: true,
       paused: Boolean(session.paused),
@@ -420,9 +726,17 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
       strokeCount: strokes.length,
       waypointCount,
       lastPose: session.lastPose,
+      lastScore: Number(session.lastPose?.score || 0),
+      locateAttempts: session.locateAttempts || 0,
+      locateHits: session.locateHits || 0,
+      minimapRegion: session.minimapRegion || '',
+      minimapSource: session.minimapSource || '',
+      lockedWorldScale: session.lockedWorldScale || null,
       keyStates: { ...session.keyStates },
-      pendingClimbMs: Math.round(session.pendingClimbMs),
-      pendingDescendMs: Math.round(session.pendingDescendMs),
+      pendingDeltaZ: Math.round(liveDeltaZ * 10) / 10,
+      pendingClimbMs: Math.round(session.activeBurst?.kind === 'climb' ? session.activeBurst.ms : session.pendingClimbMs),
+      pendingDescendMs: Math.round(session.activeBurst?.kind === 'descend' ? session.activeBurst.ms : session.pendingDescendMs),
+      pitchLock: { ...(session.pitchLockState || { enabled: false, activeNow: false, clampedEvents: 0, canceledDy: 0, error: '' }) },
       startedAt: session.startedAt,
       elapsedSec: Math.round((Date.now() - session.startedAtMs) / 100) / 10,
       map: session.route.map,
@@ -441,13 +755,16 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
       const st = buildStatus();
       const stateTag = st.paused ? '⏸ 已暂停' : '🔴 3D 录制中';
       const poseStr = st.lastPose?.found
-        ? `(${Math.round(st.lastPose.x)}, ${Math.round(st.lastPose.y)})`
-        : '定位中...';
-      const vTag = st.keyStates.space ? ' · ⬆爬升' : (st.keyStates.ctrl ? ' · ⬇下降' : '');
+        ? `(${Math.round(st.lastPose.x)}, ${Math.round(st.lastPose.y)}) [${Math.round((st.lastPose.score || 0) * 100)}%]`
+        : `定位中...(${st.locateAttempts}次)`;
+      const vTag = st.pendingDeltaZ > 0
+        ? ` · ⬆+${st.pendingDeltaZ}m`
+        : (st.pendingDeltaZ < 0 ? ` · ⬇${st.pendingDeltaZ}m` : '');
+      const lockTag = st.pitchLock?.enabled ? ' · 🔒垂直锁定' : '';
       await winhelper.call('hud_update', {
         title: `${stateTag} · ${st.name}`,
-        text: `第 ${st.strokeCount} 段 · ${st.waypointCount} 路点 · ${poseStr}${vTag}`,
-        accent: st.paused ? '#f59e0b' : '#ef4444',
+        text: `第 ${st.strokeCount} 段 · ${st.waypointCount} 点 · ${poseStr}${vTag}${lockTag} | Alt+P暂停 Alt+M打标 Alt+N新段 Alt+L锁视角`,
+        accent: st.paused ? '#f59e0b' : (st.lastPose?.found ? '#10b981' : '#ef4444'),
       }, 2000);
     } catch { /* non-fatal */ }
   }
@@ -470,9 +787,11 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
         if (inferred.fineDataPath && !doc.map.fineDataPath) doc.map.fineDataPath = inferred.fineDataPath;
         const stats = computeRouteStats(doc);
         const st = fs.statSync(f.full);
+        const region = String(doc.region || doc.meta?.region || inferRegionFromMapPath(doc.map?.coarseDataPath || doc.map?.fineDataPath) || '').trim();
         routes.push({
           path: f.rel,
           name: doc.name,
+          region,
           scope: doc.scope,
           format: f.rel.toLowerCase().endsWith('.meoroute.json') ? 'meo-route' : 'imported-route',
           size: st.size,
@@ -480,11 +799,17 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
           worldSize: doc.worldSize,
           metersPerPixel: doc.metersPerPixel,
           map: doc.map,
+          strokes: doc.strokes.map((s, idx) => ({
+            index: idx + 1,
+            id: s.id || `stroke_${idx + 1}`,
+            label: s.label || `第 ${idx + 1} 段`,
+            pointCount: Array.isArray(s.points) ? s.points.length : 0,
+          })),
           previewUrl: doc.map.coarseDataPath
-            ? `/api/user-data/file?path=${encodeURIComponent(doc.map.coarseDataPath)}`
+            ? userDataMediaUrl(doc.map.coarseDataPath)
             : '',
           finePreviewUrl: doc.map.fineDataPath
-            ? `/api/user-data/file?path=${encodeURIComponent(doc.map.fineDataPath)}`
+            ? userDataMediaUrl(doc.map.fineDataPath)
             : '',
           stats,
         });
@@ -681,10 +1006,10 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
       route,
       stats: computeRouteStats(route),
       previewUrl: route.map.coarseDataPath
-        ? `/api/user-data/file?path=${encodeURIComponent(route.map.coarseDataPath)}`
+        ? userDataMediaUrl(route.map.coarseDataPath)
         : '',
       finePreviewUrl: route.map.fineDataPath
-        ? `/api/user-data/file?path=${encodeURIComponent(route.map.fineDataPath)}`
+        ? userDataMediaUrl(route.map.fineDataPath)
         : '',
     };
   }
@@ -763,31 +1088,119 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
     };
   }
 
+  /**
+   * Pre-record 1-click localization probe: captures target window, calibrates minimap ROI,
+   * auto-discovers worldScale, attempts immediate MapTracker lock, and returns cropped minimap preview.
+   */
+  async function probeLocation(opts = {}) {
+    const t0 = Date.now();
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    const win = await resolveTargetWindow(o.windowTitle || o.window_title);
+    const coarseDataPath = String(o.coarseDataPath || o.coarse_data_path || '').trim();
+    if (!coarseDataPath) {
+      throw new Error('请选择或上传离线底图 / 地图金字塔（coarseDataPath）');
+    }
+    const fineDataPath = String(o.fineDataPath || o.fine_data_path || '').trim();
+    const coarseFactor = Math.max(1, Number(o.coarseFactor || o.coarse_factor || 8));
+    const fineFactor = Math.max(1, Number(o.fineFactor || o.fine_factor || 2));
+    const metersPerPixel = Math.max(0.01, Number(o.metersPerPixel || o.meters_per_pixel || 1));
+    const feature = String(o.feature || 'color').trim().toLowerCase() || 'color';
+    const autoMask = o.autoMask !== false
+      ? { ringInnerRatio: 0.16, ringOuterRatio: 0.39, excludeBright: true, excludeGold: true, excludeDarkFog: true }
+      : false;
+    const explicitScales = Array.isArray(o.worldScales)
+      ? o.worldScales.map(Number).filter((n) => Number.isFinite(n) && n > 0.05)
+      : (String(o.worldScales || o.minimapScales || o.minimap_scales || '').trim()
+        ? String(o.worldScales || o.minimapScales || o.minimap_scales).split(/[,;\s]+/).map(Number).filter((n) => Number.isFinite(n) && n > 0.05)
+        : []);
+
+    const sdk = makeRecorderSdk(win.hwnd);
+    try {
+      const cap = await sdk.captureFresh(true);
+      if (!cap || !cap.captureId) {
+        throw new Error('抓取游戏窗口画面失败，请确认目标窗口未最小化');
+      }
+      const geom = await detectMinimapGeometryForRecorder(sdk, cap, o.minimapRegion || o.minimap_region);
+      const scaleInfo = await discoverWorldScales(sdk, {
+        coarseDataPath,
+        coarseFactor,
+        minimapRegion: geom.region,
+        geom,
+        feature,
+        autoMask,
+        explicitScales,
+      });
+
+      const mapSpec = fineDataPath
+        ? { coarseDataPath, fineDataPath, coarseFactor, fineFactor, metersPerPixel }
+        : { dataPath: coarseDataPath, coordScale: coarseFactor, metersPerPixel };
+      const tracker = await createMapTracker(sdk, {
+        maps: { default: mapSpec },
+        minimapRegion: geom.region,
+        worldScales: scaleInfo.worldScales,
+        feature,
+        autoMask,
+        heading: { enabled: true },
+        trackRadiusPx: Number(o.localRadius ?? 260),
+        strongScore: Number(o.threshold ?? 0.44),
+        trackScore: Number(o.trackScore ?? 0.36),
+        weakScore: 0.30,
+      });
+      const pose = await tracker.locate({ fresh: false });
+      const minimapPreview = await sdk.encodeRegionPreview(geom.region);
+
+      let diagnostic = '';
+      if (pose?.found) {
+        diagnostic = `定位成功：(${Math.round(pose.x)}, ${Math.round(pose.y)})，匹配度 ${Math.round((pose.score || 0) * 100)}%，比例 ${scaleInfo.lockedWorldScale}`;
+      } else if ((scaleInfo.probeScore || 0) < 0.36) {
+        diagnostic = `未在当前底图上匹配到小地图（最高分 ${Math.round((scaleInfo.probeScore || 0) * 100)}%）：请确认选对了对应地图、游戏正处于大世界界面且左上小地图未被遮挡`;
+      } else {
+        diagnostic = `粗匹配得分 ${Math.round((scaleInfo.probeScore || 0) * 100)}% 但精匹配区分度不足，可微调小地图框或在开阔地形重试`;
+      }
+
+      return {
+        ok: true,
+        found: Boolean(pose?.found),
+        window: { hwnd: win.hwnd, title: win.title, width: cap.width, height: cap.height },
+        minimapRegion: geom.region,
+        minimapSource: geom.source,
+        minimapPreview,
+        pose,
+        lockedWorldScale: scaleInfo.lockedWorldScale,
+        worldScales: scaleInfo.worldScales,
+        probeScore: scaleInfo.probeScore,
+        testedScales: scaleInfo.testedScales,
+        feature,
+        elapsedMs: Date.now() - t0,
+        diagnostic,
+      };
+    } finally {
+      sdk.release();
+    }
+  }
+
+  function flushActiveBurst(s) {
+    if (!s || !s.activeBurst) return;
+    const b = s.activeBurst;
+    s.activeBurst = null;
+    const vc = s.verticalCalib || { mode: 'hold' };
+    if (!b.point) return;
+    if (vc.mode !== 'multi_jump' && b.ms < 120) return;
+    const dz = burstToDeltaZ(s, b);
+    if (Math.abs(dz) >= 0.4) {
+      b.point.deltaZ = dz;
+    }
+    if (vc.mode !== 'multi_jump' && b.totalTicks >= 3 && (b.movingTicks / b.totalTicks) < 0.35) {
+      b.point.hover = true;
+    }
+  }
+
   async function startRecording(opts = {}) {
     if (session) {
       throw new Error('当前已有正在进行的 3D 路线录制，请先停止后再开始新的录制');
     }
     const o = (opts && typeof opts === 'object') ? opts : {};
-    const windowTitle = String(o.windowTitle || o.window_title || '').trim();
-    let win = null;
-    if (windowTitle) {
-      win = await winhelper.call('find_window', {
-        title: windowTitle,
-        minWidth: 320,
-        minHeight: 240,
-      }, 5000);
-    } else {
-      try {
-        const fg = await winhelper.call('get_foreground_window', {}, 3000);
-        if (fg && fg.hwnd && Number(fg.client_width || fg.width || 0) >= 320) win = fg;
-      } catch { /* fallback to find_window */ }
-      if (!win) {
-        win = await winhelper.call('find_window', { title: '', minWidth: 320, minHeight: 240 }, 5000);
-      }
-    }
-    if (!win || !win.hwnd) {
-      throw new Error(`未找到目标窗口${windowTitle ? `「${windowTitle}」` : '（请先选择游戏窗口或保持目标窗口打开）'}`);
-    }
+    const win = await resolveTargetWindow(o.windowTitle || o.window_title);
 
     const coarseDataPath = String(o.coarseDataPath || o.coarse_data_path || '').trim();
     if (!coarseDataPath) {
@@ -798,41 +1211,51 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
     const fineFactor = Math.max(1, Number(o.fineFactor || o.fine_factor || 2));
     const worldSize = Math.max(256, Number(o.worldSize || o.world_size || 8192));
     const metersPerPixel = Math.max(0.01, Number(o.metersPerPixel || o.meters_per_pixel || 1));
+    const feature = String(o.feature || 'color').trim().toLowerCase() || 'color';
+    const autoMask = o.autoMask !== false
+      ? { ringInnerRatio: 0.16, ringOuterRatio: 0.39, excludeBright: true, excludeGold: true, excludeDarkFog: true }
+      : false;
 
     const sdk = makeRecorderSdk(win.hwnd);
-    let minimapRegion = String(o.minimapRegion || o.minimap_region || '').trim();
-
-    // Auto-detect gameplay viewport & minimap ROI if caller didn't explicitly pass minimapRegion
-    let cap = null;
-    if (!minimapRegion) {
-      cap = await sdk.captureFresh(true);
-      let vp = { gameX: 0, gameY: 0, gameW: cap.width, gameH: cap.height };
-      try {
-        const det = await winhelper.call('detect_game_viewport', { captureId: cap.captureId }, 5000);
-        if (det && det.ok && det.gameW > 100 && det.gameH > 100) vp = det;
-      } catch { /* fallback to full client */ }
-      const mSize = Math.round(Math.min(vp.gameW, vp.gameH) * 0.165);
-      const mx = Math.round(vp.gameX + vp.gameW * 0.022);
-      const my = Math.round(vp.gameY + vp.gameH * 0.032);
-      minimapRegion = `${mx},${my},${mSize},${mSize}`;
+    const cap = await sdk.captureFresh(true);
+    if (!cap || !cap.captureId) {
+      sdk.release();
+      throw new Error('抓取游戏窗口画面失败，请确认目标窗口未最小化');
     }
 
-    const rawWorldScales = Array.isArray(o.worldScales)
-      ? o.worldScales
-      : String(o.worldScales || o.minimapScales || o.minimap_scales || '1.5,1.74,2.0')
-        .split(/[,;\s]+/).map(Number).filter((n) => Number.isFinite(n) && n > 0.05);
+    const geom = await detectMinimapGeometryForRecorder(sdk, cap, o.minimapRegion || o.minimap_region);
+    const minimapRegion = geom.region;
+
+    const explicitScales = Array.isArray(o.worldScales)
+      ? o.worldScales.map(Number).filter((n) => Number.isFinite(n) && n > 0.05)
+      : (String(o.worldScales || o.minimapScales || o.minimap_scales || '').trim()
+        ? String(o.worldScales || o.minimapScales || o.minimap_scales).split(/[,;\s]+/).map(Number).filter((n) => Number.isFinite(n) && n > 0.05)
+        : []);
+
+    const scaleInfo = await discoverWorldScales(sdk, {
+      coarseDataPath,
+      coarseFactor,
+      minimapRegion,
+      geom,
+      feature,
+      autoMask,
+      explicitScales,
+    });
+
     const mapSpec = fineDataPath
       ? { coarseDataPath, fineDataPath, coarseFactor, fineFactor, metersPerPixel }
       : { dataPath: coarseDataPath, coordScale: coarseFactor, metersPerPixel };
     const tracker = await createMapTracker(sdk, {
       maps: { default: mapSpec },
       minimapRegion,
-      worldScales: rawWorldScales.length ? rawWorldScales : [1.5, 1.74, 2.0],
-      feature: String(o.feature || 'color'),
-      autoMask: o.autoMask !== false ? { ringInnerRatio: 0.16, ringOuterRatio: 0.39, excludeBright: true, excludeGold: true, excludeDarkFog: true } : false,
+      worldScales: scaleInfo.worldScales,
+      feature,
+      autoMask,
+      heading: { enabled: true },
       trackRadiusPx: Number(o.localRadius ?? 260),
       strongScore: Number(o.threshold ?? 0.44),
       trackScore: Number(o.trackScore ?? 0.36),
+      weakScore: 0.30,
     });
 
     const routeName = String(o.name || '').trim() || `录制路线_${new Date().toLocaleTimeString('zh-CN', { hour12: false }).replace(/:/g, '')}`;
@@ -841,16 +1264,30 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
     const folder = project ? `routes/${sanitizeFileName(project, 'default')}` : 'routes';
     const defaultRel = `${folder}/${sanitizeFileName(routeName)}.meoroute.json`;
     const savePath = normalizeRelPath(o.savePath || o.save_path || defaultRel) || defaultRel;
-    const hz = Math.max(0.5, Math.min(8, Number(o.hz || 2.5)));
+    const hz = Math.max(1, Math.min(8, Number(o.hz || 3)));
     const minDistPx = Math.max(5, Number(o.minDistPx || o.min_dist_px || 26));
-    const minAngleDeg = Math.max(8, Number(o.minAngleDeg || o.min_angle_deg || 24));
+    const minAngleDeg = Math.max(8, Number(o.minAngleDeg || o.min_angle_deg || 22));
+    const moveKey = String(o.moveKey || 'w').trim().toLowerCase() || 'w';
     const climbKey = String(o.climbKey || 'space').trim().toLowerCase();
     const descendKey = String(o.descendKey || 'ctrl').trim().toLowerCase();
-    const trackKeys = Array.from(new Set([climbKey, descendKey, 'shift'].filter(Boolean)));
+    const sprintKey = String(o.sprintKey || 'shift').trim().toLowerCase();
+    const verticalCalib = {
+      mode: String(o.verticalMode || o.vertical_mode || 'hold').trim().toLowerCase() === 'multi_jump' ? 'multi_jump' : 'hold',
+      upRateMps: Math.max(0.5, Number(o.upRateMps ?? o.up_rate_mps ?? 8.0)),
+      downRateMps: Math.max(0.5, Number(o.downRateMps ?? o.down_rate_mps ?? 8.0)),
+      forwardClimbGain: Math.max(0.5, Math.min(3.0, Number(o.forwardClimbGain ?? o.forward_climb_gain ?? 1.5))),
+      jumpHeightM: Math.max(0.5, Number(o.jumpHeightM ?? o.jump_height_m ?? 3.5)),
+    };
+    const wantPitchLock = Boolean(o.lockVerticalPitch ?? o.lock_vertical_pitch);
+    const trackKeys = Array.from(new Set([moveKey, climbKey, descendKey, sprintKey, 'alt', 'p', 'm', 'n', 'l'].filter(Boolean)));
+
+    const pitchLockState = wantPitchLock
+      ? await applyPitchLockSafe(true, win.hwnd)
+      : { ok: true, mode: 'raw_input_cancel', enabled: false, activeNow: false, clampedEvents: 0, canceledDy: 0, error: '' };
 
     const route = {
       format: 'meo-route',
-      version: 1,
+      version: 2,
       name: routeName,
       scope: { project, flowId },
       createdAt: new Date().toISOString(),
@@ -866,8 +1303,16 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
       },
       meta: {
         recordedFromWindow: win.title,
+        recordedWindowSize: { width: cap.width, height: cap.height },
+        minimapSource: geom.source,
+        lockedWorldScale: scaleInfo.lockedWorldScale,
+        feature,
+        moveKey,
         climbKey,
         descendKey,
+        sprintKey,
+        verticalCalibration: verticalCalib,
+        pitchLocked: Boolean(pitchLockState.enabled),
       },
       strokes: [{ label: '第 1 段', points: [] }],
     };
@@ -882,16 +1327,30 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
       hz,
       minDistPx,
       minAngleDeg,
+      moveKey,
       climbKey,
       descendKey,
+      sprintKey,
+      verticalCalib,
       trackKeys,
+      minimapRegion,
+      minimapSource: geom.source,
+      lockedWorldScale: scaleInfo.lockedWorldScale,
+      wantPitchLock,
+      pitchLockState,
       paused: false,
       startedAt: new Date().toISOString(),
       startedAtMs: Date.now(),
       lastPose: null,
       lastPoint: null,
       lastHeading: null,
+      locateAttempts: 0,
+      locateHits: 0,
       keyStates: {},
+      prevClimbDown: false,
+      prevHotkeys: { p: false, m: false, n: false, l: false },
+      activeBurst: null, // { kind: 'climb'|'descend', point, ms, taps, startX, startY, movingTicks, totalTicks }
+      pendingDeltaZ: 0,
       pendingClimbMs: 0,
       pendingDescendMs: 0,
       lastKeyPollMs: Date.now(),
@@ -902,64 +1361,239 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
       pollingKeys: false,
     };
 
-    // High-frequency (10Hz) non-intrusive key-state accumulator for Space/Ctrl vertical durations
+    const ensureAnchorPointForBurst = (kind) => {
+      if (!session) return null;
+      const curStroke = session.route.strokes[session.route.strokes.length - 1];
+      const lp = session.lastPose;
+      if (lp && lp.found && Number.isFinite(lp.x) && Number.isFinite(lp.y)) {
+        const x = Math.round(lp.x * 10) / 10;
+        const y = Math.round(lp.y * 10) / 10;
+        const prev = session.lastPoint;
+        if (prev && dist2d(prev.x, prev.y, x, y) <= 10 && !prev.climbMs && !prev.descendMs) {
+          return prev;
+        }
+        const pt = { x, y };
+        if (lp.heading !== null && lp.heading !== undefined && Number.isFinite(Number(lp.heading))) {
+          pt.heading = Math.round(Number(lp.heading) * 10) / 10;
+        }
+        if (session.keyStates[session.sprintKey]) pt.sprint = true;
+        curStroke.points.push(pt);
+        session.lastPoint = pt;
+        broadcast?.({
+          type: 'route_record_point',
+          strokeIndex: session.route.strokes.length - 1,
+          pointIndex: curStroke.points.length - 1,
+          point: pt,
+          status: buildStatus(),
+        });
+        return pt;
+      }
+      return session.lastPoint || null;
+    };
+
+    // High-frequency (20Hz / 50ms) key-state accumulator + continuous vertical burst anchoring + in-game hotkeys
     session.keyTimer = setInterval(async () => {
-      if (!session || session.paused || session.pollingKeys) return;
+      if (!session || session.pollingKeys) return;
       session.pollingKeys = true;
       try {
         const now = Date.now();
-        const dt = Math.min(250, Math.max(0, now - session.lastKeyPollMs));
+        const dt = Math.min(200, Math.max(0, now - session.lastKeyPollMs));
         session.lastKeyPollMs = now;
         const res = await winhelper.call('get_key_states', { keys: session.trackKeys }, 1500);
-        if (res && res.states) {
-          session.keyStates = res.states;
-          if (res.states[session.climbKey]) session.pendingClimbMs += dt;
-          if (res.states[session.descendKey]) session.pendingDescendMs += dt;
+        if (!session || !res || !res.states) return;
+        const st = res.states;
+        session.keyStates = st;
+
+        // In-game recording hotkeys (Alt + P / M / N / L — zero conflict with F1..F6, F8..F10, WASD!)
+        const altDown = Boolean(st.alt);
+        const hkP = altDown && Boolean(st.p);
+        const hkM = altDown && Boolean(st.m);
+        const hkN = altDown && Boolean(st.n);
+        const hkL = altDown && Boolean(st.l);
+        if (hkP && !session.prevHotkeys.p) {
+          session.prevHotkeys.p = true;
+          winhelper.call('beep', {}, 1000).catch(() => {});
+          if (session.paused) void resumeRecording().catch(() => {});
+          else void pauseRecording().catch(() => {});
+          return;
+        }
+        if (hkM && !session.prevHotkeys.m && !session.paused) {
+          session.prevHotkeys.m = true;
+          winhelper.call('beep', {}, 1000).catch(() => {});
+          void markWaypoint({ tag: 'landmark' }).catch(() => {});
+        }
+        if (hkN && !session.prevHotkeys.n && !session.paused) {
+          session.prevHotkeys.n = true;
+          winhelper.call('beep', {}, 1000).catch(() => {});
+          void newStroke({}).catch(() => {});
+        }
+        if (hkL && !session.prevHotkeys.l) {
+          session.prevHotkeys.l = true;
+          winhelper.call('beep', {}, 1000).catch(() => {});
+          void setPitchLock(!session.wantPitchLock).catch(() => {});
+        }
+        if (!hkP) session.prevHotkeys.p = false;
+        if (!hkM) session.prevHotkeys.m = false;
+        if (!hkN) session.prevHotkeys.n = false;
+        if (!hkL) session.prevHotkeys.l = false;
+
+        if (session.paused) return;
+
+        const climbDown = Boolean(st[session.climbKey]);
+        const descendDown = Boolean(st[session.descendKey]);
+        const moveDown = Boolean(st[session.moveKey]);
+        const climbRising = climbDown && !session.prevClimbDown;
+        session.prevClimbDown = climbDown;
+
+        if (session.verticalCalib.mode === 'multi_jump') {
+          if (climbRising) {
+            if (session.activeBurst && session.activeBurst.kind === 'climb' && (now - (session.activeBurst.lastTapAt || 0)) <= 1400) {
+              session.activeBurst.taps += 1;
+              session.activeBurst.lastTapAt = now;
+              session.activeBurst.point.deltaZ = burstToDeltaZ(session, session.activeBurst);
+            } else {
+              flushActiveBurst(session);
+              const anchorPt = ensureAnchorPointForBurst('climb');
+              if (anchorPt) {
+                session.activeBurst = {
+                  kind: 'climb',
+                  point: anchorPt,
+                  ms: 150,
+                  taps: 1,
+                  lastTapAt: now,
+                  startX: anchorPt.x,
+                  startY: anchorPt.y,
+                  movingTicks: moveDown ? 1 : 0,
+                  totalTicks: 1,
+                };
+                anchorPt.deltaZ = burstToDeltaZ(session, session.activeBurst);
+              } else {
+                session.pendingDeltaZ = Math.round(((session.pendingDeltaZ || 0) + session.verticalCalib.jumpHeightM) * 10) / 10;
+              }
+            }
+          } else if (session.activeBurst && (now - (session.activeBurst.lastTapAt || 0)) > 1400) {
+            flushActiveBurst(session);
+          }
+          return;
+        }
+
+        const activeKind = climbDown ? 'climb' : (descendDown ? 'descend' : '');
+        if (activeKind) {
+          if (!session.activeBurst || session.activeBurst.kind !== activeKind) {
+            flushActiveBurst(session);
+            const anchorPt = ensureAnchorPointForBurst(activeKind);
+            if (anchorPt) {
+              session.activeBurst = {
+                kind: activeKind,
+                point: anchorPt,
+                ms: dt,
+                taps: 1,
+                startX: anchorPt.x,
+                startY: anchorPt.y,
+                movingTicks: moveDown ? 1 : 0,
+                totalTicks: 1,
+              };
+            } else if (activeKind === 'climb') {
+              session.pendingClimbMs += dt;
+            } else {
+              session.pendingDescendMs += dt;
+            }
+          } else {
+            session.activeBurst.ms += dt;
+            session.activeBurst.totalTicks += 1;
+            if (moveDown) session.activeBurst.movingTicks += 1;
+            // Live-update anchor waypoint with physical deltaZ (meters)
+            if (session.activeBurst.ms >= 150) {
+              session.activeBurst.point.deltaZ = burstToDeltaZ(session, session.activeBurst);
+            }
+          }
+        } else if (session.activeBurst) {
+          flushActiveBurst(session);
         }
       } catch { /* ignore transient poll errors */ }
       finally {
         if (session) session.pollingKeys = false;
       }
-    }, 100);
+    }, 50);
     session.keyTimer.unref?.();
 
-    // Pose sampling loop (2-3Hz)
+    // Pose sampling loop (default 3Hz)
     const poseIntervalMs = Math.max(120, Math.round(1000 / hz));
     session.poseTimer = setInterval(async () => {
       if (!session || session.paused || session.pollingPose) return;
       session.pollingPose = true;
       try {
+        session.locateAttempts += 1;
         const pose = await session.tracker.locate({ fresh: true });
         if (!session) return;
         session.lastPose = pose;
         session.lastError = '';
+
+        // Refresh live pitch-lock telemetry periodically when enabled
+        if (session.pitchLockState?.enabled && (session.locateAttempts % 3 === 0)) {
+          try {
+            const lk = await winhelper.call('get_mouse_axis_lock', {}, 1000);
+            if (lk && lk.ok) {
+              session.pitchLockState = {
+                ok: true,
+                mode: String(lk.mode || 'raw_input_cancel'),
+                enabled: Boolean(lk.enabled),
+                activeNow: Boolean(lk.activeNow),
+                clampedEvents: Number(lk.clampedEvents || 0),
+                canceledDy: Number(lk.canceledDy || 0),
+                error: '',
+              };
+            }
+          } catch { /* ignore */ }
+        }
+
         if (pose && pose.found && Number.isFinite(pose.x) && Number.isFinite(pose.y)) {
+          session.locateHits += 1;
           const curStroke = session.route.strokes[session.route.strokes.length - 1];
           const prev = session.lastPoint;
           const x = Math.round(pose.x * 10) / 10;
           const y = Math.round(pose.y * 10) / 10;
           const d = prev ? dist2d(prev.x, prev.y, x, y) : Infinity;
-          let heading = prev && d >= 6 ? Math.round(bearingDeg(prev.x, prev.y, x, y) * 10) / 10 : null;
+          let heading = prev && d >= 6
+            ? Math.round(bearingDeg(prev.x, prev.y, x, y) * 10) / 10
+            : (pose.heading !== null && pose.heading !== undefined && Number.isFinite(Number(pose.heading))
+              ? Math.round(Number(pose.heading) * 10) / 10
+              : null);
           const angleChanged = (heading !== null && session.lastHeading !== null)
             ? Math.abs(angleDiffDeg(session.lastHeading, heading)) >= session.minAngleDeg
             : false;
-          const hasClimb = session.pendingClimbMs >= 200;
-          const hasDescend = session.pendingDescendMs >= 200;
+          const hasPendingDz = Math.abs(Number(session.pendingDeltaZ || 0)) >= 0.4;
+          const hasPendingClimb = session.pendingClimbMs >= 180;
+          const hasPendingDescend = session.pendingDescendMs >= 180;
           const shouldRecord = !prev
             || d >= session.minDistPx
             || (angleChanged && d >= 10)
-            || hasClimb
-            || hasDescend;
+            || hasPendingDz
+            || hasPendingClimb
+            || hasPendingDescend;
+
+          // If a long vertical burst spans > 3x minDistPx or a sharp corner, roll over cleanly
+          if (session.activeBurst && (dist2d(session.activeBurst.startX, session.activeBurst.startY, x, y) >= Math.max(90, session.minDistPx * 3) || angleChanged)) {
+            const contKind = session.activeBurst.kind;
+            flushActiveBurst(session);
+            // Keep rolling over on next key poll
+            session.activeBurst = null;
+            if (contKind === 'climb') session.pendingClimbMs = 0;
+            else session.pendingDescendMs = 0;
+          }
 
           if (shouldRecord) {
             const pt = { x, y };
             if (heading !== null) pt.heading = heading;
-            if (hasClimb) {
-              pt.climbMs = Math.round(session.pendingClimbMs);
+            if (session.keyStates[session.sprintKey]) pt.sprint = true;
+            if (hasPendingDz) {
+              pt.deltaZ = Math.round(session.pendingDeltaZ * 10) / 10;
+              session.pendingDeltaZ = 0;
+            } else if (hasPendingClimb) {
+              pt.deltaZ = Math.round((session.pendingClimbMs / 1000) * session.verticalCalib.upRateMps * session.verticalCalib.forwardClimbGain * 10) / 10;
               session.pendingClimbMs = 0;
-            }
-            if (hasDescend) {
-              pt.descendMs = Math.round(session.pendingDescendMs);
+            } else if (hasPendingDescend) {
+              pt.deltaZ = -Math.round((session.pendingDescendMs / 1000) * session.verticalCalib.downRateMps * 10) / 10;
               session.pendingDescendMs = 0;
             }
             curStroke.points.push(pt);
@@ -972,11 +1606,19 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
               point: pt,
               status: buildStatus(),
             });
+          } else {
+            emitStatus();
           }
+        } else {
+          // Always broadcast failed locate attempts so UI shows live diagnostics!
+          emitStatus();
         }
         await updateHud();
       } catch (e) {
-        if (session) session.lastError = e.message || String(e);
+        if (session) {
+          session.lastError = e.message || String(e);
+          emitStatus();
+        }
       } finally {
         if (session) session.pollingPose = false;
       }
@@ -988,9 +1630,26 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
     return { ok: true, status: buildStatus(), route: session.route };
   }
 
+  async function setPitchLock(enabled) {
+    if (!session) {
+      const st = await applyPitchLockSafe(false, 0);
+      return { ok: true, pitchLock: st, status: buildStatus() };
+    }
+    session.wantPitchLock = Boolean(enabled);
+    session.pitchLockState = await applyPitchLockSafe(session.wantPitchLock && !session.paused, session.hwnd);
+    session.route.meta.pitchLocked = Boolean(session.wantPitchLock);
+    await updateHud();
+    emitStatus();
+    return { ok: true, pitchLock: session.pitchLockState, status: buildStatus() };
+  }
+
   async function pauseRecording() {
     if (!session) throw new Error('当前没有进行中的录制');
+    flushActiveBurst(session);
     session.paused = true;
+    if (session.pitchLockState?.enabled) {
+      session.pitchLockState = await applyPitchLockSafe(false, session.hwnd);
+    }
     await updateHud();
     emitStatus();
     return { ok: true, status: buildStatus() };
@@ -1000,6 +1659,9 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
     if (!session) throw new Error('当前没有进行中的录制');
     session.paused = false;
     session.lastKeyPollMs = Date.now();
+    if (session.wantPitchLock) {
+      session.pitchLockState = await applyPitchLockSafe(true, session.hwnd);
+    }
     await updateHud();
     emitStatus();
     return { ok: true, status: buildStatus() };
@@ -1027,10 +1689,20 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
       y: Math.round(pose.y * 10) / 10,
       tag: String(o.tag || 'mark').trim() || 'mark',
     };
-    const climbMs = Number(o.climbMs ?? session.pendingClimbMs) || 0;
-    const descendMs = Number(o.descendMs ?? session.pendingDescendMs) || 0;
-    if (climbMs >= 100) { pt.climbMs = Math.round(climbMs); session.pendingClimbMs = 0; }
-    if (descendMs >= 100) { pt.descendMs = Math.round(descendMs); session.pendingDescendMs = 0; }
+    const explicitDz = Number(o.deltaZ);
+    if (Number.isFinite(explicitDz) && Math.abs(explicitDz) >= 0.25) {
+      pt.deltaZ = Math.round(explicitDz * 10) / 10;
+    } else {
+      const climbMs = Number(o.climbMs ?? session.pendingClimbMs) || 0;
+      const descendMs = Number(o.descendMs ?? session.pendingDescendMs) || 0;
+      if (climbMs >= 100) {
+        pt.deltaZ = Math.round((climbMs / 1000) * session.verticalCalib.upRateMps * 10) / 10;
+        session.pendingClimbMs = 0;
+      } else if (descendMs >= 100) {
+        pt.deltaZ = -Math.round((descendMs / 1000) * session.verticalCalib.downRateMps * 10) / 10;
+        session.pendingDescendMs = 0;
+      }
+    }
     if (o.note) pt.note = String(o.note).trim();
     if (Number(o.pauseSec) > 0) pt.pauseSec = Number(o.pauseSec);
 
@@ -1049,6 +1721,7 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
 
   async function newStroke(opts = {}) {
     if (!session) throw new Error('当前没有进行中的录制');
+    flushActiveBurst(session);
     const strokes = session.route.strokes;
     const label = String(opts?.label || '').trim() || `第 ${strokes.length + 1} 段`;
     // Don't create consecutive empty strokes
@@ -1069,17 +1742,22 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
 
   async function stopRecording(opts = {}) {
     if (!session) {
+      await applyPitchLockSafe(false, 0);
       return { ok: true, saved: false, status: buildStatus() };
     }
     const cur = session;
+    flushActiveBurst(cur);
     session = null;
     if (cur.keyTimer) clearInterval(cur.keyTimer);
     if (cur.poseTimer) clearInterval(cur.poseTimer);
+    await applyPitchLockSafe(false, cur.hwnd);
     try { cur.sdk.release(); } catch { /* ignore */ }
     try { await winhelper.call('hud_hide', {}, 2000); } catch { /* ignore */ }
 
     // Filter out completely empty strokes
     cur.route.strokes = cur.route.strokes.filter((s) => Array.isArray(s.points) && s.points.length > 0);
+    const hasVerticalActions = cur.route.strokes.some((st) => (st.points || []).some((pt) => Math.abs(Number(pt.deltaZ || 0)) >= 0.25 || (pt.climbMs || 0) > 0 || (pt.descendMs || 0) > 0));
+    cur.route.meta = { ...(cur.route.meta || {}), hasVerticalActions };
     const shouldSave = opts?.save !== false && cur.route.strokes.length > 0;
     let saved = null;
     if (shouldSave) {
@@ -1180,6 +1858,7 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
     if (!session) return;
     if (session.keyTimer) clearInterval(session.keyTimer);
     if (session.poseTimer) clearInterval(session.poseTimer);
+    void applyPitchLockSafe(false, session.hwnd);
     try { session.sdk.release(); } catch { /* ignore */ }
     session = null;
   }
@@ -1197,6 +1876,8 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
     getStuckHotspots,
     optimizeRoute,
     getStatus: buildStatus,
+    probeLocation,
+    setPitchLock,
     startRecording,
     pauseRecording,
     resumeRecording,

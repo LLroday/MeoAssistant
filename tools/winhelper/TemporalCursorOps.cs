@@ -107,6 +107,16 @@ internal static partial class Program
 
     private static readonly object RoiDiffLock = new object();
     private static readonly Dictionary<string, RoiDiffSlotState> RoiDiffSlots = new Dictionary<string, RoiDiffSlotState>(StringComparer.OrdinalIgnoreCase);
+    private static float[] _roiDiffScratchBuf = null;
+
+    private static void ReleaseRoiDiffScratch(bool clearSlots)
+    {
+        lock (RoiDiffLock)
+        {
+            _roiDiffScratchBuf = null;
+            if (clearSlots) RoiDiffSlots.Clear();
+        }
+    }
 
     private static Dictionary<string, object> RoiDiffReset(Dictionary<string, object> p)
     {
@@ -139,21 +149,7 @@ internal static partial class Program
         int gw = Math.Max(1, (region.Width + step - 1) / step);
         int gh = Math.Max(1, (region.Height + step - 1) / step);
         int sampleCount = gw * gh;
-        float[] cur = new float[sampleCount * 3];
-
-        int si = 0;
-        for (int y = region.Y; y < region.Bottom; y += step)
-        {
-            int rowBase = y * data.W;
-            for (int x = region.X; x < region.Right; x += step)
-            {
-                int idx = (rowBase + x) * 4;
-                cur[si] = data.Bgra[idx + 2];     // R
-                cur[si + 1] = data.Bgra[idx + 1]; // G
-                cur[si + 2] = data.Bgra[idx];     // B
-                si += 3;
-            }
-        }
+        int curLen = sampleCount * 3;
 
         double meanDiff = 0.0;
         double changedRatio = 0.0;
@@ -162,10 +158,30 @@ internal static partial class Program
 
         lock (RoiDiffLock)
         {
-            RoiDiffSlotState st;
-            if (reset || !RoiDiffSlots.TryGetValue(slot, out st) || st.W != gw || st.H != gh || st.BaselineRgb == null || st.BaselineRgb.Length != cur.Length)
+            if (_roiDiffScratchBuf == null || _roiDiffScratchBuf.Length < curLen)
+                _roiDiffScratchBuf = new float[curLen];
+            float[] cur = _roiDiffScratchBuf;
+
+            int si = 0;
+            for (int y = region.Y; y < region.Bottom; y += step)
             {
-                st = new RoiDiffSlotState { W = gw, H = gh, BaselineRgb = cur, Frames = 1 };
+                int rowBase = y * data.W;
+                for (int x = region.X; x < region.Right; x += step)
+                {
+                    int idx = (rowBase + x) * 4;
+                    cur[si] = data.Bgra[idx + 2];     // R
+                    cur[si + 1] = data.Bgra[idx + 1]; // G
+                    cur[si + 2] = data.Bgra[idx];     // B
+                    si += 3;
+                }
+            }
+
+            RoiDiffSlotState st;
+            if (reset || !RoiDiffSlots.TryGetValue(slot, out st) || st.W != gw || st.H != gh || st.BaselineRgb == null || st.BaselineRgb.Length != curLen)
+            {
+                float[] baseCopy = new float[curLen];
+                Buffer.BlockCopy(cur, 0, baseCopy, 0, curLen * sizeof(float));
+                st = new RoiDiffSlotState { W = gw, H = gh, BaselineRgb = baseCopy, Frames = 1 };
                 RoiDiffSlots[slot] = st;
                 frames = 1;
             }
@@ -173,7 +189,7 @@ internal static partial class Program
             {
                 double sumDiff = 0.0;
                 int changedPixels = 0;
-                for (int i = 0; i < cur.Length; i += 3)
+                for (int i = 0; i < curLen; i += 3)
                 {
                     double d = (Math.Abs(cur[i] - st.BaselineRgb[i]) +
                                 Math.Abs(cur[i + 1] - st.BaselineRgb[i + 1]) +
@@ -192,14 +208,14 @@ internal static partial class Program
                 if (mode == "ema")
                 {
                     float a = (float)(spiked ? emaAlpha * 0.2 : emaAlpha);
-                    for (int i = 0; i < cur.Length; i++)
+                    for (int i = 0; i < curLen; i++)
                     {
                         st.BaselineRgb[i] = st.BaselineRgb[i] + (cur[i] - st.BaselineRgb[i]) * a;
                     }
                 }
                 else
                 {
-                    st.BaselineRgb = cur;
+                    Buffer.BlockCopy(cur, 0, st.BaselineRgb, 0, curLen * sizeof(float));
                 }
                 st.Frames = frames;
             }

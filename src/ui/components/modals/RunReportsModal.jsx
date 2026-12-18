@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import {
   X, FileText, MapPin, Image as ImageIcon, Download, RefreshCw,
   CheckCircle2, AlertTriangle, XCircle, Activity, Search, Sliders,
-  Table2, ListTree, ChevronDown, ChevronRight, Save, Columns,
+  Table2, ListTree, ChevronDown, ChevronRight, Save, Columns, ShieldAlert, Eye,
 } from 'lucide-react';
 import { api } from '../../api';
 
@@ -32,6 +32,7 @@ export default function RunReportsModal({
   projects = [],
   flows = [],
   selectedProjectId = '',
+  onSendToReview = null,
   onClose,
   toast,
 }) {
@@ -269,7 +270,7 @@ export default function RunReportsModal({
   );
 
   const renderSpatialBlock = () => {
-    const firstMap = pinArtifacts.find((p) => p.mapPreviewUrl)?.mapPreviewUrl || '';
+    const firstMap = api.authUrl(pinArtifacts.find((p) => p.mapPreviewUrl)?.mapPreviewUrl || '');
     const worldSize = Number(pinArtifacts[0]?.data?.worldSize || 8192);
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10, flex: 1, minHeight: 0 }}>
@@ -474,6 +475,40 @@ export default function RunReportsModal({
                       <button className={effectiveTemplate === 'metrics_table' ? 'active' : ''} onClick={() => setActiveTemplate('metrics_table')}><Table2 size={12} /> 指标数据</button>
                       <button className={effectiveTemplate === 'custom' ? 'active' : ''} onClick={() => setActiveTemplate('custom')}><Sliders size={12} /> 自定义</button>
                     </div>
+                    {onSendToReview && report?.flow_id && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn tiny primary"
+                          onClick={() => onSendToReview({
+                            tab: 'reviews',
+                            flowId: report.flow_id,
+                            runId: report.run_id,
+                            projectId: report.project || selectedProjectId,
+                            reason: `运行报告复盘：${report.error || report.status || report.run_id}`,
+                            autoTrigger: true,
+                          })}
+                          title="将本次运行日志、截图与现场一键送交 AI 审查"
+                        >
+                          <ShieldAlert size={11} /> AI 审查
+                        </button>
+                        <button
+                          type="button"
+                          className="btn tiny"
+                          onClick={() => onSendToReview({
+                            tab: 'live_debug',
+                            flowId: report.flow_id,
+                            runId: report.run_id,
+                            projectId: report.project || selectedProjectId,
+                            goal: report.error ? `修复上次运行报错：${report.error}` : '',
+                            autoTrigger: false,
+                          })}
+                          title="前往 AI 审查中心启动该任务流的实机盯屏自愈"
+                        >
+                          <Eye size={11} /> 实机自愈
+                        </button>
+                      </>
+                    )}
                     <a className="btn tiny" href={api.exportRunReportUrl(report.run_id, 'markdown')} download={`${report.run_id}_report.md`}>
                       <Download size={11} /> MD
                     </a>

@@ -98,7 +98,21 @@ internal static partial class Program
     }
 
     private static readonly Dictionary<string, CachedFftSource> SourceFftCache = new Dictionary<string, CachedFftSource>();
+    private static readonly Dictionary<string, long> SourceFftBytes = new Dictionary<string, long>();
     private static readonly Queue<string> SourceFftOrder = new Queue<string>();
+    private static long _totalSourceFftBytes = 0;
+    private const int MaxSourceFftCount = 2;
+    private const long MaxSourceFftBudgetBytes = 256L * 1024L * 1024L;
+
+    private static int ClearSourceFftCache()
+    {
+        int count = SourceFftCache.Count;
+        SourceFftCache.Clear();
+        SourceFftBytes.Clear();
+        SourceFftOrder.Clear();
+        _totalSourceFftBytes = 0;
+        return count;
+    }
 
     private static CachedFftSource GetOrBuildFftSource(GrayImage img, string cacheKey)
     {
@@ -130,12 +144,34 @@ internal static partial class Program
         var entry = new CachedFftSource { W = img.W, H = img.H, Pw = pw, Ph = ph, IRe = iRe, IIm = iIm, I2Re = i2Re, I2Im = i2Im };
         if (!string.IsNullOrEmpty(cacheKey))
         {
-            if (!SourceFftCache.ContainsKey(cacheKey)) SourceFftOrder.Enqueue(cacheKey);
-            SourceFftCache[cacheKey] = entry;
-            while (SourceFftOrder.Count > 8)
+            long oldBytes;
+            if (SourceFftBytes.TryGetValue(cacheKey, out oldBytes))
             {
+                _totalSourceFftBytes = Math.Max(0L, _totalSourceFftBytes - oldBytes);
+                SourceFftBytes.Remove(cacheKey);
+            }
+            else
+            {
+                SourceFftOrder.Enqueue(cacheKey);
+            }
+            long entryBytes = (long)total * 4L * sizeof(double);
+            SourceFftCache[cacheKey] = entry;
+            SourceFftBytes[cacheKey] = entryBytes;
+            _totalSourceFftBytes += entryBytes;
+            while (SourceFftOrder.Count > 0 && !SourceFftCache.ContainsKey(SourceFftOrder.Peek()))
+                SourceFftOrder.Dequeue();
+            while (SourceFftCache.Count > MaxSourceFftCount || (SourceFftCache.Count > 1 && _totalSourceFftBytes > MaxSourceFftBudgetBytes))
+            {
+                if (SourceFftOrder.Count == 0) break;
                 string old = SourceFftOrder.Dequeue();
-                if (SourceFftCache.ContainsKey(old)) SourceFftCache.Remove(old);
+                if (old == cacheKey) continue;
+                SourceFftCache.Remove(old);
+                long b;
+                if (SourceFftBytes.TryGetValue(old, out b))
+                {
+                    _totalSourceFftBytes = Math.Max(0L, _totalSourceFftBytes - b);
+                    SourceFftBytes.Remove(old);
+                }
             }
         }
         return entry;
@@ -1355,7 +1391,7 @@ internal static partial class Program
                     }
                     finally { bmp.UnlockBits(bd); }
                     captureId = StoreCapture(bmp);
-                    lock (CaptureLock) { CaptureBgra[captureId] = data; }
+                    lock (CaptureLock) { AttachCaptureBgraLocked(captureId, data); }
                 }
             }
             else

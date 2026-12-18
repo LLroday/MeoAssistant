@@ -6,6 +6,8 @@ const { createHorizonController } = require('./nav/horizon-controller');
 const { createAltitudeController } = require('./nav/altitude-controller');
 const { createStuckDetector } = require('./nav/stuck-detector');
 const { createRecoveryPlanner } = require('./nav/recovery-planner');
+const { createElevationSampler } = require('./nav/terrain-grid');
+const { loadYawProfile, saveYawProfile, sanitizeProfileKey } = require('./nav/yaw-calibrator');
 
 function dist2d(x1, y1, x2, y2) {
   return Math.hypot((Number(x2) || 0) - (Number(x1) || 0), (Number(y2) || 0) - (Number(y1) || 0));
@@ -40,8 +42,14 @@ function normalizeWaypoints(raw) {
       if (Number.isFinite(x) && Number.isFinite(y)) {
         const wp = { x, y };
         if (Number.isFinite(Number(pt.heading))) wp.heading = Number(pt.heading);
+        if (pt.z !== undefined && pt.z !== null && Number.isFinite(Number(pt.z))) wp.z = Math.round(Number(pt.z) * 10) / 10;
+        if (pt.deltaZ !== undefined && pt.deltaZ !== null && Number.isFinite(Number(pt.deltaZ)) && Math.abs(Number(pt.deltaZ)) >= 0.1) {
+          wp.deltaZ = Math.round(Number(pt.deltaZ) * 10) / 10;
+        }
         if (Number(pt.climbMs) > 0) wp.climbMs = Math.round(Number(pt.climbMs));
         if (Number(pt.descendMs) > 0) wp.descendMs = Math.round(Number(pt.descendMs));
+        if (pt.hover === true) wp.hover = true;
+        if (pt.sprint === true) wp.sprint = true;
         if (Number(pt.pauseSec) > 0) wp.pauseSec = Number(pt.pauseSec);
         if (pt.tag) wp.tag = String(pt.tag);
         if (pt.note) wp.note = String(pt.note);
@@ -57,7 +65,7 @@ function normalizePoints(raw) {
 }
 
 function hasWaypointMeta(wp) {
-  return Boolean(wp && (wp.climbMs > 0 || wp.descendMs > 0 || wp.pauseSec > 0 || wp.tag || wp.note || Number.isFinite(wp.heading)));
+  return Boolean(wp && (Math.abs(Number(wp.deltaZ || 0)) >= 0.1 || wp.climbMs > 0 || wp.descendMs > 0 || wp.hover || wp.sprint || wp.pauseSec > 0 || wp.tag || wp.note || Number.isFinite(wp.heading)));
 }
 
 /**
@@ -247,7 +255,21 @@ async function followRoute(sdk, rawPoints, opts = {}) {
   const hz = Math.max(1, Math.min(60, Number(o.hz || 10)));
   const lookaheadPx = Math.max(8, Number(o.lookaheadPx || 35));
   const arriveRadiusPx = Math.max(4, Number(o.arriveRadiusPx || 18));
-  const pxPerDeg = Number(o.pxPerDeg || 3.2);
+  // GAP-114: Reuse GAP-83 persistent yaw calibration profile + online EMA self-calibration
+  const autoCalibrateYaw = Boolean(o.autoCalibrateYaw);
+  const calibrationKey = sanitizeProfileKey(o.calibrationKey || o.windowTitle || 'default');
+  const cachedYawProfile = autoCalibrateYaw ? loadYawProfile(sdk, calibrationKey) : null;
+  const initialPxPerDeg = Number(o.pxPerDeg || 3.2);
+  let pxPerDeg = (cachedYawProfile && o.preferCachedYaw !== false)
+    ? cachedYawProfile.pxPerDeg
+    : initialPxPerDeg;
+  let yawCalSamples = 0;
+  let lastYawTurnCmd = null;
+  const checkInterrupt = typeof o.checkInterrupt === 'function' ? o.checkInterrupt : null;
+  const interruptIntervalMs = Math.max(0, Number(o.interruptIntervalMs ?? 0));
+  let lastInterruptCheckAt = 0;
+  let interrupted = false;
+  let interruptData = null;
   const kp = Number(o.kp ?? 0.65);
   const kd = Number(o.kd ?? 0.12);
   const maxTurnStepPx = Math.max(10, Number(o.maxTurnStepPx || 180));
@@ -299,6 +321,11 @@ async function followRoute(sdk, rawPoints, opts = {}) {
       stopBrakeWaitMs,
       readSpeed,
       pxPerDeg,
+      verticalProfile: o.verticalProfile,
+      upRateMps: o.upRateMps,
+      downRateMps: o.downRateMps,
+      forwardClimbGain: o.forwardClimbGain,
+      descentLagMs: o.descentLagMs,
       ...o.actuator,
     }
     : (typeof o.actuator === 'string'
@@ -317,6 +344,11 @@ async function followRoute(sdk, rawPoints, opts = {}) {
         stopBrakeWaitMs,
         readSpeed,
         pxPerDeg,
+        verticalProfile: o.verticalProfile,
+        upRateMps: o.upRateMps,
+        downRateMps: o.downRateMps,
+        forwardClimbGain: o.forwardClimbGain,
+        descentLagMs: o.descentLagMs,
       }
       : {
         preset: flightMode ? 'flight_3d' : 'wasd_mouse',
@@ -333,6 +365,11 @@ async function followRoute(sdk, rawPoints, opts = {}) {
         stopBrakeWaitMs,
         readSpeed,
         pxPerDeg,
+        verticalProfile: o.verticalProfile,
+        upRateMps: o.upRateMps,
+        downRateMps: o.downRateMps,
+        forwardClimbGain: o.forwardClimbGain,
+        descentLagMs: o.descentLagMs,
       });
   const actuator = (o.actuator && typeof o.actuator === 'object'
     && typeof o.actuator.setForward === 'function'
@@ -393,7 +430,84 @@ async function followRoute(sdk, rawPoints, opts = {}) {
     descentLagMs: o.descentLagMs,
     visualHeightScale: o.visualHeightScale,
     highVisualThresholdM: o.highVisualThresholdM,
+    demTargetAglM: o.demTargetAglM,
+    demClimbMarginM: o.demClimbMarginM,
+    demDescendMarginM: o.demDescendMarginM,
+    demDescendAheadGuardM: o.demDescendAheadGuardM,
+    demCooldownMs: o.demCooldownMs,
+    demMinStepMs: o.demMinStepMs,
+    demMaxStepClimbMs: o.demMaxStepClimbMs,
+    demMaxStepDescendMs: o.demMaxStepDescendMs,
+    initialAglM: o.initialAglM,
+    visualPreClimb: o.visualPreClimb,
+    visualPreClimbMs: o.visualPreClimbMs,
+    visualPreClimbTicks: o.visualPreClimbTicks,
+    visualPreClimbCooldownMs: o.visualPreClimbCooldownMs,
+    visualPreClimbCenterMax: o.visualPreClimbCenterMax,
+    visualPreClimbTopMin: o.visualPreClimbTopMin,
   });
+  // GAP-103: Optional DEM Elevation Sampler (accepts createElevationSampler result, raw grid/cells, or custom callback)
+  const demLookaheadPx = (Array.isArray(o.demLookaheadPx) || Object.prototype.toString.call(o.demLookaheadPx) === '[object Array]')
+    ? Array.from(o.demLookaheadPx).map(Number).filter((d) => Number.isFinite(d) && d > 0)
+    : [80, 180, 300];
+  let elevationSampler = null;
+  if (o.elevationSampler && typeof o.elevationSampler === 'object') {
+    elevationSampler = (typeof o.elevationSampler.sampleAlongPath === 'function')
+      ? o.elevationSampler
+      : createElevationSampler(o.elevationSampler);
+  } else if (typeof o.sampleElevation === 'function') {
+    const fn = o.sampleElevation;
+    elevationSampler = {
+      sample(x, y) {
+        const z = Number(fn(x, y));
+        return Number.isFinite(z) ? { found: true, z, spread: 0, distPx: 0, samples: 1 } : { found: false, z: null, spread: 0, distPx: Infinity, samples: 0 };
+      },
+      sampleAlongPath(wps, startIdx, posX, posY, dists = demLookaheadPx) {
+        const z0 = Number(fn(posX, posY));
+        const has0 = Number.isFinite(z0);
+        let zMax = has0 ? z0 : -Infinity;
+        let zMin = has0 ? z0 : Infinity;
+        let curX = posX;
+        let curY = posY;
+        let traveled = 0;
+        const sortedD = [...dists].sort((a, b) => a - b);
+        const maxD = sortedD.length ? sortedD[sortedD.length - 1] : 300;
+        let di = 0;
+        for (let i = startIdx; i < wps.length && traveled < maxD; i += 1) {
+          const p = wps[i];
+          const segLen = dist2d(curX, curY, p[0], p[1]);
+          if (segLen < 1e-6) continue;
+          const segEnd = traveled + segLen;
+          while (di < sortedD.length && sortedD[di] <= segEnd) {
+            const t = (sortedD[di] - traveled) / segLen;
+            const zs = Number(fn(curX + (p[0] - curX) * t, curY + (p[1] - curY) * t));
+            if (Number.isFinite(zs)) {
+              if (zs > zMax) zMax = zs;
+              if (zs < zMin) zMin = zs;
+            }
+            di += 1;
+          }
+          if (segEnd <= maxD) {
+            const zv = Number(fn(p[0], p[1]));
+            if (Number.isFinite(zv)) {
+              if (zv > zMax) zMax = zv;
+              if (zv < zMin) zMin = zv;
+            }
+          }
+          curX = p[0];
+          curY = p[1];
+          traveled = segEnd;
+        }
+        const zNowVal = has0 ? z0 : (Number.isFinite(zMax) ? zMax : null);
+        return {
+          found: zNowVal !== null,
+          zNow: zNowVal,
+          zMaxAhead: Number.isFinite(zMax) ? zMax : zNowVal,
+          zMinAhead: Number.isFinite(zMin) ? zMin : zNowVal,
+        };
+      },
+    };
+  }
   const cruiseLevelIntervalSec = Math.max(0, Number(o.cruiseLevelIntervalSec ?? (flightMode ? 12 : 0)));
   const periodicDescendAfterClimbs = Math.max(0, Math.round(Number(o.periodicDescendAfterClimbs ?? 0)));
   const periodicCfg = (o.periodicKeys && typeof o.periodicKeys === 'object' && Array.isArray(o.periodicKeys.keys) && o.periodicKeys.keys.length)
@@ -473,6 +587,7 @@ async function followRoute(sdk, rawPoints, opts = {}) {
   let climbCountSinceLevel = 0;
   let lastCruiseLevelAt = Date.now();
   let lastRecoveryAt = 0;
+  let lastWaypointVerticalAt = 0;
   let lastProbeAt = 0;
   let finishReason = 'completed';
   let estHeading = null;
@@ -507,30 +622,57 @@ async function followRoute(sdk, rawPoints, opts = {}) {
       executedActionIdx += 1;
       const wp = waypoints[executedActionIdx];
       if (!wp) continue;
-      const climbMs = Number(wp.climbMs) || 0;
-      const descendMs = Number(wp.descendMs) || 0;
+      const deltaZ = Number(wp.deltaZ) || 0;
+      const hasDeltaZ = Math.abs(deltaZ) >= 0.25;
+      const climbMs = !hasDeltaZ ? (Number(wp.climbMs) || 0) : 0;
+      const descendMs = !hasDeltaZ ? (Number(wp.descendMs) || 0) : 0;
       const pauseSec = Number(wp.pauseSec) || 0;
-      if (climbMs <= 0 && descendMs <= 0 && pauseSec <= 0) continue;
+      if (!hasDeltaZ && climbMs <= 0 && descendMs <= 0 && pauseSec <= 0) continue;
 
       inVerticalMove = true;
+      const wantHover = Boolean(wp.hover) && (hasDeltaZ || climbMs > 0 || descendMs > 0);
+      const wasMovingBeforeHover = moving;
       try {
-        if (climbMs > 0) {
-          const ms = Math.min(4000, Math.round(climbMs));
-          await actuator.ascend({ durationMs: ms, reason: 'waypoint' });
-          altitudeCtrl.recordClimb(ms);
-          horizonCtrl.notifyVerticalMove(Date.now());
+        if (wantHover && wasMovingBeforeHover) {
+          await setMoving(false, false);
         }
-        if (descendMs > 0) {
-          const ms = Math.min(4000, Math.round(descendMs));
-          await actuator.descend({ durationMs: ms, reason: 'waypoint' });
-          altitudeCtrl.recordDescend(ms);
-          horizonCtrl.notifyVerticalMove(Date.now());
+        if (hasDeltaZ) {
+          if (typeof actuator.changeAltitude === 'function') {
+            await actuator.changeAltitude(deltaZ, { moving: !wantHover && moving, hover: wantHover, reason: 'waypoint' });
+          } else if (deltaZ > 0) {
+            const ms = Math.max(120, Math.min(4000, Math.round((deltaZ / 8) * 1000)));
+            await actuator.ascend({ durationMs: ms, reason: 'waypoint' });
+          } else {
+            const ms = Math.max(120, Math.min(4000, Math.round((Math.abs(deltaZ) / 8) * 1000)));
+            await actuator.descend({ durationMs: ms, reason: 'waypoint' });
+          }
+          altitudeCtrl.recordDeltaZ(deltaZ);
+          lastWaypointVerticalAt = Date.now();
+          horizonCtrl.notifyVerticalMove(lastWaypointVerticalAt);
+        } else {
+          if (climbMs > 0) {
+            const ms = Math.min(4000, Math.round(climbMs));
+            await actuator.ascend({ durationMs: ms, reason: 'waypoint' });
+            altitudeCtrl.recordClimb(ms, { moving: !wantHover && moving });
+            lastWaypointVerticalAt = Date.now();
+            horizonCtrl.notifyVerticalMove(lastWaypointVerticalAt);
+          }
+          if (descendMs > 0) {
+            const ms = Math.min(4000, Math.round(descendMs));
+            await actuator.descend({ durationMs: ms, reason: 'waypoint' });
+            altitudeCtrl.recordDescend(ms);
+            lastWaypointVerticalAt = Date.now();
+            horizonCtrl.notifyVerticalMove(lastWaypointVerticalAt);
+          }
+        }
+        if (wantHover && wasMovingBeforeHover && pauseSec <= 0) {
+          await setMoving(true, sprinting);
         }
         if (pauseSec > 0) {
           const wasMoving = moving;
-          await setMoving(false, false);
+          if (wasMoving) await setMoving(false, false);
           await sdk.sleep(Math.min(10, pauseSec));
-          if (wasMoving) await setMoving(true, false);
+          if (wasMoving || (wantHover && wasMovingBeforeHover)) await setMoving(true, false);
         }
       } finally {
         inVerticalMove = false;
@@ -714,6 +856,9 @@ async function followRoute(sdk, rawPoints, opts = {}) {
       lastKnownPos = { x: Number(resetPos.x), y: Number(resetPos.y) };
       recoveryPlanner.recordPose(lastKnownPos.x, lastKnownPos.y, Date.now());
     }
+    if (action === 'skip_to' || resetPos) {
+      altitudeCtrl.resetElevationAnchor(null);
+    }
 
     hopelessStreak = 0;
     hopelessTakeovers += 1;
@@ -773,6 +918,31 @@ async function followRoute(sdk, rawPoints, opts = {}) {
 
     const finalPt = points[points.length - 1];
     const distToGoal = dist2d(px, py, finalPt[0], finalPt[1]);
+
+    // GAP-114: Early-exit interrupt hook (symmetric with beacon-navigator checkInterrupt)
+    if (checkInterrupt && (interruptIntervalMs <= 0 || (Date.now() - lastInterruptCheckAt) >= interruptIntervalMs)) {
+      lastInterruptCheckAt = Date.now();
+      const ir = await checkInterrupt({
+        sdk,
+        tick: state.tick,
+        elapsedSec: state.elapsedSec,
+        pose,
+        pos: { x: px, y: py },
+        heading: Number.isFinite(Number(pose.heading)) ? Number(pose.heading) : estHeading,
+        waypointIndex: wpIdx,
+        totalWaypoints: points.length,
+        distToGoalPx: distToGoal,
+      });
+      if (ir && ir.stop) {
+        await setMoving(false, false);
+        interrupted = true;
+        interruptData = ir.data !== undefined ? ir.data : null;
+        finishReason = String(ir.reason || 'interrupted');
+        state.stop(finishReason);
+        return;
+      }
+    }
+
     if (wpIdx >= points.length - 1 && distToGoal <= arriveRadiusPx) {
       await executeWaypointActionsUpTo(points.length - 1);
       await setMoving(false, false);
@@ -871,6 +1041,82 @@ async function followRoute(sdk, rawPoints, opts = {}) {
     });
     if (hRes.adjusted) {
       needFlowReset = visualAvoidance;
+    }
+
+    // GAP-103: Smooth mid-flight DEM Elevation Feedforward + Visual Pre-Climb Anticipation
+    // Respect explicit recorded 3D waypoint actions for 2.2s so auto-altitude never fights them.
+    let didProactiveAlt = false;
+    const withinRecordedActionGrace = (now - lastWaypointVerticalAt) < 2200;
+    if (flightMode && elevationSampler && !inVerticalMove && !withinRecordedActionGrace) {
+      const elevProfile = elevationSampler.sampleAlongPath(points, wpIdx, px, py, demLookaheadPx);
+      if (elevProfile && elevProfile.found) {
+        const demPlan = altitudeCtrl.evaluateFeedforward({
+          zNow: elevProfile.zNow,
+          zAheadMax: elevProfile.zMaxAhead,
+          moving,
+          inVerticalMove,
+          stuckCount,
+          now,
+          lastRecoveryAt,
+        });
+        if (demPlan) {
+          inVerticalMove = true;
+          didProactiveAlt = true;
+          try {
+            if (demPlan.action === 'dem_climb') {
+              await actuator.ascend({ durationMs: demPlan.durationMs, reason: 'dem_feedforward' });
+            } else {
+              await actuator.descend({ durationMs: demPlan.durationMs, reason: 'dem_feedforward' });
+            }
+            altitudeCtrl.recordDemAction(demPlan.action, demPlan.durationMs, Date.now());
+            horizonCtrl.notifyVerticalMove(Date.now());
+            needFlowReset = visualAvoidance;
+            if (typeof o.onAltitudeAdjust === 'function') {
+              await o.onAltitudeAdjust({
+                ...demPlan,
+                holdMs: demPlan.durationMs,
+                estWorldZAfter: altitudeCtrl.estWorldZ,
+                waypointIndex: wpIdx,
+              });
+            }
+          } finally {
+            inVerticalMove = false;
+            lastPeriodicAt = Math.max(lastPeriodicAt, Date.now() - (periodicCfg ? periodicCfg.intervalSec * 500 : 0));
+          }
+        }
+      }
+    }
+
+    if (flightMode && !didProactiveAlt && !inVerticalMove) {
+      const vpPlan = altitudeCtrl.evaluateVisualPreClimb({
+        moving,
+        inVerticalMove,
+        stuckCount,
+        now,
+        lastRecoveryAt,
+      });
+      if (vpPlan) {
+        inVerticalMove = true;
+        try {
+          await actuator.ascend({ durationMs: vpPlan.durationMs, reason: 'visual_pre_climb' });
+          altitudeCtrl.recordVisualPreClimb(vpPlan.durationMs, Date.now());
+          horizonCtrl.notifyVerticalMove(Date.now());
+          needFlowReset = visualAvoidance;
+          if (typeof o.onAltitudeAdjust === 'function') {
+            await o.onAltitudeAdjust({
+              ...vpPlan,
+              holdMs: vpPlan.durationMs,
+              openCenter: lastProbe?.openness?.center ?? null,
+              openTop: lastProbe?.openness?.top ?? null,
+              estWorldZAfter: altitudeCtrl.estWorldZ,
+              waypointIndex: wpIdx,
+            });
+          }
+        } finally {
+          inVerticalMove = false;
+          lastPeriodicAt = Math.max(lastPeriodicAt, Date.now() - (periodicCfg ? periodicCfg.intervalSec * 500 : 0));
+        }
+      }
     }
 
     // Closed-Loop Terrain-Following Altitude Regulation (delegated to AltitudeController)
@@ -1045,6 +1291,20 @@ async function followRoute(sdk, rawPoints, opts = {}) {
     }
 
     const hasHeading = activeHeading !== null && Number.isFinite(activeHeading);
+
+    // GAP-114: Online EMA yaw-gain self-calibration from real steering response
+    if (autoCalibrateYaw && hasHeading && lastYawTurnCmd && (now - lastYawTurnCmd.atMs) <= 1200) {
+      const observedDeg = angleDiffDeg(lastYawTurnCmd.prevHeading, activeHeading);
+      const sameSign = (observedDeg > 0 && lastYawTurnCmd.dx > 0) || (observedDeg < 0 && lastYawTurnCmd.dx < 0);
+      if (sameSign && Math.abs(observedDeg) >= 4 && Math.abs(observedDeg) <= 130) {
+        const samplePpd = Math.max(1.5, Math.min(80, Math.abs(lastYawTurnCmd.dx) / Math.abs(observedDeg)));
+        const alpha = yawCalSamples === 0 ? 0.45 : 0.25;
+        pxPerDeg = Math.max(1.5, Math.min(80, pxPerDeg * (1 - alpha) + samplePpd * alpha));
+        yawCalSamples += 1;
+      }
+      lastYawTurnCmd = null;
+    }
+
     const deltaDeg = hasHeading ? angleDiffDeg(activeHeading, desiredAngle) : 0;
 
     if (hasHeading) {
@@ -1054,6 +1314,9 @@ async function followRoute(sdk, rawPoints, opts = {}) {
       const rawTurn = (deltaDeg * kp + deriv * kd) * pxPerDeg;
       const mouseDx = Math.max(-maxTurnStepPx, Math.min(maxTurnStepPx, Math.round(rawTurn)));
       if (Math.abs(mouseDx) >= 1) {
+        if (autoCalibrateYaw && Math.abs(mouseDx) >= 24) {
+          lastYawTurnCmd = { dx: mouseDx, prevHeading: activeHeading, atMs: now };
+        }
         const steerRes = await actuator.steerYaw(deltaDeg, {
           dxPx: mouseDx,
           durationSec: turnDurationSec,
@@ -1216,6 +1479,8 @@ async function followRoute(sdk, rawPoints, opts = {}) {
         aglIndex: altitudeCtrl.lastAglIndex,
         estimatedHeightM: altitudeCtrl.estimatedHeightM,
         cruiseHeightM: altitudeCtrl.cruiseHeightM,
+        estWorldZ: altitudeCtrl.estWorldZ,
+        groundZ: altitudeCtrl.groundZ,
         vmgEta: stuckDet.lastVmgEta,
         activeDetour: activeDetourTarget ? { x: activeDetourTarget.x, y: activeDetourTarget.y } : null,
         probe: lastProbe,
@@ -1227,9 +1492,26 @@ async function followRoute(sdk, rawPoints, opts = {}) {
     }
   }, { maxDurationSec, releaseKeysOnExit: true });
 
+  if (autoCalibrateYaw && yawCalSamples >= 2) {
+    const baseRef = cachedYawProfile ? cachedYawProfile.pxPerDeg : initialPxPerDeg;
+    if (!baseRef || Math.abs(pxPerDeg - baseRef) / Math.max(0.5, baseRef) >= 0.12) {
+      saveYawProfile(sdk, calibrationKey, {
+        pxPerDeg,
+        headingModel: cachedYawProfile?.headingModel || 'auto',
+        bodyLagTauMs: cachedYawProfile?.bodyLagTauMs || 130,
+        samples: (cachedYawProfile?.samples || 0) + yawCalSamples,
+        source: 'route_online',
+      });
+    }
+  }
+
   return {
-    ok: finishReason === 'arrived' || finishReason === 'stopped_by_tick',
+    ok: finishReason === 'arrived' || finishReason === 'stopped_by_tick' || interrupted,
+    interrupted,
+    interruptData,
     reason: loopRes.reason === 'timeout' ? 'timeout' : finishReason,
+    pxPerDeg: Math.round(pxPerDeg * 100) / 100,
+    yawCalSamples,
     waypointIndex: wpIdx,
     totalWaypoints: points.length,
     ticks: loopRes.ticks,
@@ -1239,6 +1521,11 @@ async function followRoute(sdk, rawPoints, opts = {}) {
     hopelessTakeovers,
     horizonCorrections: horizonCtrl.corrections,
     altitudeDescents: altitudeCtrl.descents,
+    demClimbs: altitudeCtrl.demClimbs,
+    demDescents: altitudeCtrl.demDescents,
+    visualPreClimbs: altitudeCtrl.visualPreClimbs,
+    estWorldZ: altitudeCtrl.estWorldZ,
+    groundZ: altitudeCtrl.groundZ,
     lastAglIndex: altitudeCtrl.lastAglIndex,
     periodicCount,
   };

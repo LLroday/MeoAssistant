@@ -86,13 +86,30 @@ internal static partial class Program
 
     private static Dictionary<string, object> ReadPixel(Dictionary<string, object> p)
     {
+        int id = GetInt(p, "captureId", 0);
+        lock (CaptureLock)
+        {
+            ImageData cached;
+            if (CaptureBgra.TryGetValue(id, out cached))
+            {
+                int cx = Math.Max(0, Math.Min(GetInt(p, "x", 0), cached.W - 1));
+                int cy = Math.Max(0, Math.Min(GetInt(p, "y", 0), cached.H - 1));
+                int ci = (cy * cached.W + cx) * 4;
+                int cb = cached.Bgra[ci], cg = cached.Bgra[ci + 1], cr = cached.Bgra[ci + 2];
+                return Ok("r", cr, "g", cg, "b", cb, "hex", string.Format("#{0:x2}{1:x2}{2:x2}", cr, cg, cb), "x", cx, "y", cy);
+            }
+        }
         Bitmap bmp = GetCapture(p);
-        var data = ToBgra(bmp);
-        int x = Math.Max(0, Math.Min(GetInt(p, "x", 0), data.W - 1));
-        int y = Math.Max(0, Math.Min(GetInt(p, "y", 0), data.H - 1));
-        int i = (y * data.W + x) * 4;
-        int b = data.Bgra[i], g = data.Bgra[i + 1], r = data.Bgra[i + 2];
-        return Ok("r", r, "g", g, "b", b, "hex", string.Format("#{0:x2}{1:x2}{2:x2}", r, g, b), "x", x, "y", y);
+        int x = Math.Max(0, Math.Min(GetInt(p, "x", 0), bmp.Width - 1));
+        int y = Math.Max(0, Math.Min(GetInt(p, "y", 0), bmp.Height - 1));
+        var bd = bmp.LockBits(new Rectangle(x, y, 1, 1), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int px = Marshal.ReadInt32(bd.Scan0);
+            int b = px & 0xFF, g = (px >> 8) & 0xFF, r = (px >> 16) & 0xFF;
+            return Ok("r", r, "g", g, "b", b, "hex", string.Format("#{0:x2}{1:x2}{2:x2}", r, g, b), "x", x, "y", y);
+        }
+        finally { bmp.UnlockBits(bd); }
     }
 
     private static Bitmap GetCapture(Dictionary<string, object> p)
@@ -371,31 +388,96 @@ internal static partial class Program
 
     /* ───────────────────────── Template matching ───────────────────────── */
 
+    private static void StoreTemplateCached(string cacheKey, Bitmap copy)
+    {
+        lock (TemplateLock)
+        {
+            Bitmap existing;
+            if (TemplateCache.TryGetValue(cacheKey, out existing))
+            {
+                try { existing.Dispose(); } catch { }
+                long oldB;
+                if (TemplateBytes.TryGetValue(cacheKey, out oldB))
+                {
+                    _totalTemplateBytes = Math.Max(0L, _totalTemplateBytes - oldB);
+                    TemplateBytes.Remove(cacheKey);
+                }
+            }
+            else
+            {
+                TemplateOrder.Enqueue(cacheKey);
+            }
+            long bytes = Math.Max(0L, (long)copy.Width * copy.Height * 4L);
+            TemplateCache[cacheKey] = copy;
+            TemplateBytes[cacheKey] = bytes;
+            _totalTemplateBytes += bytes;
+
+            while (TemplateOrder.Count > 0 && !TemplateCache.ContainsKey(TemplateOrder.Peek()))
+                TemplateOrder.Dequeue();
+
+            while (TemplateCache.Count > MaxTemplateCount || (TemplateCache.Count > 1 && _totalTemplateBytes > MaxTemplateBudgetBytes))
+            {
+                if (TemplateOrder.Count == 0) break;
+                string old = TemplateOrder.Dequeue();
+                if (old == cacheKey) continue;
+                Bitmap oldBmp;
+                if (TemplateCache.TryGetValue(old, out oldBmp))
+                {
+                    try { oldBmp.Dispose(); } catch { }
+                    TemplateCache.Remove(old);
+                }
+                long oldBytes;
+                if (TemplateBytes.TryGetValue(old, out oldBytes))
+                {
+                    _totalTemplateBytes = Math.Max(0L, _totalTemplateBytes - oldBytes);
+                    TemplateBytes.Remove(old);
+                }
+            }
+        }
+    }
+
+    private static int ClearTemplateCache()
+    {
+        lock (TemplateLock)
+        {
+            int count = TemplateCache.Count;
+            foreach (var kv in TemplateCache)
+            {
+                try { kv.Value.Dispose(); } catch { }
+            }
+            TemplateCache.Clear();
+            TemplateBytes.Clear();
+            TemplateOrder.Clear();
+            _totalTemplateBytes = 0;
+            return count;
+        }
+    }
+
     private static Bitmap GetTemplateForParams(Dictionary<string, object> p)
     {
         string key = GetString(p, "templateKey").Trim();
         string b64 = GetString(p, "image");
         if (string.IsNullOrEmpty(b64))
         {
-            if (key.Length > 0 && TemplateCache.ContainsKey(key)) return TemplateCache[key];
+            lock (TemplateLock)
+            {
+                if (key.Length > 0 && TemplateCache.ContainsKey(key)) return TemplateCache[key];
+            }
             if (key.Length > 0) throw new Exception("template_not_cached");
             throw new Exception("模板图片为空");
         }
         string cacheKey = key.Length > 0 ? key : b64;
-        if (TemplateCache.ContainsKey(cacheKey)) return TemplateCache[cacheKey];
+        lock (TemplateLock)
+        {
+            if (TemplateCache.ContainsKey(cacheKey)) return TemplateCache[cacheKey];
+        }
         byte[] bytes = Convert.FromBase64String(b64);
         using (var ms = new MemoryStream(bytes))
         using (var src = new Bitmap(ms))
         {
             var copy = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(copy)) g.DrawImage(src, 0, 0, src.Width, src.Height);
-            TemplateCache[cacheKey] = copy;
-            TemplateOrder.Enqueue(cacheKey);
-            while (TemplateOrder.Count > 64)
-            {
-                string old = TemplateOrder.Dequeue();
-                if (TemplateCache.ContainsKey(old)) { TemplateCache[old].Dispose(); TemplateCache.Remove(old); }
-            }
+            StoreTemplateCached(cacheKey, copy);
             return copy;
         }
     }
@@ -564,7 +646,11 @@ internal static partial class Program
     }
 
     private static readonly Dictionary<string, ImageData> SourceImageCache = new Dictionary<string, ImageData>();
+    private static readonly Dictionary<string, long> SourceImageBytes = new Dictionary<string, long>();
     private static readonly Queue<string> SourceImageOrder = new Queue<string>();
+    private static long _totalSourceImageBytes = 0;
+    private const int MaxSourceImageCount = 6;
+    private const long MaxSourceImageBudgetBytes = 128L * 1024L * 1024L;
 
     private static ImageData DecodeBitmapToImageData(Bitmap src)
     {
@@ -580,13 +666,45 @@ internal static partial class Program
     private static void CacheSourceImage(string key, ImageData data)
     {
         if (string.IsNullOrEmpty(key) || data == null) return;
-        if (!SourceImageCache.ContainsKey(key)) SourceImageOrder.Enqueue(key);
-        SourceImageCache[key] = data;
-        while (SourceImageOrder.Count > 16)
+        long oldBytes;
+        if (SourceImageBytes.TryGetValue(key, out oldBytes))
         {
-            string old = SourceImageOrder.Dequeue();
-            if (SourceImageCache.ContainsKey(old)) SourceImageCache.Remove(old);
+            _totalSourceImageBytes = Math.Max(0L, _totalSourceImageBytes - oldBytes);
+            SourceImageBytes.Remove(key);
         }
+        else
+        {
+            SourceImageOrder.Enqueue(key);
+        }
+        long bytes = data.Bgra != null ? data.Bgra.Length : 0L;
+        SourceImageCache[key] = data;
+        SourceImageBytes[key] = bytes;
+        _totalSourceImageBytes += bytes;
+        while (SourceImageOrder.Count > 0 && !SourceImageCache.ContainsKey(SourceImageOrder.Peek()))
+            SourceImageOrder.Dequeue();
+        while (SourceImageCache.Count > MaxSourceImageCount || (SourceImageCache.Count > 1 && _totalSourceImageBytes > MaxSourceImageBudgetBytes))
+        {
+            if (SourceImageOrder.Count == 0) break;
+            string old = SourceImageOrder.Dequeue();
+            if (old == key) continue;
+            SourceImageCache.Remove(old);
+            long b;
+            if (SourceImageBytes.TryGetValue(old, out b))
+            {
+                _totalSourceImageBytes = Math.Max(0L, _totalSourceImageBytes - b);
+                SourceImageBytes.Remove(old);
+            }
+        }
+    }
+
+    private static int ClearSourceImageCache()
+    {
+        int count = SourceImageCache.Count;
+        SourceImageCache.Clear();
+        SourceImageBytes.Clear();
+        SourceImageOrder.Clear();
+        _totalSourceImageBytes = 0;
+        return count;
     }
 
     private static Dictionary<string, object> RegisterImage(Dictionary<string, object> p)
@@ -672,23 +790,23 @@ internal static partial class Program
         string cacheKey = key.Length > 0 ? ("mask:" + key) : ("mask:" + b64);
         if (string.IsNullOrEmpty(b64))
         {
-            if (TemplateCache.ContainsKey(cacheKey)) return TemplateCache[cacheKey];
+            lock (TemplateLock)
+            {
+                if (TemplateCache.ContainsKey(cacheKey)) return TemplateCache[cacheKey];
+            }
             throw new Exception("mask_not_cached");
         }
-        if (TemplateCache.ContainsKey(cacheKey)) return TemplateCache[cacheKey];
+        lock (TemplateLock)
+        {
+            if (TemplateCache.ContainsKey(cacheKey)) return TemplateCache[cacheKey];
+        }
         byte[] bytes = Convert.FromBase64String(b64);
         using (var ms = new MemoryStream(bytes))
         using (var src = new Bitmap(ms))
         {
             var copy = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(copy)) g.DrawImage(src, 0, 0, src.Width, src.Height);
-            TemplateCache[cacheKey] = copy;
-            TemplateOrder.Enqueue(cacheKey);
-            while (TemplateOrder.Count > 64)
-            {
-                string old = TemplateOrder.Dequeue();
-                if (TemplateCache.ContainsKey(old)) { TemplateCache[old].Dispose(); TemplateCache.Remove(old); }
-            }
+            StoreTemplateCached(cacheKey, copy);
             return copy;
         }
     }

@@ -5,6 +5,7 @@ import {
   RefreshCw, FolderOpen, FileSpreadsheet,
 } from 'lucide-react';
 import { Select } from './Select.jsx';
+import PlanListField from './PlanListField.jsx';
 
 export function resolveInitialOptionValues(flow) {
   const out = {};
@@ -65,7 +66,7 @@ function PriorityListField({
   defaultValue,
   onChange,
   addPlaceholder = '输入名称后按回车添加…',
-  toggleLabelOn = '开启放种',
+  toggleLabelOn = '已启用',
   toggleLabelOff = '已跳过',
 }) {
   const items = normalizeArr(value, defaultValue);
@@ -113,6 +114,7 @@ function PriorityListField({
   };
 
   const handleDragStart = (e, idx) => {
+    e.stopPropagation();
     if (e.target && e.target.closest && e.target.closest('input, button, select, textarea')) {
       e.preventDefault();
       return;
@@ -124,6 +126,7 @@ function PriorityListField({
 
   const handleDragOver = (e, idx) => {
     e.preventDefault();
+    e.stopPropagation();
     if (dragIdx === null || dragIdx === idx) {
       if (overState !== null) setOverState(null);
       return;
@@ -137,6 +140,7 @@ function PriorityListField({
 
   const handleDrop = (e, idx) => {
     e.preventDefault();
+    e.stopPropagation();
     if (dragIdx !== null && dragIdx !== idx) {
       const pos = overState?.idx === idx ? overState.pos : 'before';
       onChange(reorderArray(items, dragIdx, idx, pos));
@@ -145,7 +149,8 @@ function PriorityListField({
     setOverState(null);
   };
 
-  const handleDragEnd = () => {
+  const handleDragEnd = (e) => {
+    e?.stopPropagation?.();
     setDragIdx(null);
     setOverState(null);
   };
@@ -357,6 +362,7 @@ function StrategyListField({
   };
 
   const handleDragStart = (e, idx) => {
+    e.stopPropagation();
     if (e.target && e.target.closest && e.target.closest('input, button, select, textarea')) {
       e.preventDefault();
       return;
@@ -368,6 +374,7 @@ function StrategyListField({
 
   const handleDragOver = (e, idx) => {
     e.preventDefault();
+    e.stopPropagation();
     if (dragIdx === null || dragIdx === idx) {
       if (overState !== null) setOverState(null);
       return;
@@ -381,6 +388,7 @@ function StrategyListField({
 
   const handleDrop = (e, idx) => {
     e.preventDefault();
+    e.stopPropagation();
     if (dragIdx !== null && dragIdx !== idx) {
       const pos = overState?.idx === idx ? overState.pos : 'before';
       onChange(reorderArray(items, dragIdx, idx, pos));
@@ -389,7 +397,8 @@ function StrategyListField({
     setOverState(null);
   };
 
-  const handleDragEnd = () => {
+  const handleDragEnd = (e) => {
+    e?.stopPropagation?.();
     setDragIdx(null);
     setOverState(null);
   };
@@ -528,6 +537,8 @@ export default function OptionForm({
   icon: TitleIcon = Sliders,
   variant = 'options',
   catalogBar = null,
+  projectId = '',
+  onOpenRouteStudio = null,
 }) {
   const formRef = useRef(null);
   const groups = useMemo(() => {
@@ -588,9 +599,21 @@ export default function OptionForm({
           value={cur}
           defaultValue={opt.default}
           onChange={(next) => setVal(opt.key, next)}
-          addPlaceholder={opt.placeholder || '输入自定义种子名称…'}
-          toggleLabelOn={opt.toggleLabelOn || '开启放种'}
+          addPlaceholder={opt.placeholder || '输入名称后按回车添加…'}
+          toggleLabelOn={opt.toggleLabelOn || '已启用'}
           toggleLabelOff={opt.toggleLabelOff || '已跳过'}
+        />
+      );
+    }
+    if (opt.type === 'plan_list') {
+      return (
+        <PlanListField
+          schema={opt}
+          value={cur}
+          defaultValue={opt.default}
+          onChange={(next) => setVal(opt.key, next)}
+          projectId={projectId}
+          onOpenRouteStudio={onOpenRouteStudio}
         />
       );
     }
@@ -624,13 +647,16 @@ export default function OptionForm({
     }
     if (opt.type === 'boolean') {
       return (
-        <label className="switch-inline">
-          <input
-            type="checkbox"
-            checked={Boolean(cur)}
-            onChange={(e) => setVal(opt.key, e.target.checked)}
-          />
-          <span>{cur ? '已开启' : '已关闭'}</span>
+        <label className="meo-switch-field" title={opt.help || ''}>
+          <span className="meo-switch">
+            <input
+              type="checkbox"
+              checked={Boolean(cur)}
+              onChange={(e) => setVal(opt.key, e.target.checked)}
+            />
+            <span className="meo-switch-track" />
+          </span>
+          <span className={`meo-switch-state ${cur ? 'on' : 'off'}`}>{cur ? '开启' : '关闭'}</span>
         </label>
       );
     }
@@ -672,7 +698,31 @@ export default function OptionForm({
           {showCatalogBar && <ApCatalogBar catalogBar={catalogBar} />}
           <div className="option-grid">
             {visible.map((opt) => {
-              const isWide = opt.fullWidth || opt.type === 'priority_list' || opt.type === 'strategy_list';
+              const isWide = opt.fullWidth || opt.type === 'priority_list' || opt.type === 'strategy_list' || opt.type === 'plan_list';
+              if (opt.type === 'boolean' && !isWide) {
+                const cur = values[opt.key] !== undefined ? values[opt.key] : opt.default;
+                return (
+                  <div
+                    key={opt.key}
+                    className={`option-item option-bool-card ${cur ? 'is-on' : ''}`}
+                    title={opt.help || ''}
+                    onClick={() => setVal(opt.key, !cur)}
+                  >
+                    <div className="option-bool-text">
+                      <span className="option-bool-title">{opt.label || opt.key}</span>
+                      {opt.help && <span className="option-help">{opt.help}</span>}
+                    </div>
+                    <label className="meo-switch" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(cur)}
+                        onChange={(e) => setVal(opt.key, e.target.checked)}
+                      />
+                      <span className="meo-switch-track" />
+                    </label>
+                  </div>
+                );
+              }
               return (
                 <div key={opt.key} className={`option-item ${isWide ? 'full-width' : ''}`} title={opt.help || ''}>
                   <label className="option-label">

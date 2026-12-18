@@ -7,7 +7,37 @@ function registerReviewRoutes(router) {
     const { supervisor } = ctx.services;
     const flowId = ctx.url.searchParams.get('flow_id') || '';
     const runId = ctx.url.searchParams.get('run_id') || '';
-    sendJson(ctx.res, 200, { reviews: supervisor.listReviews({ flow_id: flowId, run_id: runId }) });
+    const project = ctx.url.searchParams.get('project') || '';
+    const status = ctx.url.searchParams.get('status') || '';
+    sendJson(ctx.res, 200, { reviews: supervisor.listReviews({ flow_id: flowId, run_id: runId, project, status }) });
+  });
+
+  router.add('POST', '/api/reviews/cleanup', async (ctx) => {
+    const body = await ctx.body().catch(() => ({}));
+    const res = ctx.services.supervisor.cleanupReviews({ keepActive: body?.keep_active !== false });
+    sendJson(ctx.res, 200, res);
+  });
+
+  router.add('GET', /^\/api\/reviews\/([^/]+)\/diff$/, async (ctx, match) => {
+    const id = decodeURIComponent(match[1]);
+    const res = await ctx.services.supervisor.previewProposalDiff(id);
+    if (!res.ok) { sendError(ctx.res, 404, res.error || '审查记录不存在'); return; }
+    sendJson(ctx.res, 200, res);
+  });
+
+  router.add('POST', /^\/api\/reviews\/([^/]+)\/cancel$/, async (ctx, match) => {
+    const id = decodeURIComponent(match[1]);
+    const body = await ctx.body().catch(() => ({}));
+    const res = ctx.services.supervisor.cancelReview(id, body?.reason || '');
+    if (!res.ok) { sendError(ctx.res, 404, res.error || '审查记录不存在'); return; }
+    sendJson(ctx.res, 200, res);
+  });
+
+  router.add('DELETE', /^\/api\/reviews\/([^/]+)$/, async (ctx, match) => {
+    const id = decodeURIComponent(match[1]);
+    const res = ctx.services.supervisor.deleteReview(id);
+    if (!res.ok) { sendError(ctx.res, 404, res.error || '审查记录不存在'); return; }
+    sendJson(ctx.res, 200, res);
   });
 
   router.add('GET', /^\/api\/reviews\/([^/]+)$/, async (ctx, match) => {
@@ -56,6 +86,14 @@ function registerReviewRoutes(router) {
     sendJson(ctx.res, 200, res);
   });
 
+  router.add('POST', /^\/api\/reviews\/([^/]+)\/takeover$/, async (ctx, match) => {
+    const id = decodeURIComponent(match[1]);
+    const body = await ctx.body().catch(() => ({}));
+    const res = await ctx.services.supervisor.takeoverInBuiltinAgent(id, body || {});
+    if (!res.ok) { sendError(ctx.res, 400, res.error || '内置 Agent 接管失败'); return; }
+    sendJson(ctx.res, 200, res);
+  });
+
   router.add('GET', '/api/supervisor/config', async (ctx) => {
     sendJson(ctx.res, 200, { supervisor: ctx.services.configStore.getSupervisorConfig() });
   });
@@ -75,6 +113,12 @@ function registerReviewRoutes(router) {
     sendJson(ctx.res, 200, { ok: true, sessions: liveDebug ? liveDebug.listSessions({ flow_id: flowId, status, limit }) : [] });
   });
 
+  router.add('POST', '/api/live-debug/sessions/cleanup', async (ctx) => {
+    const body = await ctx.body().catch(() => ({}));
+    const res = ctx.services.liveDebug.cleanupSessions({ keepActive: body?.keep_active !== false });
+    sendJson(ctx.res, 200, res);
+  });
+
   router.add('GET', /^\/api\/live-debug\/sessions\/([^/]+)$/, async (ctx, match) => {
     const id = decodeURIComponent(match[1]);
     const s = ctx.services.liveDebug?.getSession(id);
@@ -90,6 +134,7 @@ function registerReviewRoutes(router) {
       review_mode: body.review_mode || 'full',
       spec_override: body.spec_override || null,
       execution_mode: body.execution_mode || '',
+      executor: body.executor || '',
       max_rounds: body.max_rounds,
       stall_seconds: body.stall_seconds,
       options: body.options || {},
@@ -101,6 +146,14 @@ function registerReviewRoutes(router) {
       auto_submit: body.auto_submit,
     });
     if (!res.ok) { sendError(ctx.res, 400, res.error || '启动实机调试会话失败'); return; }
+    sendJson(ctx.res, 200, res);
+  });
+
+  router.add('POST', /^\/api\/live-debug\/sessions\/([^/]+)\/takeover$/, async (ctx, match) => {
+    const id = decodeURIComponent(match[1]);
+    const body = await ctx.body().catch(() => ({}));
+    const res = await ctx.services.liveDebug.takeoverInBuiltinAgent(id, body || {});
+    if (!res.ok) { sendError(ctx.res, 400, res.error || '内置 Agent 接管失败'); return; }
     sendJson(ctx.res, 200, res);
   });
 
@@ -116,6 +169,13 @@ function registerReviewRoutes(router) {
     const body = await ctx.body().catch(() => ({}));
     const res = ctx.services.liveDebug.completeSession(id, body || {});
     if (!res.ok) { sendError(ctx.res, 404, res.error || '实机调试会话不存在'); return; }
+    sendJson(ctx.res, 200, res);
+  });
+
+  router.add('POST', /^\/api\/live-debug\/sessions\/([^/]+)\/rollback$/, async (ctx, match) => {
+    const id = decodeURIComponent(match[1]);
+    const res = await ctx.services.liveDebug.rollbackSession(id);
+    if (!res.ok) { sendError(ctx.res, 400, res.error || '回滚基线快照失败'); return; }
     sendJson(ctx.res, 200, res);
   });
 

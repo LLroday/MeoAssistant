@@ -22,6 +22,26 @@ namespace MeoVisionPro
             new Dictionary<string, (InferenceSession, string, string)>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, string[]> DictCache = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
 
+        public static int LoadedSessionCount
+        {
+            get { lock (LockObj) { return Sessions.Count; } }
+        }
+
+        public static int ClearSessions()
+        {
+            lock (LockObj)
+            {
+                int count = Sessions.Count;
+                foreach (var kv in Sessions)
+                {
+                    try { kv.Value.session?.Dispose(); } catch { }
+                }
+                Sessions.Clear();
+                DictCache.Clear();
+                return count;
+            }
+        }
+
         private sealed class ModelBundle
         {
             public string ModelDir;

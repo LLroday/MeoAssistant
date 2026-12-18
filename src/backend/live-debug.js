@@ -6,6 +6,7 @@ const { nowIso, newId } = require('../shared/util');
 const { normalizeFlowSpec, hasFlowSpec } = require('../shared/flow');
 
 const MAX_SESSIONS = 100;
+const DEFAULT_STALE_ACTIVE_MS = 2 * 60 * 60 * 1000; // 2 hours idle without running flow/agent => auto-reap zombie active sessions
 const VALID_REVIEW_MODES = new Set(['full', 'unblock', 'speed']);
 const REVIEW_MODE_DEFAULT_GOAL = {
   full: '围绕需求契约（目标/红线/验收标准）与实机运行表现，进行四维全面审查与修复：策略对齐、实机跑通、性能提速剖析、健壮性加固，直到验收通过。',
@@ -149,13 +150,95 @@ function computePerfComparison(baseline, finalPerf, custom = null) {
  * - Takes an automatic baseline flow snapshot before debugging starts for 1-click rollback
  * - Broadcasts live timeline updates to UI over WebSocket
  */
-function createLiveDebugManager({ dataDir, storage, runner, agentBridge = null, broadcast = null }) {
+function createLiveDebugManager({
+  dataDir,
+  storage,
+  runner,
+  agentBridge = null,
+  uiGraphStore = null,
+  configStore = null,
+  getAssistantController = null,
+  staleActiveMs = DEFAULT_STALE_ACTIVE_MS,
+  broadcast = null,
+}) {
   const SESSIONS_DIR = path.join(path.resolve(dataDir), 'debug-sessions');
   fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+  const STALE_ACTIVE_MS = Math.max(1000, Number(staleActiveMs) || DEFAULT_STALE_ACTIVE_MS);
 
   function sessionPath(id) {
     return path.join(SESSIONS_DIR, `${cleanId(id)}.json`);
   }
+
+  function isSessionActuallyRunning(session) {
+    if (!session || session.status !== 'active') return false;
+    if (session.last_run_id && runner && typeof runner.getRun === 'function') {
+      try {
+        const r = runner.getRun(session.last_run_id);
+        if (r && ['running', 'paused'].includes(String(r.status || '').toLowerCase())) {
+          return true;
+        }
+      } catch { /* ignore */ }
+    }
+    if (session.agent_session_id && typeof getAssistantController === 'function') {
+      try {
+        const assistant = getAssistantController();
+        const snap = assistant?.getSessionSnapshot?.(session.agent_session_id);
+        if (snap && (snap.running || snap.pending_approval || snap.pending_question)) {
+          return true;
+        }
+      } catch { /* ignore */ }
+    }
+    return false;
+  }
+
+  function writeSessionFileQuiet(next) {
+    fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+    const fp = sessionPath(next.id);
+    const tmp = `${fp}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmp, fp);
+  }
+
+  function reapIfStale(session) {
+    if (!session || session.status !== 'active') return { session, reaped: false };
+    const refTs = Date.parse(session.updated_at || session.created_at || '');
+    if (!Number.isFinite(refTs)) return { session, reaped: false };
+    const ageMs = Date.now() - refTs;
+    if (ageMs < STALE_ACTIVE_MS) return { session, reaped: false };
+    if (isSessionActuallyRunning(session)) return { session, reaped: false };
+    const endedAt = nowIso();
+    const hours = Math.max(1, Math.round((STALE_ACTIVE_MS / (60 * 60 * 1000)) * 10) / 10);
+    const next = {
+      ...session,
+      status: 'stopped',
+      stale_reaped: true,
+      finished_at: session.finished_at || endedAt,
+      updated_at: endedAt,
+      final_summary: session.final_summary || `超过 ${hours} 小时未收到 Agent 回报且无运行中任务，已自动结束僵尸会话`,
+    };
+    try { writeSessionFileQuiet(next); } catch { /* ignore */ }
+    return { session: next, reaped: true };
+  }
+
+  function reapStaleSessions({ silent = false } = {}) {
+    fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+    let reaped = 0;
+    for (const f of fs.readdirSync(SESSIONS_DIR)) {
+      if (!f.endsWith('.json')) continue;
+      try {
+        const s = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), 'utf8'));
+        const res = reapIfStale(s);
+        if (res.reaped) reaped += 1;
+      } catch { /* ignore */ }
+    }
+    if (reaped > 0 && !silent) {
+      broadcast?.({ type: 'live_debug_updated', reaped });
+    }
+    return reaped;
+  }
+
+  // Auto-reap stale active zombie sessions on manager startup
+  reapStaleSessions({ silent: true });
 
   function pruneSessions() {
     try {
@@ -172,12 +255,8 @@ function createLiveDebugManager({ dataDir, storage, runner, agentBridge = null, 
   }
 
   function saveSession(session) {
-    fs.mkdirSync(SESSIONS_DIR, { recursive: true });
     const next = { ...session, updated_at: nowIso() };
-    const fp = sessionPath(next.id);
-    const tmp = `${fp}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
-    fs.renameSync(tmp, fp);
+    writeSessionFileQuiet(next);
     pruneSessions();
     broadcast?.({ type: 'live_debug_updated', session: next });
     return next;
@@ -189,7 +268,8 @@ function createLiveDebugManager({ dataDir, storage, runner, agentBridge = null, 
     const fp = sessionPath(clean);
     if (!fs.existsSync(fp)) return null;
     try {
-      return JSON.parse(fs.readFileSync(fp, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      return reapIfStale(parsed).session;
     } catch {
       return null;
     }
@@ -201,7 +281,8 @@ function createLiveDebugManager({ dataDir, storage, runner, agentBridge = null, 
     for (const f of fs.readdirSync(SESSIONS_DIR)) {
       if (!f.endsWith('.json')) continue;
       try {
-        const s = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), 'utf8'));
+        const raw = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), 'utf8'));
+        const s = reapIfStale(raw).session;
         if (flow_id && s.flow_id !== flow_id) continue;
         if (status && s.status !== status) continue;
         items.push(s);
@@ -211,12 +292,113 @@ function createLiveDebugManager({ dataDir, storage, runner, agentBridge = null, 
     return items.slice(0, Math.max(1, Math.min(100, Number(limit) || 30)));
   }
 
+  function buildBuiltinDebugPrompt(session, flow) {
+    const modeLabel = session.review_mode === 'unblock'
+      ? '极速修通'
+      : (session.review_mode === 'speed' ? '性能提速' : '全面四维实机验收');
+    const sp = session.spec_snapshot || {};
+    const lines = [
+      `请作为实机盯屏自愈 Agent，执行「${modeLabel}」会话 \`${session.id}\`（目标任务流：\`${session.flow_id}\`「${session.flow_name || flow?.name || session.flow_id}」，模式：${session.flow_mode === 'script' ? 'MeoScript 脚本流' : '蓝图流'}）。`,
+      `- **核心目标**：${session.goal || REVIEW_MODE_DEFAULT_GOAL[session.review_mode || 'full']}`,
+      `- **运行配置**：执行环境 \`${session.execution_mode || 'local'}\` · 预算最多 \`${session.max_rounds || 5}\` 轮 · 卡死判定 \`${session.stall_seconds || 20}s\`（已自动留存调试前基线快照 \`${session.baseline_snapshot_ts || '自动'}\` 供一键回滚）`,
+    ];
+    if (sp.user_goal) lines.push(`- **需求契约目标**：${sp.user_goal}`);
+    if (Array.isArray(sp.non_negotiables) && sp.non_negotiables.length) {
+      lines.push(`- **绝对红线（严禁违反）**：${sp.non_negotiables.join('；')}`);
+    }
+    if (Array.isArray(sp.acceptance_criteria) && sp.acceptance_criteria.length) {
+      lines.push(`- **验收清单**：${sp.acceptance_criteria.map((c, i) => `${i + 1}) ${c}`).join('；')}`);
+    }
+    if (sp.target_cycle_sec > 0) {
+      lines.push(`- **性能目标**：单轮期望耗时 <= ${sp.target_cycle_sec}s`);
+    }
+    if (session.engine_readiness && session.engine_readiness.status !== 'full_power') {
+      lines.push(`- **⚠️ 引擎降级告警**：${JSON.stringify(session.engine_readiness.degradations || session.engine_readiness.status)}（先核查满血状态，避免把引擎降级误判为脚本 bug）`);
+    }
+    lines.push(
+      '',
+      '请严格按实机闭环节奏执行：',
+      '1. 先调用 `load_tool_group({ groups: ["live_run", "explore_vision"] })` 载入实机运行与离线视觉探针工具；读取任务流（`read_flow_script` / `get_flow`）与项目知识库（`search_project_knowledge`），核查代码与目标窗口状态。',
+      `2. 调用 \`run_flow\` 启动实机运行，并使用 \`watch_run(include_screenshot=true, stall_seconds=${session.stall_seconds || 20})\` 盯屏观察真实画面与日志——若画面跑偏或卡死超过 15~20s 立即 \`stop_run\` 止损，严禁盲等文本日志。`,
+      '3. 定位根因后，优先用 `patch_flow_script`（或 `apply_ops`）做精准外科修复，并过 `validate_flow`（0 errors）；每轮修复/复测后调用 `record_debug_round(session_id="' + session.id + '", ...)` 落盘时间线。',
+      '4. 验收通过或达到轮次上限后，务必调用 `complete_live_debug(session_id="' + session.id + '", status=..., summary=..., final_run_id=..., dimension_results=...)` 正式结案（避免会话长期停留在进行中）。',
+    );
+    return lines.join('\n');
+  }
+
+  async function takeoverInBuiltinAgent(sessionId, {
+    mode = 'act',
+    auto_run = false,
+    force_new = false,
+    approval_policy = '',
+  } = {}) {
+    const session = getSession(sessionId);
+    if (!session) return { ok: false, error: `实机调试会话不存在: ${sessionId}` };
+    const assistant = typeof getAssistantController === 'function' ? getAssistantController() : null;
+    if (!assistant || !assistant.sessionStore) {
+      return { ok: false, error: '内置 Agent 服务未初始化' };
+    }
+
+    const effMode = ['plan', 'act', 'goal'].includes(mode) ? mode : 'act';
+    const flow = await storage.loadFlow(session.flow_id).catch(() => null);
+    const takeoverPrompt = buildBuiltinDebugPrompt(session, flow);
+
+    let agentSession = (!force_new && session.agent_session_id)
+      ? assistant.sessionStore.getSessionMeta(session.agent_session_id)
+      : null;
+
+    if (!agentSession) {
+      const cfg = configStore?.loadConfig ? configStore.loadConfig() : {};
+      const assistantCfg = cfg.assistant || {};
+      const modePrefix = session.review_mode === 'unblock'
+        ? '极速修通'
+        : (session.review_mode === 'speed' ? '性能提速' : '实机自愈');
+      agentSession = assistant.sessionStore.createSession({
+        title: `${modePrefix} · ${session.flow_name || session.flow_id}`.slice(0, 36),
+        project_id: session.project || 'global',
+        flow_id: session.flow_id || '',
+        mode: effMode,
+        approval_policy: approval_policy || assistantCfg.approval_policy || 'auto_read_confirm_exec',
+        provider_id: assistantCfg.provider_id || '',
+        model_id: assistantCfg.model_id || '',
+      });
+    }
+
+    session.executor = 'builtin_agent';
+    session.agent_session_id = agentSession.id;
+    session.prompt = takeoverPrompt;
+    session.dispatch_message = `已关联内置 Agent 自愈会话（${agentSession.id}）`;
+    const saved = saveSession(session);
+
+    let bgStart = null;
+    if (auto_run && typeof assistant.startBackgroundTurn === 'function') {
+      bgStart = await assistant.startBackgroundTurn({
+        sessionId: agentSession.id,
+        userMessage: takeoverPrompt,
+        flowId: session.flow_id || '',
+        projectId: session.project || 'global',
+        mode: effMode,
+        approvalPolicy: approval_policy || '',
+      });
+    }
+
+    return {
+      ok: true,
+      session: saved,
+      agent_session: agentSession,
+      takeover_prompt: takeoverPrompt,
+      started: Boolean(auto_run),
+      ...(bgStart ? { run: bgStart } : {}),
+    };
+  }
+
   async function startSession({
     flow_id,
     goal = '',
     review_mode = 'full',
     spec_override = null,
     execution_mode = '',
+    executor = 'external_agent', // 'builtin_agent' | 'external_agent'
     max_rounds = 5,
     stall_seconds = 20,
     options = {},
@@ -245,20 +427,52 @@ function createLiveDebugManager({ dataDir, storage, runner, agentBridge = null, 
       ? normalizeFlowSpec({ ...baseSpec, ...spec_override })
       : baseSpec;
 
-    // Save a clean pre-debug snapshot so the user can always roll back
+    // Save a clean pre-debug snapshot so the user can always roll back in 1 click
+    let baselineSnapshotTs = '';
     try {
       await storage.saveFlow(flow, { snapshot: true, source: 'live_debug', reason: '实机盯屏调试前基线快照' });
+      const hist = await storage.listHistory(flow.id);
+      baselineSnapshotTs = hist?.[0]?.ts || '';
     } catch { /* ignore */ }
+
+    let engineReadiness = null;
+    if (runner && typeof runner.healthInfo === 'function') {
+      try {
+        const h = await runner.healthInfo();
+        if (h?.readiness) {
+          engineReadiness = {
+            status: h.readiness.status,
+            ocr_effective_backend: h.readiness.ocr_effective_backend,
+            vision_effective_backend: h.readiness.vision_effective_backend,
+            degradations: h.readiness.degradations || [],
+          };
+        }
+      } catch { /* ignore */ }
+    }
+    const uiGraphs = uiGraphStore && typeof uiGraphStore.list === 'function'
+      ? (() => { try { return uiGraphStore.list({ project: flow.project || 'global' }); } catch { return []; } })()
+      : [];
+
+    const effExecutor = String(executor || '').trim().toLowerCase() === 'builtin_agent'
+      ? 'builtin_agent'
+      : 'external_agent';
 
     const session = saveSession({
       id: newId('dbg_'),
       flow_id: flow.id,
       flow_name: flow.name,
+      flow_mode: flow.mode === 'script' ? 'script' : 'blueprint',
       project: flow.project || 'global',
       review_mode: effReviewMode, // 'full' | 'unblock' | 'speed'
+      executor: effExecutor, // 'builtin_agent' | 'external_agent'
+      agent_session_id: '',
       goal: String(goal || REVIEW_MODE_DEFAULT_GOAL[effReviewMode]).trim(),
       spec_snapshot: mergedSpec,
       spec_missing: !hasFlowSpec(mergedSpec),
+      baseline_snapshot_ts: baselineSnapshotTs,
+      rolled_back_at: null,
+      engine_readiness: engineReadiness,
+      ui_graph_count: uiGraphs.length,
       execution_mode: effMode,
       max_rounds: Math.max(1, Math.min(15, Number(max_rounds) || 5)),
       stall_seconds: Math.max(5, Math.min(300, Number(stall_seconds) || 20)),
@@ -282,6 +496,23 @@ function createLiveDebugManager({ dataDir, storage, runner, agentBridge = null, 
       finished_at: null,
     });
 
+    if (effExecutor === 'builtin_agent') {
+      const tk = await takeoverInBuiltinAgent(session.id, { mode: 'act', auto_run: false });
+      if (!tk.ok) {
+        session.status = 'failed';
+        session.finished_at = nowIso();
+        session.final_summary = tk.error || '内置 Agent 启动失败';
+        saveSession(session);
+        return { ok: false, error: tk.error || '内置 Agent 启动失败', session: getSession(session.id) || session };
+      }
+      return {
+        ok: true,
+        session: tk.session,
+        agent_session: tk.agent_session,
+        takeover_prompt: tk.takeover_prompt,
+      };
+    }
+
     if (auto_dispatch && agentBridge) {
       const modeTitlePrefix = effReviewMode === 'unblock'
         ? '极速修通'
@@ -293,6 +524,8 @@ function createLiveDebugManager({ dataDir, storage, runner, agentBridge = null, 
         flow_id: flow.id,
         goal: session.goal,
         debug_session: session,
+        engine_readiness: engineReadiness,
+        ui_graphs: uiGraphs,
       });
       session.handoff_id = task.id;
       session.prompt = task.prompt || '';
@@ -434,12 +667,49 @@ function createLiveDebugManager({ dataDir, storage, runner, agentBridge = null, 
     });
   }
 
+  async function rollbackSession(sessionId) {
+    const session = getSession(sessionId);
+    if (!session) return { ok: false, error: `实机调试会话不存在: ${sessionId}` };
+    if (!session.baseline_snapshot_ts) {
+      return { ok: false, error: '该会话未记录调试前基线快照时间戳（可在编辑器「历史版本」手动恢复）' };
+    }
+    const restored = await storage.restoreHistory(session.flow_id, session.baseline_snapshot_ts);
+    if (!restored) {
+      return { ok: false, error: `基线快照不存在或已被轮转清理: ${session.baseline_snapshot_ts}` };
+    }
+    session.rolled_back_at = nowIso();
+    const saved = saveSession(session);
+    broadcast?.({ type: 'flow_updated', flow_id: restored.id, source: 'restore' });
+    broadcast?.({ type: 'library_updated', source: 'restore' });
+    return { ok: true, session: saved, flow_id: restored.id, snapshot_ts: session.baseline_snapshot_ts };
+  }
+
   function deleteSession(sessionId) {
     const fp = sessionPath(sessionId);
     if (!fs.existsSync(fp)) return false;
     try { fs.unlinkSync(fp); } catch { return false; }
     broadcast?.({ type: 'live_debug_updated', session_id: sessionId, deleted: true });
     return true;
+  }
+
+  function cleanupSessions({ keepActive = true } = {}) {
+    reapStaleSessions({ silent: true });
+    fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+    let deleted = 0;
+    for (const f of fs.readdirSync(SESSIONS_DIR)) {
+      if (!f.endsWith('.json')) continue;
+      const fp = path.join(SESSIONS_DIR, f);
+      try {
+        const s = JSON.parse(fs.readFileSync(fp, 'utf8'));
+        if (keepActive && s.status === 'active') continue;
+        fs.unlinkSync(fp);
+        deleted += 1;
+      } catch { /* ignore */ }
+    }
+    if (deleted > 0) {
+      broadcast?.({ type: 'live_debug_updated', cleaned: deleted });
+    }
+    return { ok: true, deleted };
   }
 
   return {
@@ -449,7 +719,11 @@ function createLiveDebugManager({ dataDir, storage, runner, agentBridge = null, 
     recordRound,
     completeSession,
     stopSession,
+    rollbackSession,
     deleteSession,
+    cleanupSessions,
+    reapStaleSessions,
+    takeoverInBuiltinAgent,
     shutdown: () => {},
   };
 }

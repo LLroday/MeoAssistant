@@ -117,11 +117,14 @@ test('AutoTaskManager CRUD, parent cycle guard, and .meoauto.json export/import'
     assert.equal(exported.format, FORMAT_SINGLE);
     assert.equal(exported.version, SCHEMA_VERSION);
     assert.equal(exported.task.name, '每日主队列');
+    assert.equal(exported.child_tasks.length, 1);
 
     const imported = mgr.importTask(exported);
     assert.notEqual(imported.id, parent.id);
     assert.equal(imported.name, '每日主队列');
-    assert.equal(mgr.list().length, 4);
+    assert.equal(mgr.list().length, 5);
+    const importedChild = mgr.list().find((t) => t.parent_id === imported.id);
+    assert.ok(importedChild && importedChild.name === '子巡检');
 
     assert.equal(mgr.remove(parent.id), true);
     assert.equal(mgr.get(child.id).parent_id, '');

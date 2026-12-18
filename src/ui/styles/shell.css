@@ -25,7 +25,7 @@
 .tb-preview-btn.active {
   background: var(--accent-2); color: #fff; border-color: var(--accent-2);
 }
-@media (max-width: 1360px) {
+@media (max-width: 1180px) {
   .tb-btn-label { display: none; }
   .tb-tool-btn { padding: 0 7px !important; }
   .brand-ver { display: none; }
@@ -41,6 +41,11 @@
   width: 26px; height: 26px; border-radius: 7px;
   background: var(--accent-grad); color: #fff; font-weight: 800; font-size: 14px;
   display: flex; align-items: center; justify-content: center;
+}
+.brand-mark-img {
+  width: 28px; height: 28px; border-radius: 7px;
+  object-fit: contain; display: block; flex-shrink: 0;
+  filter: drop-shadow(0 1px 3px rgba(14, 165, 233, 0.25));
 }
 .brand-text { display: flex; align-items: baseline; gap: 5px; }
 .brand-name { font-weight: 700; font-size: 14px; letter-spacing: 0.2px; }
@@ -93,21 +98,39 @@
 
 /* ActivityBar */
 .activity-bar {
-  width: 54px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border);
+  width: 66px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border);
   display: flex; flex-direction: column; justify-content: space-between; padding: 8px 4px;
 }
-.ab-top, .ab-bottom { display: flex; flex-direction: column; gap: 6px; align-items: center; }
-.ab-btn {
-  position: relative; width: 44px; padding: 7px 2px; border-radius: 8px;
-  border: 1px solid transparent; background: transparent; color: var(--muted);
-  display: flex; flex-direction: column; align-items: center; gap: 3px;
-  cursor: pointer; transition: all 150ms ease;
+.ab-top {
+  display: flex; flex-direction: column; gap: 5px; align-items: center;
+  flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; padding: 2px 0;
 }
+.ab-top::-webkit-scrollbar { display: none; }
+.ab-bottom { display: flex; flex-direction: column; gap: 4px; align-items: center; flex-shrink: 0; padding-top: 4px; }
+.ab-btn {
+  position: relative; width: 58px; min-height: 48px; padding: 6px 2px; border-radius: 8px;
+  border: 1px solid transparent; background: transparent; color: var(--muted);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  cursor: pointer; transition: background 150ms ease, color 150ms ease, border-color 150ms ease, opacity 120ms ease;
+  user-select: none; flex-shrink: 0;
+}
+.ab-btn.ab-btn-compact { min-height: 34px; padding: 6px 2px; }
 .ab-btn:hover { background: var(--panel-2); color: var(--text); }
 .ab-btn.active { background: rgba(124, 92, 255, 0.16); color: var(--accent); border-color: rgba(124, 92, 255, 0.3); }
-.ab-label { font-size: 10px; line-height: 1; }
+.ab-btn.dragging { opacity: 0.42; cursor: grabbing; }
+.ab-btn.drop-before::before,
+.ab-btn.drop-after::after {
+  content: ''; position: absolute; left: 4px; right: 4px; height: 2px; border-radius: 2px;
+  background: var(--accent); box-shadow: 0 0 6px rgba(124, 92, 255, 0.55); pointer-events: none;
+}
+.ab-btn.drop-before::before { top: -4px; }
+.ab-btn.drop-after::after { bottom: -4px; }
+.ab-label {
+  font-size: 10.5px; line-height: 1.15; white-space: nowrap; text-align: center;
+  letter-spacing: -0.2px;
+}
 .ab-badge {
-  position: absolute; top: 3px; right: 4px; min-width: 15px; height: 15px; padding: 0 4px;
+  position: absolute; top: 3px; right: 6px; min-width: 15px; height: 15px; padding: 0 4px;
   border-radius: 99px; background: var(--danger); color: #fff; font-size: 10px; font-weight: 700;
   display: flex; align-items: center; justify-content: center;
 }
@@ -164,14 +187,15 @@
   padding: 5px 6px; border-radius: 6px; cursor: pointer; font-size: 12px;
   transition: background 120ms;
 }
-.tree-flow:hover { background: var(--panel-2); }
+.tree-flow:hover { background: var(--panel-2); padding-right: 26px; }
 .tree-flow.active { background: rgba(124, 92, 255, 0.18); color: var(--text); font-weight: 500; }
-.tree-flow-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-flow-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-more {
-  background: none; border: none; color: var(--muted); cursor: pointer;
-  padding: 2px; border-radius: 4px; opacity: 0; display: inline-flex;
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  background: var(--panel-2); border: none; color: var(--muted); cursor: pointer;
+  padding: 2px 3px; border-radius: 4px; opacity: 0; pointer-events: none; display: inline-flex;
 }
-.tree-flow:hover .tree-more { opacity: 1; }
+.tree-flow:hover .tree-more { opacity: 1; pointer-events: auto; }
 .tree-more:hover { background: var(--panel-3); color: var(--text); }
 .tree-menu {
   position: absolute; right: 4px; top: 28px; z-index: 40; min-width: 148px;

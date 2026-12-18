@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Linq;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -46,6 +48,18 @@ namespace MeoVisionPro
                 return Gray;
             }
 
+            public long EstimatedBytes
+            {
+                get
+                {
+                    long total = 0;
+                    if (Bgr != null && !Bgr.IsDisposed) total += Bgr.Total() * Bgr.ElemSize();
+                    if (Gray != null && !Gray.IsDisposed) total += Gray.Total() * Gray.ElemSize();
+                    if (Gradient != null && !Gradient.IsDisposed) total += Gradient.Total() * Gradient.ElemSize();
+                    return total;
+                }
+            }
+
             public void Dispose()
             {
                 Gradient?.Dispose();
@@ -54,10 +68,20 @@ namespace MeoVisionPro
             }
         }
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
+        private const int MaxSourceCount = 8;
+        private const long MaxSourceBudgetBytes = 192L * 1024L * 1024L;
+        private const int MaxTemplateCount = 64;
+        private const long MaxTemplateBudgetBytes = 64L * 1024L * 1024L;
+
         private static readonly Dictionary<string, CachedImage> SourceCache = new Dictionary<string, CachedImage>();
         private static readonly Queue<string> SourceOrder = new Queue<string>();
         private static readonly Dictionary<string, Mat> TemplateCache = new Dictionary<string, Mat>();
+        private static readonly Dictionary<string, long> TemplateBytes = new Dictionary<string, long>();
         private static readonly Queue<string> TemplateOrder = new Queue<string>();
+        private static long _totalTemplateBytes = 0;
         private static readonly Dictionary<string, InferenceSession> OnnxCache = new Dictionary<string, InferenceSession>();
         private static readonly Queue<string> OnnxOrder = new Queue<string>();
         private static readonly Dictionary<string, Mat> PrevFlowGray = new Dictionary<string, Mat>();
@@ -66,6 +90,8 @@ namespace MeoVisionPro
         private static readonly Queue<string> PrevHeightOrder = new Queue<string>();
         private static readonly Dictionary<string, Mat> PrevVertGray = new Dictionary<string, Mat>();
         private static readonly Queue<string> PrevVertOrder = new Queue<string>();
+        private static readonly object ShmReadLock = new object();
+        private static byte[] _shmReuseBuf = null;
 
         private static readonly JsonSerializerOptions JsonOpts = new JsonSerializerOptions
         {
@@ -124,7 +150,7 @@ namespace MeoVisionPro
                         { "onnx_directml_compiled", true },
                         { "onnx_provider_preference", GetOnnxEpPreference() },
                         { "active_onnx_providers", GetActiveOnnxProvidersSnapshot() },
-                        { "capabilities", new[] { "register_image", "match_template", "hsv_blob_analyze", "feature_match", "detect_onnx", "ocr_onnx", "ocr_onnx_status", "build_pyramid", "forward_probe", "estimate_ground_height", "vertical_motion_probe", "shm_frame", "shm_ocr", "directml_gpu" } },
+                        { "capabilities", new[] { "register_image", "match_template", "hsv_blob_analyze", "feature_match", "detect_onnx", "ocr_onnx", "ocr_onnx_status", "build_pyramid", "forward_probe", "estimate_ground_height", "vertical_motion_probe", "shm_frame", "shm_ocr", "directml_gpu", "trim_memory", "memory_stats" } },
                     };
                 case "register_image": return RegisterImage(p);
                 case "match_template": return MatchTemplate(p);
@@ -139,6 +165,8 @@ namespace MeoVisionPro
                 case "forward_probe_reset": return ForwardProbeReset(p);
                 case "estimate_ground_height": return EstimateGroundHeight(p);
                 case "vertical_motion_probe": return VerticalMotionProbe(p);
+                case "trim_memory": return TrimMemory(p);
+                case "memory_stats": return MemoryStats();
                 case "shutdown":
                     Environment.Exit(0);
                     return null;
@@ -148,6 +176,147 @@ namespace MeoVisionPro
         }
 
         /* ───────────────────── JSON Helpers ───────────────────── */
+
+        private static int ClearMatMap(Dictionary<string, Mat> map, Queue<string> order)
+        {
+            int count = map.Count;
+            foreach (var kv in map)
+            {
+                try { kv.Value?.Dispose(); } catch { }
+            }
+            map.Clear();
+            order.Clear();
+            return count;
+        }
+
+        private static object MemoryStats()
+        {
+            long managedBytes = GC.GetTotalMemory(false);
+            long privateBytes = 0;
+            long workingSetBytes = 0;
+            try
+            {
+                using var proc = Process.GetCurrentProcess();
+                proc.Refresh();
+                privateBytes = proc.PrivateMemorySize64;
+                workingSetBytes = proc.WorkingSet64;
+            }
+            catch { }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "managedBytes", managedBytes },
+                { "privateBytes", privateBytes },
+                { "workingSetBytes", workingSetBytes },
+                { "sourceCount", SourceCache.Count },
+                { "sourceBytes", EstimateSourceCacheBytes() },
+                { "templateCount", TemplateCache.Count },
+                { "templateBytes", _totalTemplateBytes },
+                { "onnxDetSessions", OnnxCache.Count },
+                { "onnxOcrSessions", OnnxOcrEngine.LoadedSessionCount },
+                { "probeFrameCount", PrevFlowGray.Count + PrevHeightGray.Count + PrevVertGray.Count },
+                { "shmBufBytes", _shmReuseBuf?.Length ?? 0 },
+            };
+        }
+
+        private static object TrimMemory(JsonElement p)
+        {
+            bool clearCaches = GetBool(p, "clearCaches", false);
+            bool unloadModels = GetBool(p, "unloadModels", false);
+            bool compactLoh = GetBool(p, "compactLoh", true);
+            bool trimWorkingSet = GetBool(p, "trimWorkingSet", true);
+
+            long beforeManaged = GC.GetTotalMemory(false);
+            long beforePrivate = 0;
+            long beforeWs = 0;
+            try
+            {
+                using var proc = Process.GetCurrentProcess();
+                proc.Refresh();
+                beforePrivate = proc.PrivateMemorySize64;
+                beforeWs = proc.WorkingSet64;
+            }
+            catch { }
+
+            int clearedProbes = 0;
+            clearedProbes += ClearMatMap(PrevFlowGray, PrevFlowOrder);
+            clearedProbes += ClearMatMap(PrevHeightGray, PrevHeightOrder);
+            clearedProbes += ClearMatMap(PrevVertGray, PrevVertOrder);
+
+            lock (ShmReadLock) { _shmReuseBuf = null; }
+
+            int clearedSources = 0;
+            int clearedTemplates = 0;
+            if (clearCaches)
+            {
+                clearedSources = SourceCache.Count;
+                foreach (var kv in SourceCache) { try { kv.Value.Dispose(); } catch { } }
+                SourceCache.Clear();
+                SourceOrder.Clear();
+
+                clearedTemplates = ClearMatMap(TemplateCache, TemplateOrder);
+                TemplateBytes.Clear();
+                _totalTemplateBytes = 0;
+            }
+
+            int clearedModels = 0;
+            if (unloadModels)
+            {
+                clearedModels += OnnxCache.Count;
+                foreach (var kv in OnnxCache) { try { kv.Value?.Dispose(); } catch { } }
+                OnnxCache.Clear();
+                OnnxOrder.Clear();
+                clearedModels += OnnxOcrEngine.ClearSessions();
+                lock (OnnxProviderLock) { ActiveOnnxProviders.Clear(); }
+            }
+
+            if (compactLoh)
+            {
+                try { GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce; } catch { }
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                GC.WaitForPendingFinalizers();
+                try { GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce; } catch { }
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+            }
+
+            if (trimWorkingSet)
+            {
+                try
+                {
+                    using var proc = Process.GetCurrentProcess();
+                    SetProcessWorkingSetSize(proc.Handle, new IntPtr(-1), new IntPtr(-1));
+                }
+                catch { }
+            }
+
+            long afterManaged = GC.GetTotalMemory(false);
+            long afterPrivate = 0;
+            long afterWs = 0;
+            try
+            {
+                using var proc = Process.GetCurrentProcess();
+                proc.Refresh();
+                afterPrivate = proc.PrivateMemorySize64;
+                afterWs = proc.WorkingSet64;
+            }
+            catch { }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "clearedProbes", clearedProbes },
+                { "clearedSources", clearedSources },
+                { "clearedTemplates", clearedTemplates },
+                { "clearedModels", clearedModels },
+                { "beforeManagedBytes", beforeManaged },
+                { "afterManagedBytes", afterManaged },
+                { "beforePrivateBytes", beforePrivate },
+                { "afterPrivateBytes", afterPrivate },
+                { "beforeWorkingSetBytes", beforeWs },
+                { "afterWorkingSetBytes", afterWs },
+            };
+        }
 
         private static string GetStr(JsonElement p, string key, string def = "")
         {
@@ -212,16 +381,20 @@ namespace MeoVisionPro
             if (w <= 0 || h <= 0 || w > 16384 || h > 16384)
                 throw new Exception($"共享内存帧尺寸无效: {w}x{h}");
             int byteLen = w * h * 4;
-            byte[] bgra = new byte[byteLen];
-            using (var body = mmf.CreateViewAccessor(8, byteLen, MemoryMappedFileAccess.Read))
+            lock (ShmReadLock)
             {
-                body.ReadArray(0, bgra, 0, byteLen);
+                if (_shmReuseBuf == null || _shmReuseBuf.Length < byteLen)
+                    _shmReuseBuf = new byte[byteLen];
+                using (var body = mmf.CreateViewAccessor(8, byteLen, MemoryMappedFileAccess.Read))
+                {
+                    body.ReadArray(0, _shmReuseBuf, 0, byteLen);
+                }
+                using var matBgra = new Mat(h, w, MatType.CV_8UC4);
+                Marshal.Copy(_shmReuseBuf, 0, matBgra.Data, byteLen);
+                var bgr = new Mat();
+                Cv2.CvtColor(matBgra, bgr, ColorConversionCodes.BGRA2BGR);
+                return bgr;
             }
-            using var matBgra = new Mat(h, w, MatType.CV_8UC4);
-            Marshal.Copy(bgra, 0, matBgra.Data, byteLen);
-            var bgr = new Mat();
-            Cv2.CvtColor(matBgra, bgr, ColorConversionCodes.BGRA2BGR);
-            return bgr;
         }
 
         private static Mat DecodeMat(string b64, ImreadModes mode = ImreadModes.Color)
@@ -245,6 +418,13 @@ namespace MeoVisionPro
             return mat;
         }
 
+        private static long EstimateSourceCacheBytes()
+        {
+            long sum = 0;
+            foreach (var kv in SourceCache) sum += kv.Value.EstimatedBytes;
+            return sum;
+        }
+
         private static CachedImage CacheSource(string key, Mat bgr)
         {
             if (SourceCache.TryGetValue(key, out var existing))
@@ -258,9 +438,13 @@ namespace MeoVisionPro
             }
             var entry = new CachedImage { Bgr = bgr };
             SourceCache[key] = entry;
-            while (SourceOrder.Count > 16)
+            while (SourceOrder.Count > 0 && !SourceCache.ContainsKey(SourceOrder.Peek()))
+                SourceOrder.Dequeue();
+            while (SourceCache.Count > MaxSourceCount || (SourceCache.Count > 1 && EstimateSourceCacheBytes() > MaxSourceBudgetBytes))
             {
+                if (SourceOrder.Count == 0) break;
                 string old = SourceOrder.Dequeue();
+                if (old == key) continue;
                 if (SourceCache.TryGetValue(old, out var oldImg))
                 {
                     oldImg.Dispose();
@@ -345,12 +529,24 @@ namespace MeoVisionPro
             var mat = DecodeMat(b64, mode);
             if (!string.IsNullOrEmpty(key))
             {
+                long matBytes = mat.Total() * mat.ElemSize();
                 TemplateCache[key] = mat;
+                TemplateBytes[key] = matBytes;
+                _totalTemplateBytes += matBytes;
                 TemplateOrder.Enqueue(key);
-                while (TemplateOrder.Count > 64)
+                while (TemplateOrder.Count > 0 && !TemplateCache.ContainsKey(TemplateOrder.Peek()))
+                    TemplateOrder.Dequeue();
+                while (TemplateCache.Count > MaxTemplateCount || (TemplateCache.Count > 1 && _totalTemplateBytes > MaxTemplateBudgetBytes))
                 {
+                    if (TemplateOrder.Count == 0) break;
                     string old = TemplateOrder.Dequeue();
+                    if (old == key) continue;
                     if (TemplateCache.TryGetValue(old, out var oldM)) { oldM.Dispose(); TemplateCache.Remove(old); }
+                    if (TemplateBytes.TryGetValue(old, out long ob))
+                    {
+                        _totalTemplateBytes = Math.Max(0L, _totalTemplateBytes - ob);
+                        TemplateBytes.Remove(old);
+                    }
                 }
                 return mat;
             }
@@ -1158,7 +1354,10 @@ namespace MeoVisionPro
                 using var resized = new Mat();
                 Cv2.Resize(roi, resized, new Size(newW, newH));
                 using var canvas = new Mat(inH, inW, MatType.CV_8UC3, new Scalar(114, 114, 114));
-                resized.CopyTo(new Mat(canvas, new Rect(padX, padY, newW, newH)));
+                using (var dstRoi = new Mat(canvas, new Rect(padX, padY, newW, newH)))
+                {
+                    resized.CopyTo(dstRoi);
+                }
 
                 var tensor = new DenseTensor<float>(new[] { 1, 3, inH, inW });
                 var cIdx = canvas.GetGenericIndexer<Vec3b>();
@@ -1334,7 +1533,10 @@ namespace MeoVisionPro
                             using var tile = LoadFileMat(file, ImreadModes.Color);
                             if (tile.Width == tileSize && tile.Height == tileSize)
                             {
-                                tile.CopyTo(new Mat(canvas, new Rect(px, py, tileSize, tileSize)));
+                                using (var tileRoi = new Mat(canvas, new Rect(px, py, tileSize, tileSize)))
+                                {
+                                    tile.CopyTo(tileRoi);
+                                }
                                 loadedTiles++;
                             }
                         }

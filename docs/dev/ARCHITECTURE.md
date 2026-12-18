@@ -58,4 +58,7 @@
    - `src/engine/*` 内所有 `try/catch` 与 `.catch()` 必须优先 `if (isStopError(e)) throw e;`（统一复用 `src/engine/primitives.js`），严禁将用户暂停/停止信号吞成普通重试或失败；
    - 引擎内部所有轮询、重试退避与冷却等待必须统一走 `sdkSleep(sdk, sec)`（优先 `sdk.sleep`），严禁裸用 `setTimeout` 阻塞暂停/停止；
    - `ctx.vars`（`executor.runtime.variables`）在父子流程间共享，循环调用同一子流程前必须显式清零输出变量，防止上轮结果串味。
-6. **持续沉淀文档**：非显而易见的根因定位与通用工程反模式及时沉淀至 `docs/dev/DESIGN_PRINCIPLES.md`，通用能力演进记录至 `docs/dev/ENGINE_GAPS.md`。
+6. **长驻原生进程内存预算、零 LOH 热路径与按需空闲回收红线（GAP-107）**：
+   - `tools/winhelper/` 与 `tools/visionpro/` 中所有图像/矩阵/FFT 缓存必须实行「条数 + 总字节」双上限，严禁仅按条数无限囤积全屏像素；高频热路径（`HsvBlobsData` / `RoiDiffData` / `GuidePathData` / `DecodeShmMat` / 局部读像素）严禁每帧分配 ≥85KB LOH 临时数组或整屏拷贝，OpenCV ROI 子 `Mat` 与音频/SHM/DXGI 句柄必须成对释放；
+   - 瞬态扫描（`meo.scan`、中断监视器、临时预览图）默认 `ephemeral: true` 或 `finally` 必调 `release_capture`；长驻 `winhelper.exe` 须维护空闲 `trim_memory`（含 LOH `CompactOnce`）闭环，`meo-vision-pro` 须保持空闲自动退出且不破坏 `/api/health` 满血判定（由 `tests/memory-lifecycle.test.mjs` 自动守门）。
+7. **持续沉淀文档**：非显而易见的根因定位与通用工程反模式及时沉淀至 `docs/dev/DESIGN_PRINCIPLES.md`，通用能力演进记录至 `docs/dev/ENGINE_GAPS.md`。

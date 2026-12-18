@@ -191,6 +191,82 @@ test('GAP-02 meo.vision.findIconVerified enforces multi-channel colorGates + opt
   assert.match(rt2.variables.okHit.reason, /color_gate_failed/);
 });
 
+test('GAP-02 findIconVerified: multi-candidate skips false #1 hit, proposeByHsv + multi-preprocess OCR finds real target', async () => {
+  const ocrPreprocesses = [];
+  const { host } = makeTestHost({
+    async matchTemplate() {
+      return {
+        found: true,
+        score: 0.77,
+        x: 200, y: 200, centerX: 220, centerY: 220, width: 40, height: 40,
+        all: [
+          { score: 0.77, x: 200, y: 200, centerX: 220, centerY: 220, width: 40, height: 40 },
+          { score: 0.66, x: 1480, y: 520, centerX: 1500, centerY: 540, width: 40, height: 40 },
+        ],
+      };
+    },
+    async hsvBlobAnalyze(params) {
+      // Wide proposal scan returns a distractor blob and the real compact icon blob
+      if (params.hMin === 108) {
+        return {
+          ok: true,
+          matchedPixels: 400,
+          blobs: [
+            { x: 600, y: 300, area: 260, bbox: { x: 580, y: 290, width: 40, height: 24 } },
+            { x: 1500, y: 540, area: 240, bbox: { x: 1488, y: 528, width: 24, height: 26 } },
+          ],
+        };
+      }
+      // Color gate: only x > 1000 passes warm-accent gate
+      const rx = Number(String(params.region || '0').split(',')[0] || 0);
+      return { ok: true, matchedPixels: rx > 1000 ? 180 : 0, blobs: [] };
+    },
+    async ocrCapture(_capId, _region, _scale, _pad, _lang, ppOpts) {
+      const pp = (ppOpts && typeof ppOpts === 'object' ? ppOpts.preprocess : ppOpts) || 'none';
+      ocrPreprocesses.push(pp);
+      // Only invert_contrast reads the distance suffix 'm' cleanly on white-on-grass
+      if (pp === 'invert_contrast') {
+        return { ok: true, lines: [{ text: '46m', x: 1500, y: 580 }] };
+      }
+      return { ok: true, lines: [{ text: '45', x: 1500, y: 580 }] };
+    },
+  });
+
+  const flow = newFlow({
+    name: 'Multi-Cand + HSV Proposal Verified Icon',
+    mode: 'script',
+    window_title: 'UniversalApp',
+    script: `
+      const multiHit = await meo.vision.findIconVerified('rare_badge.png', {
+        threshold: 0.62,
+        maxResults: 6,
+        gatePadX: 0,
+        gatePadY: 0,
+        colorGates: [{ name: 'warm', hMin: 8, hMax: 38, sMin: 85, vMin: 145, minRatio: 0.03 }],
+        ocrCheck: { regex: /(\\d{1,3})\\s*m/i, preprocess: ['auto', 'invert_contrast'], requireMatch: true, strongBypass: false },
+      });
+      const propHit = await meo.vision.findIconVerified('', {
+        region: '192,65,1536,864',
+        proposeByHsv: { hMin: 108, hMax: 162, sMin: 55, vMin: 135, minArea: 100, maxWidth: 64, maxHeight: 68 },
+        colorGates: [{ name: 'warm', hMin: 8, hMax: 38, sMin: 85, vMin: 145, minRatio: 0.03 }],
+        ocrCheck: { regex: /(\\d{1,3})\\s*m/i, preprocess: ['invert_contrast', 'auto'], requireMatch: true, strongBypass: false },
+      });
+      meo.setVar('multiHit', multiHit);
+      meo.setVar('propHit', propHit);
+    `,
+  });
+  const rt = new RunRuntime({ runId: 'fv_multi', flow, settings: {}, dryRun: false, host });
+  const r = await new Executor(rt, host).runTop(flow);
+  assert.equal(r.status, 'success');
+  assert.equal(rt.variables.multiHit.found, true);
+  assert.equal(rt.variables.multiHit.centerX, 1500);
+  assert.equal(rt.variables.multiHit.ocrMatch, '46m');
+  assert.equal(rt.variables.propHit.found, true);
+  assert.equal(rt.variables.propHit.centerX, 1500);
+  assert.equal(rt.variables.propHit.ocrMatch, '46m');
+  assert.ok(ocrPreprocesses.includes('invert_contrast'));
+});
+
 test('GAP-01 meo.ui.panAndFind pans using safe-zone drags until findTarget succeeds', async () => {
   const drags = [];
   const { host } = makeTestHost({

@@ -6,6 +6,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.IO.MemoryMappedFiles;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -42,10 +43,19 @@ internal static partial class Program
     }
     private static readonly Dictionary<int, Bitmap> Captures = new Dictionary<int, Bitmap>();
     private static readonly Dictionary<int, ImageData> CaptureBgra = new Dictionary<int, ImageData>();
+    private static readonly Dictionary<int, long> CaptureBytes = new Dictionary<int, long>();
     private static readonly Queue<int> CaptureOrder = new Queue<int>();
+    private static long _totalCaptureBytes = 0;
     private static int _nextCapture = 1;
+    private const int MaxCaptureCount = 12;
+    private const int MinCaptureKeep = 2;
+    private const long MaxCaptureBudgetBytes = 128L * 1024L * 1024L;
     private static readonly Dictionary<string, Bitmap> TemplateCache = new Dictionary<string, Bitmap>();
+    private static readonly Dictionary<string, long> TemplateBytes = new Dictionary<string, long>();
     private static readonly Queue<string> TemplateOrder = new Queue<string>();
+    private static long _totalTemplateBytes = 0;
+    private const int MaxTemplateCount = 64;
+    private const long MaxTemplateBudgetBytes = 64L * 1024L * 1024L;
     private static readonly HashSet<string> AsyncMethods = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "click", "drag", "mouse_move", "key", "combo", "text",
@@ -125,6 +135,8 @@ internal static partial class Program
             case "save_ocr_crop": return SaveOcrCrop(p);
             case "crop_image": return CropImage(p);
             case "release_capture": return ReleaseCapture(p);
+            case "trim_memory": return TrimMemoryRpc(p);
+            case "memory_stats": return MemoryStatsRpc();
             case "register_image": return RegisterImage(p);
             case "match_template": return MatchTemplate(p);
             case "hsv_blob_analyze": return HsvBlobAnalyze(p);
@@ -175,6 +187,8 @@ internal static partial class Program
             case "cursor_pos": return CursorPos();
             case "get_key_states": return GetKeyStates(p);
             case "set_hotkeys": return SetHotkeys(p);
+            case "set_mouse_axis_lock": return SetMouseAxisLock(p);
+            case "get_mouse_axis_lock": return GetMouseAxisLock();
             case "hud_update": return HudUpdate(p);
             case "hud_hide": return HudHide();
             case "hud_draw_overlay": return HudDrawOverlay(p);
@@ -182,7 +196,7 @@ internal static partial class Program
             case "set_keep_awake": return SetKeepAwake(p);
             case "ensure_foreground_unblocked": return EnsureForegroundUnblocked(p);
             case "beep": MessageBeep(0); return new Dictionary<string, object> { { "ok", true } };
-            case "shutdown": Environment.Exit(0); return null;
+            case "shutdown": StopMouseAxisLockInternal(); Environment.Exit(0); return null;
             default: throw new Exception("Unknown method: " + method);
         }
     }
@@ -311,6 +325,7 @@ internal static partial class Program
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
     [DllImport("kernel32.dll")] private static extern bool MessageBeep(uint type);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern short VkKeyScanW(char ch);
@@ -366,17 +381,17 @@ internal static partial class Program
     {
         bool enabled = GetBool(p, "enabled", true);
         var list = new List<HotkeyBinding>();
-        string[] actions = new[] {
-            "toggle_pause", "stop_active", "stop_all",
-            "capture_target", "capture_focused", "capture_focused_add",
-            "toggle_demo_record"
-        };
-        for (int i = 0; i < actions.Length; i++)
+        if (p != null)
         {
-            string act = actions[i];
-            string combo = GetString(p, act);
-            HotkeyBinding b = ParseHotkeyBinding(act, combo);
-            if (b != null) list.Add(b);
+            foreach (var kv in p)
+            {
+                string act = kv.Key;
+                if (string.IsNullOrWhiteSpace(act) || string.Equals(act, "enabled", StringComparison.OrdinalIgnoreCase)) continue;
+                string combo = kv.Value != null ? Convert.ToString(kv.Value).Trim() : "";
+                if (combo.Length == 0) continue;
+                HotkeyBinding b = ParseHotkeyBinding(act, combo);
+                if (b != null) list.Add(b);
+            }
         }
         lock (HotkeyLock)
         {

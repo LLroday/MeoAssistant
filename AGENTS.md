@@ -30,9 +30,10 @@
    - [docs/dev/ARCHITECTURE.md](docs/dev/ARCHITECTURE.md)（通用引擎六问门禁、防杂糅收敛、感知/策略/执行分层、无暗特性铁律）
    - [docs/dev/DESIGN_PRINCIPLES.md](docs/dev/DESIGN_PRINCIPLES.md)（工程准则与反模式手册）
    - [CONTRIBUTING.md](CONTRIBUTING.md)（开源贡献与提交流程）
-2. **五条不可违背的引擎红线**：
+2. **六条不可违背的引擎红线**：
    - **零游戏特化污染**：`src/` 与 `tools/` 必须保持 100% 通用桌面自动化定位，严禁出现任何特定游戏名称、专有术语或单游戏硬编码（由 `tests/architecture-purity.test.mjs` 自动守门）。
    - **防杂糅收敛与内核复用（Anti-Bloat & Zero Hidden Kernels）**：新增顶层 API 前必须通过六问门禁（薄回调包装优先进 `FLOW_RECIPES` 或扩展既有原语，只有具备不可替代算法/状态机/调度/感知内核的能力才开新 API）；高价值内部子算法必须导出并复用；公共基础件统一复用 `primitives.js`（`isStopError` / `sdkSleep`）与 `checkpoint.js`，引擎内所有 `catch` 必须透传 `StopRun` 且严禁裸 `setTimeout`。
    - **单源同步暴露（No Dark Features）**：任何新增/变更的 `meo.*` SDK、节点或设置，必须同步更新 `src/shared/sdk-registry.js`、MCP Schema（`src/backend/tools/*`）、节点 `help` 说明与 `src/shared/validation.js` 校验规则。
    - **零静默降级黑箱 & 加速实测门禁**：所有带“高性能内核 + 基础回退”的引擎能力必须在 `/api/health` / 状态接口中显式披露 `effective_backend`、`readiness.status`（`full_power` / `degraded`）与缺失项修复提示，严禁用笼统 `ready: true` 掩盖降级；任何 GPU/DirectML/批处理/SHM 加速切换必须先跑真实样本 A/B 实测再定默认路由。
+   - **原生内存预算与守护进程生命周期红线（Zero LOH Churn & Idle Reclamation）**：`tools/winhelper/` 与 `tools/visionpro/` 内所有图像/FFT/模板缓存必须同时设“条数 + 总字节”上限；10–60Hz 原生热路径禁止每帧分配 ≥85KB LOH 临时数组或整屏拷贝；瞬态扫描默认 `ephemeral: true`、临时截图必在 `finally` 中 `release_capture`；长驻进程须维持空闲 `trim_memory`（LOH 压缩）与 `meo-vision-pro` 空闲自动释放（且不得因状态轮询误唤醒或误报降级），由 `tests/memory-lifecycle.test.mjs` 自动守门。
    - **测试与校验门禁**：提交前必须运行 `npm test` 全部通过；若修改了原生/打包逻辑，需同步跑 `npm run dist:verify`。

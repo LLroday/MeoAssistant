@@ -22,6 +22,7 @@ export default function Inspector({
   onRestoredFlow,
   onFocusNode,
   onPickRegion,
+  onOpenKnowledge,
   toast,
 }) {
   return (
@@ -60,6 +61,7 @@ export default function Inspector({
           onRestoredFlow={onRestoredFlow}
           onFocusNode={onFocusNode}
           onPickRegion={onPickRegion}
+          onOpenKnowledge={onOpenKnowledge}
           toast={toast}
         />
       )}

@@ -26,6 +26,10 @@ function resolveNativeOcrRoot() {
   if (process.env.MEO_NATIVE_DIR) {
     return path.join(process.env.MEO_NATIVE_DIR, 'ocr-models');
   }
+  if (process.resourcesPath) {
+    const resDir = path.join(process.resourcesPath, 'native', 'ocr-models');
+    if (fs.existsSync(resDir)) return resDir;
+  }
   return path.resolve(__dirname, '../../native/ocr-models');
 }
 
@@ -63,7 +67,7 @@ async function probeOnnxOcr(modelDir = '', visionProPath = '', force = false) {
   if (!force && cached && (now - cached.at) < ONNX_PROBE_TTL_MS) {
     return cached.status;
   }
-  const status = await visionBackend.ocrOnnxStatus(modelDir, { customPath: visionProPath });
+  const status = await visionBackend.ocrOnnxStatus(modelDir, { customPath: visionProPath, force });
   onnxProbeCache.set(key, { at: now, status });
   return status;
 }

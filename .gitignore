@@ -27,3 +27,6 @@ tools/*/obj/
 *.old.*.exe
 .DS_Store
 Thumbs.db
+
+# Local IDE / Agent symlinks
+.claude/

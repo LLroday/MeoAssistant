@@ -4,49 +4,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { nowIso, newId } = require('../shared/util');
 const { cleanFolder } = require('../shared/flow');
+const {
+  createKnowledgeStore,
+  VALID_KNOWLEDGE_CATEGORIES,
+  VALID_KNOWLEDGE_VERIFICATIONS,
+  normalizeKnowledgeItem,
+  normalizeKnowledgeList,
+} = require('./knowledge-store');
 
 const VALID_PROJECT_KINDS = new Set(['game', 'app', 'global', 'tools']);
 const BUILTIN_IDS = new Set(['global', 'tools']);
-const VALID_KNOWLEDGE_CATEGORIES = new Set(['controls', 'mechanics', 'ui_quirks', 'timing', 'pitfalls', 'workflow', 'strategy']);
-const VALID_KNOWLEDGE_VERIFICATIONS = new Set(['verified_user', 'verified_doc', 'verified_probe', 'hypothesis']);
-
-function normalizeKnowledgeItem(raw) {
-  const it = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
-  const title = String(it.title || '').trim();
-  const detail = String(it.detail || '').trim();
-  if (!title && !detail) return null;
-  const cat = String(it.category || 'controls').trim().toLowerCase();
-  const source = String(it.source || 'user').trim() || 'user';
-  const rawVer = String(it.verification || '').trim().toLowerCase();
-  const defaultVer = source === 'user' ? 'verified_user' : 'hypothesis';
-  const verification = VALID_KNOWLEDGE_VERIFICATIONS.has(rawVer) ? rawVer : defaultVer;
-  const evidence = String(it.evidence || '').trim();
-  return {
-    id: String(it.id || '').trim() || newId('kn_'),
-    category: VALID_KNOWLEDGE_CATEGORIES.has(cat) ? cat : 'pitfalls',
-    title: title || detail.slice(0, 48),
-    detail: detail || title,
-    source, // 'user' | 'agent' | 'live_debug' | 'probe' | 'demo'
-    verification, // 'verified_user' | 'verified_doc' | 'verified_probe' | 'hypothesis'
-    ...(evidence ? { evidence } : {}),
-    updated_at: String(it.updated_at || nowIso()),
-  };
-}
-
-function normalizeKnowledgeList(list) {
-  if (!Array.isArray(list)) return [];
-  const out = [];
-  const seenIds = new Set();
-  for (const raw of list) {
-    const item = normalizeKnowledgeItem(raw);
-    if (!item) continue;
-    if (seenIds.has(item.id)) continue;
-    seenIds.add(item.id);
-    out.push(item);
-    if (out.length >= 120) break;
-  }
-  return out;
-}
 
 function builtinProjects() {
   const ts = nowIso();
@@ -106,7 +73,6 @@ function normalizeProject(raw) {
     color: String(p.color || (kind === 'game' ? '#7c5cff' : (kind === 'tools' ? '#94a3b8' : '#38bdf8'))),
     window_title: String(p.window_title || ''),
     folders,
-    knowledge: normalizeKnowledgeList(p.knowledge),
     order: Number.isFinite(Number(p.order)) ? Number(p.order) : 100,
     created_at: p.created_at || ts,
     updated_at: p.updated_at || ts,
@@ -116,6 +82,7 @@ function normalizeProject(raw) {
 function createProjectStore(dataDir) {
   const DATA_DIR = path.resolve(dataDir);
   const FILE_PATH = path.join(DATA_DIR, 'projects.json');
+  const knowledgeStore = createKnowledgeStore(DATA_DIR);
 
   function ensureDir() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -123,8 +90,12 @@ function createProjectStore(dataDir) {
 
   function writeAll(projects) {
     ensureDir();
-    const payload = { version: 2, projects };
-    const tmp = `${FILE_PATH}.tmp`;
+    const cleaned = projects.map((p) => {
+      const { knowledge, knowledge_count, knowledge_health, flow_count, ...rest } = p;
+      return rest;
+    });
+    const payload = { version: 3, projects: cleaned };
+    const tmp = `${FILE_PATH}.tmp.${process.pid}.${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
     fs.renameSync(tmp, FILE_PATH);
   }
@@ -137,7 +108,17 @@ function createProjectStore(dataDir) {
       try {
         const parsed = JSON.parse(fs.readFileSync(FILE_PATH, 'utf8'));
         if (parsed && Array.isArray(parsed.projects)) {
-          list = parsed.projects.map(normalizeProject);
+          for (const rawProj of parsed.projects) {
+            const norm = normalizeProject(rawProj);
+            // GAP-123: Seamlessly migrate legacy inline projects.json knowledge arrays into data/knowledge/<project>.json
+            if (Array.isArray(rawProj?.knowledge) && rawProj.knowledge.length > 0) {
+              knowledgeStore.migrateFromLegacy(norm.id, rawProj.knowledge);
+              dirty = true;
+            } else if (rawProj && Object.prototype.hasOwnProperty.call(rawProj, 'knowledge')) {
+              dirty = true;
+            }
+            list.push(norm);
+          }
         } else {
           dirty = true;
         }
@@ -162,13 +143,48 @@ function createProjectStore(dataDir) {
     return list;
   }
 
+  function enrichLight(proj) {
+    const health = knowledgeStore.health(proj.id);
+    return {
+      ...proj,
+      knowledge_count: health.total,
+      knowledge_health: {
+        total: health.total,
+        verified_count: health.verified_count,
+        hypothesis_count: health.hypothesis_count,
+        locked_count: health.locked_count,
+        pending_proposals_count: health.pending_proposals_count,
+        corrupted_count: health.corrupted_count,
+        linked_count: health.linked_count,
+      },
+    };
+  }
+
   function list() {
-    return loadRaw();
+    return loadRaw().map(enrichLight);
   }
 
   function get(id) {
     const target = String(id || '').trim();
-    return loadRaw().find((p) => p.id === target) || null;
+    const proj = loadRaw().find((p) => p.id === target) || null;
+    if (!proj) return null;
+    const knowledge = knowledgeStore.list(proj.id);
+    const enriched = enrichLight(proj);
+    return { ...enriched, knowledge };
+  }
+
+  function hasProject(id) {
+    const target = String(id || '').trim();
+    return loadRaw().some((p) => p.id === target);
+  }
+
+  function touchProject(id) {
+    const projects = loadRaw();
+    const idx = projects.findIndex((p) => p.id === id);
+    if (idx < 0) return null;
+    projects[idx] = { ...projects[idx], updated_at: nowIso() };
+    writeAll(projects);
+    return projects[idx];
   }
 
   function create(payload = {}) {
@@ -192,10 +208,13 @@ function createProjectStore(dataDir) {
       created_at: ts,
       updated_at: ts,
     });
+    if (Array.isArray(payload.knowledge) && payload.knowledge.length > 0) {
+      knowledgeStore.migrateFromLegacy(project.id, payload.knowledge);
+    }
     projects.push(project);
     projects.sort((a, b) => (a.order - b.order) || a.name.localeCompare(b.name, 'zh-CN'));
     writeAll(projects);
-    return project;
+    return enrichLight(project);
   }
 
   function update(id, patch = {}) {
@@ -214,7 +233,7 @@ function createProjectStore(dataDir) {
     projects[idx] = next;
     projects.sort((a, b) => (a.order - b.order) || a.name.localeCompare(b.name, 'zh-CN'));
     writeAll(projects);
-    return next;
+    return enrichLight(next);
   }
 
   function remove(id) {
@@ -233,136 +252,81 @@ function createProjectStore(dataDir) {
   function ensureFolder(projectId, folder) {
     const clean = cleanFolder(folder);
     if (!clean) return;
-    const proj = get(projectId);
+    const proj = loadRaw().find((p) => p.id === projectId);
     if (!proj) return;
     if (!proj.folders.includes(clean)) {
       update(projectId, { folders: [...proj.folders, clean] });
     }
   }
 
-  function listKnowledge(projectId, { category = '', verification = '' } = {}) {
-    const proj = get(projectId);
+  function listKnowledge(projectId, opts = {}) {
+    if (!hasProject(projectId)) return null;
+    return knowledgeStore.list(projectId, opts);
+  }
+
+  function getKnowledgeByIds(projectId, ids) {
+    if (!hasProject(projectId)) return null;
+    return knowledgeStore.getByIds(projectId, ids);
+  }
+
+  function searchKnowledge(projectId, opts = {}) {
+    if (!hasProject(projectId)) return null;
+    return knowledgeStore.search(projectId, opts);
+  }
+
+  function upsertKnowledge(projectId, payload = {}, opts = {}) {
+    if (!hasProject(projectId)) return null;
+    const res = knowledgeStore.upsert(projectId, payload, opts);
+    const project = touchProject(projectId);
+    return { ...res, project: project ? enrichLight(project) : null };
+  }
+
+  function deleteKnowledge(projectId, itemId, opts = {}) {
+    if (!hasProject(projectId)) return null;
+    const res = knowledgeStore.delete(projectId, itemId, opts);
+    const project = res.deleted ? touchProject(projectId) : null;
+    return { ...res, project: project ? enrichLight(project) : null };
+  }
+
+  function resolveKnowledgeProposal(projectId, itemId, proposalId, action = 'accept') {
+    if (!hasProject(projectId)) return null;
+    const res = knowledgeStore.resolveProposal(projectId, itemId, proposalId, action);
+    if (res?.ok) touchProject(projectId);
+    return res;
+  }
+
+  function saveKnowledgeMedia(projectId, payload = {}) {
+    if (!hasProject(projectId)) return null;
+    return knowledgeStore.saveMediaBase64(projectId, payload);
+  }
+
+  function exportKnowledgeMarkdown(projectId) {
+    const proj = loadRaw().find((p) => p.id === projectId);
     if (!proj) return null;
-    const cat = String(category || '').trim().toLowerCase();
-    const ver = String(verification || '').trim().toLowerCase();
-    let items = Array.isArray(proj.knowledge) ? proj.knowledge : [];
-    if (cat) items = items.filter((it) => it.category === cat);
-    if (ver) items = items.filter((it) => it.verification === ver);
-    return items;
+    return knowledgeStore.exportMarkdown(projectId, proj);
   }
 
-  function extractTopicTokens(textStr) {
-    const s = String(textStr || '').toLowerCase();
-    const tokens = new Set();
-    const enMatches = s.match(/[a-z0-9_]{2,}/g) || [];
-    for (const w of enMatches) tokens.add(w);
-    const zhSeqs = s.match(/[\u4e00-\u9fff]{2,}/g) || [];
-    for (const seq of zhSeqs) {
-      for (let i = 0; i < seq.length - 1; i += 1) {
-        tokens.add(seq.slice(i, i + 2));
-      }
-    }
-    return tokens;
+  function importKnowledgeMarkdown(projectId, markdownText, opts = {}) {
+    if (!hasProject(projectId)) return null;
+    const res = knowledgeStore.importMarkdown(projectId, markdownText, opts);
+    touchProject(projectId);
+    return res;
   }
 
-  function upsertKnowledge(projectId, payload = {}) {
-    const projects = loadRaw();
-    const idx = projects.findIndex((p) => p.id === projectId);
-    if (idx < 0) return null;
-    const item = normalizeKnowledgeItem({ ...payload, updated_at: nowIso() });
-    if (!item) throw new Error('知识条目必须包含 title 或 detail');
-    const cur = projects[idx];
-    let list = Array.isArray(cur.knowledge) ? [...cur.knowledge] : [];
-
-    // GAP-57: Optional `supersedes` list removes outdated/overridden hypothesis entries atomically
-    const supersedes = Array.isArray(payload.supersedes)
-      ? payload.supersedes.map((x) => String(x || '').trim()).filter(Boolean)
-      : [];
-    const removedSuperseded = [];
-    if (supersedes.length > 0) {
-      const supSet = new Set(supersedes);
-      list = list.filter((x) => {
-        if (supSet.has(x.id)) {
-          removedSuperseded.push(x.id);
-          return false;
-        }
-        return true;
-      });
-    }
-
-    const byId = payload.id ? list.findIndex((x) => x.id === String(payload.id).trim()) : -1;
-    const byTitle = byId < 0
-      ? list.findIndex((x) => x.title.toLowerCase() === item.title.toLowerCase())
-      : -1;
-    const matchIdx = byId >= 0 ? byId : byTitle;
-    let savedItem = item;
-    if (matchIdx >= 0) {
-      savedItem = { ...item, id: list[matchIdx].id };
-      list[matchIdx] = savedItem;
-    } else {
-      list.push(savedItem);
-    }
-
-    // Detect potential conflicts with remaining unverified hypotheses (or same-category items)
-    const potentialConflicts = [];
-    const newTokens = extractTopicTokens(`${savedItem.title} ${savedItem.detail}`);
-    if (newTokens.size >= 2) {
-      for (const other of list) {
-        if (other.id === savedItem.id) continue;
-        const isHypothesis = other.verification === 'hypothesis';
-        const isNewVerified = String(savedItem.verification || '').startsWith('verified_');
-        if (!isHypothesis && other.category !== savedItem.category) continue;
-        const oTokens = extractTopicTokens(`${other.title} ${other.detail}`);
-        let overlap = 0;
-        const shared = [];
-        for (const t of newTokens) {
-          if (oTokens.has(t)) {
-            overlap += 1;
-            if (shared.length < 6) shared.push(t);
-          }
-        }
-        const minSize = Math.max(1, Math.min(newTokens.size, oTokens.size));
-        const ratio = overlap / minSize;
-        if ((overlap >= 3 && ratio >= 0.25) || (isNewVerified && isHypothesis && overlap >= 2 && ratio >= 0.18)) {
-          potentialConflicts.push({
-            id: other.id,
-            title: other.title,
-            verification: other.verification,
-            shared_tokens: shared,
-            suggestion: isNewVerified && isHypothesis
-              ? '该旧条目为待核实假设，建议核对后传入 supersedes 替换或删除，并同步检查任务流中是否残留旧规则'
-              : '存在主题重叠，请确认两者无策略冲突',
-          });
-        }
-      }
-    }
-
-    projects[idx] = normalizeProject({ ...cur, knowledge: list, updated_at: nowIso() });
-    writeAll(projects);
-    return {
-      item: savedItem,
-      knowledge: projects[idx].knowledge,
-      project: projects[idx],
-      removed_superseded: removedSuperseded,
-      potential_conflicts: potentialConflicts,
-    };
+  function knowledgeHealth(projectId) {
+    if (!hasProject(projectId)) return null;
+    return knowledgeStore.health(projectId);
   }
 
-  function deleteKnowledge(projectId, itemId) {
-    const projects = loadRaw();
-    const idx = projects.findIndex((p) => p.id === projectId);
-    if (idx < 0) return null;
-    const cur = projects[idx];
-    const before = Array.isArray(cur.knowledge) ? cur.knowledge : [];
-    const next = before.filter((x) => x.id !== String(itemId || '').trim());
-    if (next.length === before.length) return { deleted: false, knowledge: before };
-    projects[idx] = normalizeProject({ ...cur, knowledge: next, updated_at: nowIso() });
-    writeAll(projects);
-    return { deleted: true, knowledge: projects[idx].knowledge, project: projects[idx] };
+  function knowledgeTags(projectId) {
+    if (!hasProject(projectId)) return null;
+    return knowledgeStore.allTags(projectId);
   }
 
   return {
     FILE_PATH,
+    KNOWLEDGE_DIR: knowledgeStore.KNOWLEDGE_DIR,
+    knowledgeStore,
     BUILTIN_IDS,
     list,
     get,
@@ -371,8 +335,16 @@ function createProjectStore(dataDir) {
     delete: remove,
     ensureFolder,
     listKnowledge,
+    getKnowledgeByIds,
+    searchKnowledge,
     upsertKnowledge,
     deleteKnowledge,
+    resolveKnowledgeProposal,
+    saveKnowledgeMedia,
+    exportKnowledgeMarkdown,
+    importKnowledgeMarkdown,
+    knowledgeHealth,
+    knowledgeTags,
   };
 }
 

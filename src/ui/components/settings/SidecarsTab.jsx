@@ -191,8 +191,11 @@ export default function SidecarsTab({ toast }) {
             </div>
           </div>
           <div className="row justify-between mt-8">
-            <label className="switch-inline">
-              <input type="checkbox" checked={editing.stop_on_exit !== false} onChange={(e) => setEditing((s) => ({ ...s, stop_on_exit: e.target.checked }))} />
+            <label className="settings-toggle-pill">
+              <span className="meo-switch sm">
+                <input type="checkbox" checked={editing.stop_on_exit !== false} onChange={(e) => setEditing((s) => ({ ...s, stop_on_exit: e.target.checked }))} />
+                <span className="meo-switch-track" />
+              </span>
               <span>助手退出时自动关闭托管进程</span>
             </label>
             <button className="btn small primary" disabled={!!busyId} onClick={saveEdit}>

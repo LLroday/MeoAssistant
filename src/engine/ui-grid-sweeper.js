@@ -10,10 +10,17 @@
  *    cellH, gapX, gapY }` lattice OR an explicit `{ cells: [{ x, y, w, h }] }` list (irregular grids).
  *  - Cell classification (Perception): delegated to caller `inspectCell(cellCtx)` which returns
  *    `{ status: 'available'|'sold_out'|'locked'|'empty'|'skip', key?, label?, price?, meta? }`.
- *  - Purchase (Actuator): delegated to a `purchaseCell(cellCtx, info)` callback OR a declarative
- *    recipe `{ clickOffset?, maxButton?, confirmButton?, dismissPoint?, afterClickSec? }`.
- *  - Policy: `batchToggle`, `budgetLimit`, `maxPurchases`, `filter(item)`, `skipStatuses`,
- *    `dryRun`, plus optional post-purchase re-inspection verification (`verifyAfterPurchase`).
+ *  - Purchase / Staging (Actuator): supports BOTH
+ *      1. Immediate per-item purchase (`purchaseCell`: callback or declarative `{ clickOffset?,
+ *         maxButton?, confirmButton?, dismissPoint?, afterClickSec? }`), AND
+ *      2. Cart / Batch-Checkout mode (`checkout` provided alongside `selectCell` / `purchaseCell`):
+ *         each eligible cell is staged into a cart (e.g. click card → click MAX) across pages,
+ *         then `checkout(cartItems, ctx)` (callback or declarative `{ clickPoint, afterSec?,
+ *         dismissPoint?, dismissAfterSec? }`) is executed once at sweep end or whenever
+ *         `maxCartSize` is reached.
+ *  - Policy: `batchToggle`, `budgetLimit`, `maxPurchases`, `maxCartSize`, `filter(item)`,
+ *    `skipStatuses`, `dryRun`, optional `onPageStart(pageCtx)`, plus post-action verification
+ *    (`verifyAfterPurchase` / `verifyAfterSelect`).
  *  - Paging: `advance` (drag / scroll / click / custom fn) guarded by BOTH a before/after frame
  *    `regionDiff` check (defeats swallowed drags) and a page element-signature stability check
  *    (identifies the true bottom of the list), with cross-page de-duplication by `key`/`label`.
@@ -26,6 +33,7 @@ const { isStopError, sdkSleep } = require('./primitives');
 const { advancePageVerified } = require('./ui-paginated-list');
 
 const DEFAULT_SKIP_STATUSES = ['sold_out', 'locked', 'empty', 'skip'];
+const DEFAULT_UNAVAILABLE_STATUSES = ['sold_out', 'locked', 'empty'];
 const VALID_STATUSES = new Set(['available', 'sold_out', 'locked', 'empty', 'skip']);
 
 function finiteOr(v, fallback) {
@@ -173,30 +181,51 @@ function normalizeCellInfo(raw, cell) {
 
 async function sweepGridShop(sdk, opts = {}) {
   const options = (opts && typeof opts === 'object') ? opts : {};
-  if (typeof options.inspectCell !== 'function') {
-    throw new Error('meo.ui.sweepGridShop 需要 inspectCell(cellCtx) 回调，返回 { status: "available"|"sold_out"|"locked"|"empty"|"skip", key?, label?, price?, meta? }');
+  const inspectPageFn = typeof options.inspectPage === 'function' ? options.inspectPage : null;
+  const inspectCellFn = typeof options.inspectCell === 'function' ? options.inspectCell : null;
+  if (!inspectCellFn && !inspectPageFn) {
+    throw new Error('meo.ui.sweepGridShop 需要 inspectCell(cellCtx) 或 inspectPage(cells, ctx) 回调，返回 { status: "available"|"sold_out"|"locked"|"empty"|"skip", key?, label?, price?, meta? }');
   }
   const cells = buildGridCells(options.grid);
 
   const dryRun = Boolean(options.dryRun ?? sdk?.dryRun ?? false);
-  const purchaseOpt = options.purchaseCell;
+  const checkoutOpt = options.checkout;
+  const checkoutFn = typeof checkoutOpt === 'function' ? checkoutOpt : null;
+  const checkoutRecipe = (checkoutOpt && typeof checkoutOpt === 'object' && !Array.isArray(checkoutOpt)) ? checkoutOpt : null;
+  if (checkoutOpt !== undefined && checkoutOpt !== null && !checkoutFn && !checkoutRecipe) {
+    throw new Error('meo.ui.sweepGridShop 的 checkout 类型非法：必须是函数 (cartItems, ctx) => ({ ok?, spend?, reason? }) 或声明式对象 { clickPoint, afterSec?, dismissPoint?, dismissAfterSec? }');
+  }
+  if (checkoutRecipe && !pointOrNull(checkoutRecipe.clickPoint)) {
+    throw new Error('meo.ui.sweepGridShop 的声明式 checkout 必须包含有效的 clickPoint（{ x, y } 或 [x, y]）');
+  }
+  const isCartMode = Boolean(checkoutFn || checkoutRecipe);
+
+  const purchaseOpt = options.selectCell !== undefined ? options.selectCell : options.purchaseCell;
   const purchaseFn = typeof purchaseOpt === 'function' ? purchaseOpt : null;
-  const purchaseRecipe = (purchaseOpt && typeof purchaseOpt === 'object') ? purchaseOpt : null;
+  const purchaseRecipe = (purchaseOpt && typeof purchaseOpt === 'object' && !Array.isArray(purchaseOpt)) ? purchaseOpt : null;
   if (purchaseOpt !== undefined && purchaseOpt !== null && !purchaseFn && !purchaseRecipe) {
-    throw new Error('meo.ui.sweepGridShop 的 purchaseCell 类型非法：必须是函数或声明式配置对象');
+    const fieldName = options.selectCell !== undefined ? 'selectCell' : 'purchaseCell';
+    throw new Error(`meo.ui.sweepGridShop 的 ${fieldName} 类型非法：必须是函数或声明式配置对象`);
   }
   if (!dryRun && !purchaseFn && !purchaseRecipe) {
-    throw new Error('meo.ui.sweepGridShop 在非 dryRun 模式下需要 purchaseCell：可以是函数 (cellCtx, info) => ({ ok?, spend?, reason? }) 或声明式 { clickOffset?, maxButton?, confirmButton?, dismissPoint?, afterClickSec? }');
+    throw new Error(isCartMode
+      ? 'meo.ui.sweepGridShop 购物车模式在非 dryRun 下需要 selectCell（或 purchaseCell）：函数 (cellCtx, info) => ({ ok?, spend?, reason? }) 或声明式 { clickOffset?, maxButton?, afterClickSec? }'
+      : 'meo.ui.sweepGridShop 在非 dryRun 模式下需要 purchaseCell：可以是函数 (cellCtx, info) => ({ ok?, spend?, reason? }) 或声明式 { clickOffset?, maxButton?, confirmButton?, dismissPoint?, afterClickSec? }');
   }
 
   const maxPages = Math.max(1, Math.min(50, Math.round(finiteOr(options.maxPages, 1))));
   const maxPurchasesRaw = Math.round(finiteOr(options.maxPurchases, 0));
   const maxPurchases = maxPurchasesRaw > 0 ? maxPurchasesRaw : Infinity;
+  const maxCartSizeRaw = Math.round(finiteOr(options.maxCartSize, 0));
+  const maxCartSize = maxCartSizeRaw > 0 ? maxCartSizeRaw : 0;
   const budgetLimit = Math.max(0, finiteOr(options.budgetLimit, 0));
   const filterFn = typeof options.filter === 'function' ? options.filter : null;
-  const verifyAfterPurchase = options.verifyAfterPurchase;
-  const verifyFn = typeof verifyAfterPurchase === 'function' ? verifyAfterPurchase : null;
-  const verifyEnabled = verifyFn !== null || Boolean(verifyAfterPurchase);
+  const onPageStartFn = typeof options.onPageStart === 'function' ? options.onPageStart : null;
+  const verifyOpt = isCartMode
+    ? (options.verifyAfterSelect !== undefined ? options.verifyAfterSelect : (typeof options.verifyAfterPurchase === 'function' ? options.verifyAfterPurchase : false))
+    : options.verifyAfterPurchase;
+  const verifyFn = typeof verifyOpt === 'function' ? verifyOpt : null;
+  const verifyEnabled = verifyFn !== null || Boolean(verifyOpt);
   const purchaseRetries = Math.max(0, Math.min(3, Math.round(finiteOr(options.purchaseRetries, 0))));
   const settleSec = Math.max(0.05, finiteOr(options.settleSec, 0.55));
   const retryAdvance = Math.max(0, Math.min(3, Math.round(finiteOr(options.retryAdvance, 1))));
@@ -204,11 +233,17 @@ async function sweepGridShop(sdk, opts = {}) {
   const pageDiffRegion = String(options.pageDiffRegion || options.verifyRegion || '');
   const maxStallPages = Math.max(1, Math.min(6, Math.round(finiteOr(options.maxStallPages, 2))));
   const afterClickSec = Math.max(0.05, finiteOr(options.afterClickSec, 0.42));
+  const stopOnAllSkippedPage = Boolean(options.stopOnAllSkippedPage);
+  const stopAfterConsecutiveUnavailable = Math.max(0, Math.round(finiteOr(options.stopAfterConsecutiveUnavailable, 0)));
 
   let skipStatuses = DEFAULT_SKIP_STATUSES;
   if (Array.isArray(options.skipStatuses)) skipStatuses = options.skipStatuses.map((s) => String(s).toLowerCase());
   else if (typeof options.skipStatuses === 'string' && options.skipStatuses.trim()) skipStatuses = [options.skipStatuses.trim().toLowerCase()];
   const skipSet = new Set(skipStatuses);
+
+  let unavailableStatuses = DEFAULT_UNAVAILABLE_STATUSES;
+  if (Array.isArray(options.unavailableStatuses)) unavailableStatuses = options.unavailableStatuses.map((s) => String(s).toLowerCase());
+  const unavailableSet = new Set(unavailableStatuses);
 
   const log = (msg, level = 'info') => {
     if (typeof sdk?.log === 'function') sdk.log(`[GridSweeper] ${msg}`, level);
@@ -263,13 +298,42 @@ async function sweepGridShop(sdk, opts = {}) {
     return { ok: true, spend: Number.NaN };
   };
 
+  const runCheckout = async (cartItems, trigger) => {
+    if (checkoutFn) {
+      const res = await checkoutFn(cartItems, {
+        trigger,
+        page: pageNo,
+        checkoutIndex: checkouts + 1,
+        totalStaged: staged,
+      });
+      if (res === false) return { ok: false, reason: 'checkout_callback_false' };
+      if (res && typeof res === 'object' && res.ok === false) {
+        return { ok: false, reason: String(res.reason || 'checkout_callback_failed') };
+      }
+      const spend = Number(res?.spend ?? res?.cost ?? Number.NaN);
+      return { ok: true, spend: Number.isFinite(spend) ? spend : Number.NaN };
+    }
+    const cp = pointOrNull(checkoutRecipe.clickPoint);
+    const after = Math.max(0.05, finiteOr(checkoutRecipe.afterSec, 0.8));
+    await sdk.click(cp.x, cp.y, { after });
+    const dismiss = pointOrNull(checkoutRecipe.dismissPoint);
+    if (dismiss) {
+      await sdk.click(dismiss.x, dismiss.y, { after: Math.max(0.05, finiteOr(checkoutRecipe.dismissAfterSec, 0.6)) });
+    }
+    return { ok: true, spend: Number.NaN };
+  };
+
   const items = [];
   const pages = [];
   const seen = new Map();
+  const pendingCart = [];
   let pageNo = 0;
   let pagesScanned = 0;
   let inspected = 0;
   let purchased = 0;
+  let staged = 0;
+  let checkouts = 0;
+  let checkoutFailed = 0;
   let skipped = 0;
   let failed = 0;
   let unverified = 0;
@@ -281,19 +345,74 @@ async function sweepGridShop(sdk, opts = {}) {
   let stallPages = 0;
   const startedAt = Date.now();
 
+  const flushCart = async (trigger) => {
+    if (!isCartMode || dryRun || pendingCart.length === 0) return true;
+    checkStop();
+    const batch = pendingCart.splice(0, pendingCart.length);
+    const res = await runCheckout(batch, trigger).catch((e) => {
+      if (isStopError(e)) throw e;
+      return { ok: false, reason: `exception:${e?.message || e}` };
+    });
+    if (res && res.ok) {
+      checkouts += 1;
+      let batchSpend = 0;
+      for (const it of batch) {
+        it.action = 'purchased';
+        it.reason = '';
+        purchased += 1;
+        batchSpend += Number.isFinite(it.spend) ? it.spend : 0;
+      }
+      const authoritativeSpend = Number.isFinite(res.spend) ? res.spend : batchSpend;
+      totalSpent += authoritativeSpend;
+      if (budgetLimit > 0 && Number.isFinite(res.spend)) {
+        // Reconcile reserved budget against authoritative checkout spend
+        remainingBudget += (batchSpend - res.spend);
+      }
+      log(`✅ 购物车结账成功（批次 #${checkouts}，${batch.length} 项，花费 ${authoritativeSpend}，累计 ${totalSpent}）`, 'success');
+      return true;
+    }
+    const failReason = String(res?.reason || 'checkout_failed');
+    checkoutFailed += 1;
+    for (const it of batch) {
+      it.action = 'checkout_failed';
+      it.reason = failReason;
+      failed += 1;
+    }
+    log(`❌ 购物车结账失败（${failReason}，影响 ${batch.length} 项）`, 'error');
+    return false;
+  };
+
   for (let page = 1; page <= maxPages; page += 1) {
     checkStop();
     pageNo = page;
     pagesScanned += 1;
+    if (onPageStartFn) {
+      await onPageStartFn({ page, cells });
+    }
+    let preInspected = null;
+    if (inspectPageFn) {
+      const batchRes = await inspectPageFn(cells.map((c) => ({ ...c, page })), { page });
+      if (Array.isArray(batchRes)) preInspected = batchRes;
+      else if (batchRes && typeof batchRes === 'object') preInspected = cells.map((c) => batchRes[c.index] ?? batchRes[`${c.row}_${c.col}`]);
+    }
     const pageKeys = [];
     const signatureCells = [];
     let addedKeys = 0;
+    let pageAvailable = 0;
+    let unavailableStreak = 0;
     let hardStop = '';
 
     for (const cell of cells) {
       checkStop();
       const cellCtx = { ...cell, page };
-      const raw = await options.inspectCell(cellCtx);
+      let raw;
+      if (preInspected && preInspected[cell.index] !== undefined) {
+        raw = preInspected[cell.index];
+      } else if (inspectCellFn) {
+        raw = await inspectCellFn(cellCtx);
+      } else {
+        raw = { status: 'empty' };
+      }
       inspected += 1;
       const info = normalizeCellInfo(raw, cell);
 
@@ -306,6 +425,7 @@ async function sweepGridShop(sdk, opts = {}) {
       if (seen.has(dedupeKey)) {
         duplicates += 1;
         skipped += 1;
+        unavailableStreak = 0;
         const prev = seen.get(dedupeKey);
         if (prev && Array.isArray(prev.seenOnPages) && !prev.seenOnPages.includes(page)) prev.seenOnPages.push(page);
         continue;
@@ -342,8 +462,19 @@ async function sweepGridShop(sdk, opts = {}) {
         item.action = 'skipped';
         item.reason = `status:${info.status}`;
         skipped += 1;
+        if (unavailableSet.has(info.status)) {
+          unavailableStreak += 1;
+          if (stopAfterConsecutiveUnavailable > 0 && unavailableStreak >= stopAfterConsecutiveUnavailable) {
+            hardStop = 'trailing_unavailable';
+            break;
+          }
+        } else {
+          unavailableStreak = 0;
+        }
         continue;
       }
+      unavailableStreak = 0;
+      pageAvailable += 1;
       if (filterFn) {
         let keep = false;
         try {
@@ -378,7 +509,7 @@ async function sweepGridShop(sdk, opts = {}) {
           continue;
         }
       }
-      if (purchased >= maxPurchases) {
+      if ((purchased + pendingCart.length) >= maxPurchases) {
         item.action = 'skipped';
         item.reason = 'max_purchases';
         skipped += 1;
@@ -408,7 +539,13 @@ async function sweepGridShop(sdk, opts = {}) {
         if (ok) {
           spend = Number(res?.spend);
           if (verifyEnabled) {
-            const afterRaw = await options.inspectCell({ ...cell, page, verify: true });
+            let afterRaw;
+            if (inspectCellFn) {
+              afterRaw = await inspectCellFn({ ...cell, page, verify: true });
+            } else if (inspectPageFn) {
+              const br = await inspectPageFn([{ ...cell, page, verify: true }], { page, verify: true });
+              afterRaw = Array.isArray(br) ? br[0] : (br?.[cell.index] ?? br?.[`${cell.row}_${cell.col}`]);
+            }
             const afterInfo = normalizeCellInfo(afterRaw, cell);
             let verified;
             if (verifyFn) {
@@ -431,18 +568,34 @@ async function sweepGridShop(sdk, opts = {}) {
 
       if (ok) {
         const realSpend = Number.isFinite(spend) ? spend : (Number.isFinite(info.price) ? info.price : 0);
-        item.action = 'purchased';
-        item.reason = '';
-        item.verified = verifyEnabled ? true : null;
-        item.spend = realSpend;
-        totalSpent += realSpend;
-        if (budgetLimit > 0) remainingBudget -= realSpend;
-        purchased += 1;
-        log(`✅ 已扫空 ${item.key || item.label || item.region}（花费 ${realSpend}，累计 ${totalSpent}）`, 'success');
-        if (purchased >= maxPurchases) { hardStop = 'max_purchases'; break; }
+        if (isCartMode) {
+          item.action = 'staged';
+          item.reason = '';
+          item.verified = verifyEnabled ? true : null;
+          item.spend = realSpend;
+          if (budgetLimit > 0) remainingBudget -= realSpend;
+          staged += 1;
+          pendingCart.push(item);
+          log(`🛒 已加入批量购物车 ${item.key || item.label || item.region}（当前车内 ${pendingCart.length} 项）`, 'info');
+          if (maxCartSize > 0 && pendingCart.length >= maxCartSize) {
+            const flushed = await flushCart('cart_full');
+            if (!flushed) { hardStop = 'checkout_failed'; break; }
+          }
+          if ((purchased + pendingCart.length) >= maxPurchases) { hardStop = 'max_purchases'; break; }
+        } else {
+          item.action = 'purchased';
+          item.reason = '';
+          item.verified = verifyEnabled ? true : null;
+          item.spend = realSpend;
+          totalSpent += realSpend;
+          if (budgetLimit > 0) remainingBudget -= realSpend;
+          purchased += 1;
+          log(`✅ 已扫空 ${item.key || item.label || item.region}（花费 ${realSpend}，累计 ${totalSpent}）`, 'success');
+          if (purchased >= maxPurchases) { hardStop = 'max_purchases'; break; }
+        }
       } else {
-        item.action = 'purchase_failed';
-        item.reason = failReason || 'purchase_failed';
+        item.action = isCartMode ? 'select_failed' : 'purchase_failed';
+        item.reason = failReason || (isCartMode ? 'select_failed' : 'purchase_failed');
         item.verified = verifyEnabled ? false : null;
         failed += 1;
         if (verifyEnabled) unverified += 1;
@@ -463,6 +616,11 @@ async function sweepGridShop(sdk, opts = {}) {
 
     if (hardStop) {
       endReason = hardStop;
+      break;
+    }
+
+    if (stopOnAllSkippedPage && pageAvailable === 0) {
+      endReason = 'all_skipped_page';
       break;
     }
 
@@ -512,12 +670,22 @@ async function sweepGridShop(sdk, opts = {}) {
 
   if (pageNo === 0) endReason = 'no_pages';
 
+  // Final cart checkout flush (only when items were actually staged and not dryRun)
+  if (isCartMode && !dryRun && pendingCart.length > 0) {
+    const flushed = await flushCart('sweep_complete');
+    if (!flushed) endReason = 'checkout_failed';
+  }
+
   return {
-    ok: failed === 0,
+    ok: failed === 0 && checkoutFailed === 0,
+    mode: isCartMode ? 'cart' : 'immediate',
     dryRun,
     pagesScanned,
     inspected,
     purchased,
+    staged,
+    checkouts,
+    checkoutFailed,
     skipped,
     failed,
     unverified,

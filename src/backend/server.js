@@ -12,6 +12,9 @@ const { createCustomNodeStore } = require('./custom-nodes');
 const { createStorage, mimeOf } = require('./storage');
 const { createCollectionStore } = require('./collections');
 const { createAgentBridge } = require('./agent-bridge');
+const { createProviderCatalog } = require('./provider-catalog');
+const { createAgentSessionStore } = require('./agent-sessions');
+const { createAssistantController } = require('./assistant');
 const llm = require('./llm');
 const { createRunner } = require('./runner');
 const { createScheduler } = require('./scheduler');
@@ -24,6 +27,7 @@ const { sendError, serveFile, safeJoin } = require('./http/util');
 const { createRouter } = require('./http/router');
 const { registerSystemRoutes } = require('./routes/system');
 const { registerLibraryRoutes } = require('./routes/library');
+const { registerKnowledgeRoutes } = require('./routes/knowledge');
 const { registerFlowRoutes } = require('./routes/flows');
 const { registerRunRoutes } = require('./routes/runs');
 const { registerAssetRoutes } = require('./routes/assets');
@@ -45,6 +49,9 @@ const { createDemoRecorder } = require('./demo-recorder');
 const { registerDemoRecorderRoutes } = require('./routes/demo-recorder');
 const { createBenchmarkStore } = require('./benchmarks');
 const { registerBenchmarkRoutes } = require('./routes/benchmarks');
+const { createUiGraphStore } = require('./ui-graphs');
+const { createUiGraphRecorder } = require('./ui-graph-recorder');
+const { registerUiGraphRoutes } = require('./routes/ui-graphs');
 const { createNotificationService } = require('./notifications');
 const { createChildSessionManager } = require('./child-session');
 const { registerChildSessionRoutes } = require('./routes/child-session');
@@ -121,7 +128,8 @@ async function startBackendServer({
   const sidecarStore = createSidecarStore({ dataDir: DATA_DIR, broadcast });
   const notificationService = createNotificationService({ dataDir: DATA_DIR });
   const childSession = createChildSessionManager({ dataDir: DATA_DIR, projectRoot: ROOT_DIR, broadcast });
-  const runner = createRunner({ storage, configStore, llm, broadcast, sidecarStore, notificationService, childSessionManager: childSession });
+  const uiGraphStore = createUiGraphStore(DATA_DIR);
+  const runner = createRunner({ storage, configStore, llm, broadcast, sidecarStore, notificationService, childSessionManager: childSession, uiGraphStore });
   const scheduler = createScheduler({ dataDir: DATA_DIR, runner, storage, broadcast });
   const autoTaskManager = createAutoTaskManager({
     dataDir: DATA_DIR,
@@ -149,8 +157,61 @@ async function startBackendServer({
     max_duration_sec: 120,
     record_audio: true,
   };
+  const uiGraphRecorderContext = {
+    project: 'global',
+    graph_id: 'default',
+    window_title: '',
+    mode: 'auto',
+    max_settle_ms: 8000,
+    merge_into_existing: true,
+  };
   let demoRecorder = null;
+  let uiGraphRecorder = null;
   runner.setCustomHotkeyHandler(async (action, combo) => {
+    if (action === 'toggle_uigraph_record') {
+      if (!uiGraphRecorder) return { ok: false, detail: '界面录图服务未就绪' };
+      try {
+        const cur = uiGraphRecorder.status();
+        if (cur.recording) {
+          const stopped = await uiGraphRecorder.stop({ apply_to_graph: true });
+          void runner.beep?.();
+          const s = stopped?.summary || {};
+          return {
+            ok: true,
+            detail: `界面录图已停止并合成：${s.clusters_found || 0} 界面 / +${s.added_edges || 0} 条边（$back=${s.dynamic_back_edges || 0}）`,
+          };
+        }
+        const started = await uiGraphRecorder.start({ ...uiGraphRecorderContext });
+        void runner.beep?.();
+        const st = started?.status || {};
+        return {
+          ok: true,
+          detail: `开始界面录图（${st.mode === 'manual' ? '手动打点' : '自动跟手'}）「${st.window_title || '焦点窗口'}」（再按 ${combo || 'F6'} 停止）`,
+        };
+      } catch (e) {
+        return { ok: false, detail: `界面录图切换失败：${e.message || e}` };
+      }
+    }
+    if (action === 'uigraph_capture_screen' || action === 'uigraph_capture_standalone') {
+      if (!uiGraphRecorder) return { ok: false, detail: '界面录图服务未就绪' };
+      const cur = uiGraphRecorder.status();
+      if (!cur.recording) return { ok: false, detail: '当前未在界面录图中（请先按 F6 开始录制）' };
+      try {
+        const res = await uiGraphRecorder.captureCurrent({ linkPrevious: action === 'uigraph_capture_screen' });
+        void runner.beep?.();
+        return { ok: Boolean(res?.ok), detail: res?.message || (res?.ok ? '已捕获当前界面' : '捕获失败') };
+      } catch (e) {
+        return { ok: false, detail: `手动打点失败：${e.message || e}` };
+      }
+    }
+    if (action === 'uigraph_undo_step') {
+      if (!uiGraphRecorder) return { ok: false, detail: '界面录图服务未就绪' };
+      const cur = uiGraphRecorder.status();
+      if (!cur.recording) return { ok: false, detail: '当前未在界面录图中' };
+      const res = uiGraphRecorder.undoLast();
+      if (res?.ok) void runner.beep?.();
+      return { ok: Boolean(res?.ok), detail: res?.message || '已撤销上一步' };
+    }
     if (action === 'toggle_demo_record') {
       if (!demoRecorder) return { ok: false, detail: '示教录制服务未就绪' };
       try {
@@ -260,13 +321,19 @@ async function startBackendServer({
     collectionStore,
     configStore,
     runner,
+    uiGraphStore,
     broadcast,
   });
+  let supervisor = null;
+  let assistantController = null;
   const liveDebug = createLiveDebugManager({
     dataDir: DATA_DIR,
     storage,
     runner,
     agentBridge,
+    uiGraphStore,
+    configStore,
+    getAssistantController: () => assistantController,
     broadcast,
   });
   demoRecorder = createDemoRecorder({
@@ -275,18 +342,67 @@ async function startBackendServer({
     broadcast,
   });
   const benchmarkStore = createBenchmarkStore({ dataDir: DATA_DIR });
-  let supervisor = null;
+  uiGraphRecorder = createUiGraphRecorder({
+    uiGraphStore,
+    winhelper: runner.winhelper,
+    configStore,
+    ocrFn: async (captureId, region, ocrOpts = {}) => {
+      const cfg = configStore.getSettings?.() || {};
+      const { ocrShm, ocrFile } = require('../engine/ocr');
+      const visionBackend = require('../engine/vision-backend');
+      const proPath = cfg.vision_pro_path || '';
+      if ((cfg.ocr_backend || 'auto') !== 'winrt' && visionBackend.isProAvailable(proPath)) {
+        try {
+          const shm = await runner.winhelper.call('export_capture_shm', { captureId, region: region || '', slot: 'uigraph_rec' }, 6000);
+          if (shm?.ok && shm.shmName) {
+            const res = await ocrShm(shm.shmName, { backend: cfg.ocr_backend || 'auto', modelDir: cfg.ocr_model_dir || '', accurateModelDir: cfg.ocr_model_dir_accurate || '', visionProPath: proPath, scale: ocrOpts.scale || 2 });
+            if (res?.ok) return res.lines || [];
+          }
+        } catch { /* fallback */ }
+      }
+      const crop = await runner.winhelper.call('save_ocr_crop', { captureId, region: region || '', scale: ocrOpts.scale || 2 }, 6000);
+      if (!crop?.path) return [];
+      try {
+        const res = await ocrFile(crop.path, { backend: cfg.ocr_backend || 'auto', modelDir: cfg.ocr_model_dir || '', accurateModelDir: cfg.ocr_model_dir_accurate || '', visionProPath: proPath });
+        return res?.lines || [];
+      } finally {
+        try { fs.unlinkSync(crop.path); } catch { /* ignore */ }
+      }
+    },
+    broadcast,
+  });
   const toolkit = createToolkit({
     storage, projectStore, customNodeStore, collectionStore, agentBridge,
-    runner, configStore, llm, broadcast, childSession, autoTaskManager, liveDebug, demoRecorder, benchmarkStore,
+    runner, configStore, llm, broadcast, childSession, autoTaskManager, liveDebug, demoRecorder, benchmarkStore, uiGraphStore, uiGraphRecorder,
     rootDir: ROOT_DIR,
     onRestartRequest,
     getSupervisor: () => supervisor,
+    getAssistantController: () => assistantController,
   });
   supervisor = createSupervisor({
-    storage, configStore, llm, runner, toolkit, broadcast, dataDir: DATA_DIR, agentBridge,
+    storage, configStore, llm, runner, toolkit, broadcast, dataDir: DATA_DIR, agentBridge, uiGraphStore,
+    getAssistantController: () => assistantController,
   });
   runner.setReviewHandler((payload) => supervisor.review(payload));
+  const providerCatalog = createProviderCatalog({ dataDir: DATA_DIR });
+  const agentSessionStore = createAgentSessionStore({
+    dataDir: DATA_DIR,
+    storage,
+    broadcast,
+  });
+  assistantController = createAssistantController({
+    storage,
+    projectStore,
+    uiGraphStore,
+    collectionStore,
+    agentBridge,
+    configStore,
+    llm,
+    runner,
+    toolkit,
+    sessionStore: agentSessionStore,
+    broadcast,
+  });
   const routeRecorder = createRouteRecorder({
     dataDir: DATA_DIR,
     configStore,
@@ -296,6 +412,7 @@ async function startBackendServer({
   const router = createRouter();
   registerSystemRoutes(router);
   registerLibraryRoutes(router);
+  registerKnowledgeRoutes(router);
   registerFlowRoutes(router);
   registerRunRoutes(router);
   registerAssetRoutes(router);
@@ -314,6 +431,7 @@ async function startBackendServer({
   registerRouteStudioRoutes(router);
   registerDemoRecorderRoutes(router);
   registerBenchmarkRoutes(router);
+  registerUiGraphRoutes(router);
   registerChildSessionRoutes(router);
 
   let server = null;
@@ -339,6 +457,7 @@ async function startBackendServer({
     supervisor?.shutdown();
     agentBridge?.shutdown();
     routeRecorder?.shutdown();
+    uiGraphRecorder?.shutdown();
     await demoRecorder?.shutdown();
     await sidecarStore?.shutdown();
     await childSession?.shutdown();
@@ -370,6 +489,9 @@ async function startBackendServer({
     collectorContext,
     demoContext,
     agentBridge,
+    providerCatalog,
+    agentSessionStore,
+    assistantController,
     configStore,
     llm,
     runner,
@@ -382,6 +504,9 @@ async function startBackendServer({
     routeRecorder,
     demoRecorder,
     benchmarkStore,
+    uiGraphStore,
+    uiGraphRecorder,
+    uiGraphRecorderContext,
     notificationService,
     childSession,
     broadcast,
@@ -462,6 +587,40 @@ async function startBackendServer({
         sendError(res, 404, '协作任务文件不存在');
         return;
       }
+      if (method === 'GET' && pathname.startsWith('/media/knowledge/')) {
+        const rest = pathname.slice('/media/knowledge/'.length);
+        const parts = rest.split('/').filter(Boolean);
+        if (parts.length !== 2) { sendError(ctx.res, 404, '知识库图片不存在'); return; }
+        let seg = '';
+        let file = '';
+        try {
+          seg = decodeURIComponent(parts[0]).replace(/[^A-Za-z0-9_-]/g, '_');
+          file = path.basename(decodeURIComponent(parts[1]));
+        } catch {
+          sendError(ctx.res, 400, '无效的图片路径');
+          return;
+        }
+        if (!file || !/\.(png|jpg|jpeg|webp|gif)$/i.test(file)) {
+          sendError(ctx.res, 403, '仅允许预览图片类知识库附件');
+          return;
+        }
+        const fp = safeJoin(projectStore.KNOWLEDGE_DIR, path.join(seg, 'media', file));
+        if (fp && await serveFile(res, fp, mimeOf(fp))) return;
+        sendError(ctx.res, 404, '知识库图片不存在');
+        return;
+      }
+      if (method === 'GET' && pathname.startsWith('/media/user-data/')) {
+        let rel = '';
+        try { rel = decodeURIComponent(pathname.slice('/media/user-data/'.length)); } catch { rel = ''; }
+        if (!rel || !/\.(png|jpg|jpeg|webp|gif|svg)$/i.test(rel)) {
+          sendError(res, 403, '仅允许预览图片类用户数据资源');
+          return;
+        }
+        const fp = safeJoin(path.join(DATA_DIR, 'user-data'), rel);
+        if (fp && await serveFile(res, fp, mimeOf(fp))) return;
+        sendError(res, 404, '用户数据图片不存在');
+        return;
+      }
 
       if (await router.dispatch(req, res, url, services)) return;
 
@@ -475,6 +634,12 @@ async function startBackendServer({
         const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
         const target = safeJoin(UI_DIST_DIR, rel);
         if (target && await serveFile(res, target)) return;
+        const isStaticAsset = pathname.startsWith('/assets/')
+          || /\.(js|mjs|css|map|png|jpg|jpeg|webp|gif|svg|ico|woff2?|ttf|json)$/i.test(pathname);
+        if (isStaticAsset) {
+          sendError(res, 404, `静态资源不存在: ${pathname}`);
+          return;
+        }
         const fallback = path.join(UI_DIST_DIR, 'index.html');
         if (await serveFile(res, fallback, 'text/html; charset=utf-8')) return;
       }

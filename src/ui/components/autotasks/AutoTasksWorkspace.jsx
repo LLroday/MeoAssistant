@@ -5,11 +5,21 @@ import { formatDuration, uid } from '../../helpers.js';
 import { resolveInitialOptionValues } from '../common/OptionForm.jsx';
 import AutoTasksOverview from './AutoTasksOverview.jsx';
 import AutoTaskEditor from './AutoTaskEditor.jsx';
+import QuickAutoTaskConfigModal from './QuickAutoTaskConfigModal.jsx';
 import {
   TASK_COLORS,
   computeTaskExecPlan,
   formatExecModeMeta as formatExecModeMetaBase,
 } from './autoTaskHelpers.js';
+
+const AT_COLLAPSE_KEY = 'meo_at_collapsed_parents';
+function loadCollapsedParents() {
+  try {
+    return JSON.parse(localStorage.getItem(AT_COLLAPSE_KEY) || '{}') || {};
+  } catch {
+    return {};
+  }
+}
 
 export default function AutoTasksWorkspace({
   snapshot = { tasks: [], active_executions: [], pending_shutdown: null },
@@ -21,9 +31,13 @@ export default function AutoTasksWorkspace({
   projects = [],
   flows = [],
   onOpenRunLogs,
+  onOpenRouteStudio = null,
   childSessionStatus = null,
   onOpenChildSession,
   onToggleChildPreview,
+  onExportBundle = null,
+  onImportBundle = null,
+  onSendToReview = null,
   toast,
 }) {
   const tasks = Array.isArray(snapshot?.tasks) ? snapshot.tasks : [];
@@ -37,6 +51,7 @@ export default function AutoTasksWorkspace({
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState('');
   const [filterKind, setFilterKind] = useState('all'); // 'all' | 'main' | 'sub' | 'enabled'
+  const [filterProject, setFilterProject] = useState('all');
   const [now, setNow] = useState(() => Date.now());
   const [expandedSteps, setExpandedSteps] = useState({});
   const [flowPickerOpen, setFlowPickerOpen] = useState(false);
@@ -45,6 +60,8 @@ export default function AutoTasksWorkspace({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [dragIdx, setDragIdx] = useState(null);
   const [dragOverIdx, setDragOverIdx] = useState(null);
+  const [collapsedParents, setCollapsedParents] = useState(loadCollapsedParents);
+  const [quickConfigTaskId, setQuickConfigTaskId] = useState('');
 
   // Lazy cache for full flow definitions (to render OptionForm per queue step)
   const [flowDetailCache, setFlowDetailCache] = useState({});
@@ -354,6 +371,10 @@ export default function AutoTasksWorkspace({
       const saved = await handleSave();
       if (!saved) return;
     }
+    if (typeof onExportBundle === 'function') {
+      onExportBundle({ auto_task_id: task.id, name: task.name || task.id });
+      return;
+    }
     try {
       const doc = await api.exportAutoTask(task.id);
       const blob = new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json;charset=utf-8' });
@@ -370,9 +391,13 @@ export default function AutoTasksWorkspace({
     } catch (err) {
       toast?.(`导出失败：${err.message}`, 'error');
     }
-  }, [draft?.id, dirty, handleSave, toast]);
+  }, [draft?.id, dirty, handleSave, onExportBundle, toast]);
 
   const handleImport = useCallback(() => {
+    if (typeof onImportBundle === 'function') {
+      onImportBundle();
+      return;
+    }
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = '.json,.meoauto.json';
@@ -393,7 +418,7 @@ export default function AutoTasksWorkspace({
       }
     };
     input.click();
-  }, [applyServerSnapshot, toast]);
+  }, [applyServerSnapshot, onImportBundle, toast]);
 
   const handleCancelShutdown = useCallback(async () => {
     try {
@@ -405,11 +430,40 @@ export default function AutoTasksWorkspace({
     }
   }, [applyServerSnapshot, toast]);
 
+  const handleResetCheckpoint = useCallback(async (taskId, e) => {
+    e?.stopPropagation?.();
+    try {
+      const res = await api.resetAutoTaskCheckpoint(taskId);
+      applyServerSnapshot(res);
+      toast?.('已重置今日周期进度，下次运行将从第 1 步开始', 'success');
+    } catch (err) {
+      toast?.(`重置进度失败：${err.message}`, 'error');
+    }
+  }, [applyServerSnapshot, toast]);
+
+  const toggleCollapseParent = useCallback((taskId, e) => {
+    e?.stopPropagation?.();
+    setCollapsedParents((prev) => {
+      const next = { ...prev, [taskId]: !prev[taskId] };
+      try { localStorage.setItem(AT_COLLAPSE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  }, []);
+
+  const handleSaveFlowOptions = useCallback(async (flowId, nextVals) => {
+    if (!flowId) return;
+    await api.saveOptionValues(flowId, nextVals);
+    setFlowDetailCache((prev) => {
+      const cur = prev[flowId];
+      if (!cur) return prev;
+      return { ...prev, [flowId]: { ...cur, option_values: { ...(cur.option_values || {}), ...nextVals } } };
+    });
+  }, []);
+
   // Step manipulation helpers
   const addFlowStep = useCallback((flow) => {
     if (!flow) return;
     const stepId = uid('step');
-    const cachedFull = flowDetailCache[flow.id];
     const step = {
       id: stepId,
       type: 'flow',
@@ -420,34 +474,22 @@ export default function AutoTasksWorkspace({
       project: flow.project || 'global',
       execution_mode: flow.supports_child_session === false ? 'local' : 'inherit',
       input_mode: '',
-      use_custom_options: true, // Default enabled, pre-filled with flow defaults
-      options: cachedFull ? resolveInitialOptionValues(cachedFull) : {},
+      use_custom_options: false, // Default: dynamically inherit latest flow defaults (zero duplicate maintenance!)
+      options: {},
       repeat_count: 1,
       delay_before_sec: 0,
       delay_after_sec: 0,
       on_error: 'continue',
       retry_count: 1,
     };
-    patchDraft((prev) => ({ ...prev, steps: [...(prev.steps || []), step] }));
+    patchDraft((prev) => ({
+      ...prev,
+      project: prev.project || (flow.project && flow.project !== 'global' ? flow.project : prev.project || ''),
+      steps: [...(prev.steps || []), step],
+    }));
     setFlowPickerOpen(false);
-    // Load flow detail in background and seed default values cleanly if untouched
-    void ensureFlowLoaded(flow.id).then((loaded) => {
-      if (!loaded) return;
-      const defs = resolveInitialOptionValues(loaded);
-      if (Object.keys(defs).length === 0) return;
-      setDraft((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          steps: (prev.steps || []).map((s) => (
-            s.id === stepId && Object.keys(s.options || {}).length === 0
-              ? { ...s, options: defs }
-              : s
-          )),
-        };
-      });
-    });
-  }, [flowDetailCache, patchDraft, ensureFlowLoaded]);
+    void ensureFlowLoaded(flow.id);
+  }, [patchDraft, ensureFlowLoaded]);
 
   const addSubAutoTaskStep = useCallback(() => {
     const candidates = tasks.filter((t) => t.id !== draft?.id);
@@ -541,13 +583,14 @@ export default function AutoTasksWorkspace({
     }
   }, [expandedSteps, ensureFlowLoaded]);
 
-  // Hierarchical tree list
+  // Hierarchical collapsible tree list
   const treeItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     const filtered = tasks.filter((t) => {
       if (filterKind === 'main' && t.kind !== 'main') return false;
       if (filterKind === 'sub' && t.kind !== 'sub') return false;
       if (filterKind === 'enabled' && !t.enabled) return false;
+      if (filterProject !== 'all' && (t.project || 'global') !== filterProject) return false;
       if (q && !`${t.name} ${t.description || ''}`.toLowerCase().includes(q)) return false;
       return true;
     });
@@ -564,17 +607,29 @@ export default function AutoTasksWorkspace({
     }
     const flat = [];
     const visited = new Set();
+    const markSubtreeHidden = (parentId) => {
+      for (const k of childrenByParent.get(parentId) || []) {
+        if (visited.has(k.id)) continue;
+        visited.add(k.id);
+        markSubtreeHidden(k.id);
+      }
+    };
     const walk = (node, depth) => {
       if (visited.has(node.id)) return;
       visited.add(node.id);
-      flat.push({ task: node, depth });
       const kids = childrenByParent.get(node.id) || [];
-      for (const k of kids) walk(k, depth + 1);
+      const isCollapsed = !q && Boolean(collapsedParents[node.id]) && kids.length > 0;
+      flat.push({ task: node, depth, childCount: kids.length, isCollapsed });
+      if (isCollapsed) {
+        markSubtreeHidden(node.id);
+      } else {
+        for (const k of kids) walk(k, depth + 1);
+      }
     };
     for (const r of roots) walk(r, 0);
     for (const t of filtered) if (!visited.has(t.id)) walk(t, 0);
     return flat;
-  }, [tasks, search, filterKind]);
+  }, [tasks, search, filterKind, filterProject, collapsedParents]);
 
   // Active / Armed Auto Tasks for right monitor panel in Overview mode
   const runningTaskIds = useMemo(() => new Set(activeExecutions.map((e) => e.task_id)), [activeExecutions]);
@@ -666,6 +721,16 @@ export default function AutoTasksWorkspace({
           setSearch={setSearch}
           filterKind={filterKind}
           setFilterKind={setFilterKind}
+          filterProject={filterProject}
+          setFilterProject={setFilterProject}
+          projects={projects}
+          projectMap={projectMap}
+          handleResetCheckpoint={handleResetCheckpoint}
+          toggleCollapseParent={toggleCollapseParent}
+          onOpenQuickConfig={(taskId, e) => {
+            e?.stopPropagation?.();
+            setQuickConfigTaskId(taskId);
+          }}
           childOnline={childOnline}
           childAutoConnect={childAutoConnect}
           childSessionStatus={childSessionStatus}
@@ -686,6 +751,7 @@ export default function AutoTasksWorkspace({
           onRunScheduleNow={onRunScheduleNow}
           onCancelSchedule={onCancelSchedule}
           onCancelAllSchedules={onCancelAllSchedules}
+          onSendToReview={onSendToReview}
         />
       ) : (
         <AutoTaskEditor
@@ -749,8 +815,28 @@ export default function AutoTasksWorkspace({
           removeStep={removeStep}
           toggleStepExpand={toggleStepExpand}
           ensureFlowLoaded={ensureFlowLoaded}
+          handleResetCheckpoint={handleResetCheckpoint}
+          selectedServerTask={selectedServerTask}
+          toggleCollapseParent={toggleCollapseParent}
+          onSaveFlowOptions={handleSaveFlowOptions}
+          onOpenRouteStudio={onOpenRouteStudio}
           onOpenRunLogs={onOpenRunLogs}
           onToggleChildPreview={onToggleChildPreview}
+        />
+      )}
+
+      {quickConfigTaskId && taskMap.get(quickConfigTaskId) && (
+        <QuickAutoTaskConfigModal
+          task={taskMap.get(quickConfigTaskId)}
+          taskMap={taskMap}
+          flowMap={flowMap}
+          flowDetailCache={flowDetailCache}
+          flowLoadErrors={flowLoadErrors}
+          ensureFlowLoaded={ensureFlowLoaded}
+          onSaveFlowOptions={handleSaveFlowOptions}
+          onRunTask={handleRunTaskById}
+          onOpenRouteStudio={onOpenRouteStudio}
+          onClose={() => setQuickConfigTaskId('')}
         />
       )}
     </div>

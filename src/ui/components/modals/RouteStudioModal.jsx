@@ -61,7 +61,6 @@ export default function RouteStudioModal({
   const [hotspots, setHotspots] = useState([]);
   const [optimizing, setOptimizing] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [smoothingPath, setSmoothingPath] = useState('');
 
   // Live 3D Recorder state
   const [recStatus, setRecStatus] = useState({ recording: false });
@@ -71,9 +70,15 @@ export default function RouteStudioModal({
   const [recProject, setRecProject] = useState(selectedProjectId || '');
   const [recFlowId, setRecFlowId] = useState(selectedFlowId || '');
   const [recMinDist, setRecMinDist] = useState(26);
-  const [recHz, setRecHz] = useState(2.5);
+  const [recHz, setRecHz] = useState(3);
+  const [recVerticalMode, setRecVerticalMode] = useState('hold'); // 'hold' | 'multi_jump'
+  const [recUpRateMps, setRecUpRateMps] = useState(8);
+  const [recJumpHeightM, setRecJumpHeightM] = useState(3.5);
+  const [recMinimapRegion, setRecMinimapRegion] = useState('');
+  const [recLockPitch, setRecLockPitch] = useState(true);
+  const [recProbe, setRecProbe] = useState(null);
+  const [recProbing, setRecProbing] = useState(false);
   const [recBusy, setRecBusy] = useState(false);
-  const [stopWithSmooth, setStopWithSmooth] = useState(true);
 
   // Interactive Canvas Pan/Zoom & Node Drag state
   const [zoom, setZoom] = useState(1);
@@ -153,8 +158,8 @@ export default function RouteStudioModal({
         setRouteDoc(res.route);
         const coarse = res.route.map?.coarseDataPath;
         const fine = res.route.map?.fineDataPath;
-        if (coarse) setPreviewUrl(`/api/user-data/file?path=${encodeURIComponent(coarse)}`);
-        if (fine) setFinePreviewUrl(`/api/user-data/file?path=${encodeURIComponent(fine)}`);
+        if (coarse) setPreviewUrl(api.authUrl(`/media/user-data/${coarse.split('/').map(encodeURIComponent).join('/')}`));
+        if (fine) setFinePreviewUrl(api.authUrl(`/media/user-data/${fine.split('/').map(encodeURIComponent).join('/')}`));
       }
     } catch { /* ignore */ }
   }, []);
@@ -282,20 +287,6 @@ export default function RouteStudioModal({
     }
   };
 
-  const handleSmoothFile = async (relPath) => {
-    setSmoothingPath(relPath);
-    try {
-      const res = await api.routeSmooth({ path: relPath, maxSegmentPx: 110, cornerRoundDeg: 50, passes: 1 });
-      toast?.(`平滑完成：急弯 ${res.beforeStats?.sharpTurnCount ?? '?'} → ${res.afterStats?.sharpTurnCount ?? '?'}，已保存至 ${res.path}`, 'success');
-      await loadList();
-      if (res.path) await openRouteFile(res.path);
-    } catch (e) {
-      toast?.(`平滑处理失败：${e.message}`, 'error');
-    } finally {
-      setSmoothingPath('');
-    }
-  };
-
   const handleOptimizeRoute = async () => {
     if (!routeDoc) return;
     setOptimizing(true);
@@ -320,7 +311,7 @@ export default function RouteStudioModal({
     }
   };
 
-  const handleSaveRoute = async (withSmooth = false) => {
+  const handleSaveRoute = async () => {
     if (!routeDoc) return;
     setSaving(true);
     try {
@@ -330,7 +321,7 @@ export default function RouteStudioModal({
         const cleanStem = stem.includes('/') ? stem : `routes/${stem}`;
         targetPath = `${cleanStem}.meoroute.json`;
       }
-      const res = await api.routeSave({ path: targetPath, route: routeDoc, smooth: withSmooth });
+      const res = await api.routeSave({ path: targetPath, route: routeDoc, smooth: false });
       setActivePath(res.path);
       setRouteDoc(res.route);
       setRouteStats(res.stats);
@@ -345,6 +336,41 @@ export default function RouteStudioModal({
   };
 
   // Live 3D Recorder controls
+  const handleProbeLocation = async () => {
+    const preset = mapPresets.find((p) => p.id === recPresetId) || mapPresets[0];
+    if (!preset) {
+      toast?.('请先在「地图」标签页上传至少一张底图', 'warn');
+      return;
+    }
+    setRecProbing(true);
+    try {
+      const res = await api.routeRecordProbe({
+        windowTitle: recWinTitle,
+        coarseDataPath: preset.coarseDataPath,
+        fineDataPath: preset.fineDataPath,
+        coarseFactor: preset.coarseFactor,
+        fineFactor: preset.fineFactor,
+        metersPerPixel: preset.metersPerPixel || 1,
+        minimapRegion: recMinimapRegion.trim(),
+      });
+      setRecProbe(res);
+      if (res?.found && res?.pose) {
+        if (!routeDoc) {
+          setRouteDoc({ name: preset.name, worldSize: preset.worldSize || 8192, strokes: [] });
+          setPreviewUrl(preset.previewUrl || '');
+          setFinePreviewUrl(preset.finePreviewUrl || '');
+        }
+        toast?.(res.diagnostic || '定位测试成功', 'success');
+      } else {
+        toast?.(res?.diagnostic || '未定位到当前位置，请检查底图与小地图区域', 'warn');
+      }
+    } catch (e) {
+      toast?.(`测试定位失败：${e.message}`, 'error');
+    } finally {
+      setRecProbing(false);
+    }
+  };
+
   const handleStartRecord = async () => {
     const preset = mapPresets.find((p) => p.id === recPresetId) || mapPresets[0];
     if (!preset) {
@@ -364,8 +390,14 @@ export default function RouteStudioModal({
         fineFactor: preset.fineFactor,
         worldSize: preset.worldSize || 8192,
         metersPerPixel: preset.metersPerPixel || 1,
+        minimapRegion: recMinimapRegion.trim(),
         minDistPx: Number(recMinDist) || 26,
-        hz: Number(recHz) || 2.5,
+        hz: Number(recHz) || 3,
+        verticalMode: recVerticalMode,
+        upRateMps: Number(recUpRateMps) || 8,
+        downRateMps: Number(recUpRateMps) || 8,
+        jumpHeightM: Number(recJumpHeightM) || 3.5,
+        lockVerticalPitch: recLockPitch,
       });
       setRecStatus(res.status);
       setRouteDoc(res.route);
@@ -373,7 +405,7 @@ export default function RouteStudioModal({
       setFinePreviewUrl(preset.finePreviewUrl || '');
       setFineLoaded(false);
       setActivePath(res.status?.savePath || '');
-      toast?.('已开始 3D 实时录制：切回游戏移动/升降即可自动采集路点', 'success');
+      toast?.(`已开始 3D 实时录制${res.status?.pitchLock?.enabled ? '（已开启垂直视角锁定）' : ''}：切回游戏移动/升降即可自动采集路点`, 'success');
     } catch (e) {
       toast?.(`启动录制失败：${e.message}`, 'error');
     } finally {
@@ -384,7 +416,7 @@ export default function RouteStudioModal({
   const handleStopRecord = async () => {
     setRecBusy(true);
     try {
-      const res = await api.routeRecordStop({ save: true, smooth: stopWithSmooth });
+      const res = await api.routeRecordStop({ save: true, smooth: false });
       setRecStatus(res.status || { recording: false });
       if (res.saved && res.path) {
         toast?.(`录制已保存至 ${res.path}`, 'success');
@@ -744,14 +776,6 @@ export default function RouteStudioModal({
                         </div>
                         <div className="row gap-6 mt-6" onClick={(e) => e.stopPropagation()}>
                           <button
-                            className="btn tiny"
-                            disabled={smoothingPath === r.path}
-                            onClick={() => handleSmoothFile(r.path)}
-                            title="一键倒圆角 + 长直线插值"
-                          >
-                            <Sparkles size={11} /> 平滑
-                          </button>
-                          <button
                             className="btn tiny ghost"
                             onClick={() => { navigator.clipboard?.writeText(r.path); toast?.('已复制路线路径', 'info'); }}
                           >
@@ -836,7 +860,7 @@ export default function RouteStudioModal({
                       <div key={m.id} className="studio-list-item">
                         <div className="row gap-8">
                           <img
-                            src={m.previewUrl}
+                            src={api.authUrl(m.previewUrl)}
                             alt={m.name}
                             style={{ width: 40, height: 40, borderRadius: 6, objectFit: 'cover', border: '1px solid var(--border)', flexShrink: 0 }}
                           />
@@ -914,24 +938,93 @@ export default function RouteStudioModal({
                       </div>
                       <div className="field" style={{ marginBottom: 0 }}>
                         <label>采样频率 (Hz)</label>
-                        <input className="input" type="number" step={0.5} min={1} max={6} value={recHz} onChange={(e) => setRecHz(Number(e.target.value))} />
+                        <input className="input" type="number" step={0.5} min={1} max={8} value={recHz} onChange={(e) => setRecHz(Number(e.target.value))} />
                       </div>
                     </div>
-                    <button className="btn primary small w-full" disabled={recBusy || !mapPresets.length} onClick={handleStartRecord}>
-                      <Circle size={11} fill="currentColor" /> 开始 3D 实时录制
-                    </button>
+                    <div className="grid-2 gap-6">
+                      <div className="field" style={{ marginBottom: 0 }}>
+                        <label>垂直换算模式</label>
+                        <select className="select" value={recVerticalMode} onChange={(e) => setRecVerticalMode(e.target.value)}>
+                          <option value="hold">持续升降 (飞行/滑翔)</option>
+                          <option value="multi_jump">单/多段跳跃</option>
+                        </select>
+                      </div>
+                      <div className="field" style={{ marginBottom: 0 }}>
+                        {recVerticalMode === 'multi_jump' ? (
+                          <>
+                            <label>单跳高度 (m)</label>
+                            <input className="input" type="number" step={0.5} min={0.5} max={20} value={recJumpHeightM} onChange={(e) => setRecJumpHeightM(Number(e.target.value))} />
+                          </>
+                        ) : (
+                          <>
+                            <label>升降速率 (m/s)</label>
+                            <input className="input" type="number" step={0.5} min={1} max={30} value={recUpRateMps} onChange={(e) => setRecUpRateMps(Number(e.target.value))} />
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>小地图区域 x,y,w,h（留空=自动校准）</label>
+                      <input className="input" placeholder="留空自动识别并校准箭头中心" value={recMinimapRegion} onChange={(e) => setRecMinimapRegion(e.target.value)} />
+                    </div>
+                    <label className="switch-inline" style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                      <input type="checkbox" checked={recLockPitch} onChange={(e) => setRecLockPitch(e.target.checked)} />
+                      录制时锁定垂直视角（RawInput 主动抵消上下漂移，菜单/桌面自动放行）
+                    </label>
+                    <div className="row gap-6">
+                      <button className="btn small" style={{ flex: 1 }} disabled={recProbing || !mapPresets.length} onClick={handleProbeLocation}>
+                        <RefreshCw size={11} /> {recProbing ? '探测中…' : '测试定位'}
+                      </button>
+                      <button className="btn primary small" style={{ flex: 1.4 }} disabled={recBusy || !mapPresets.length} onClick={handleStartRecord}>
+                        <Circle size={11} fill="currentColor" /> 开始 3D 录制
+                      </button>
+                    </div>
+                    {recProbe && (
+                      <div className="studio-rec-grid" style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: 8 }}>
+                        <div className="row gap-8" style={{ alignItems: 'center' }}>
+                          {recProbe.minimapPreview && (
+                            <img
+                              src={recProbe.minimapPreview}
+                              alt="minimap"
+                              style={{ width: 52, height: 52, borderRadius: 6, border: `1px solid ${recProbe.found ? '#10b981' : '#f59e0b'}`, objectFit: 'cover', flexShrink: 0 }}
+                            />
+                          )}
+                          <div style={{ fontSize: 11.5, lineHeight: 1.45, flex: 1 }}>
+                            <div style={{ fontWeight: 700, color: recProbe.found ? '#10b981' : '#f59e0b' }}>
+                              {recProbe.found ? '✅ 定位成功' : '⚠️ 尚未锁定'}
+                            </div>
+                            <div className="muted-sm">{recProbe.diagnostic}</div>
+                            <div className="muted-sm">ROI: {recProbe.minimapRegion} ({recProbe.minimapSource}) · 比例: {recProbe.lockedWorldScale}</div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     <div className="studio-rec-grid">
                       <div>坐标：<b>{recStatus.lastPose?.found ? `${Math.round(recStatus.lastPose.x)}, ${Math.round(recStatus.lastPose.y)}` : '定位中...'}</b></div>
                       <div>进度：<b>{recStatus.strokeCount} 段 / {recStatus.waypointCount} 点</b></div>
-                      <div>↑ 爬升：<b>{recStatus.pendingClimbMs || 0}ms</b></div>
-                      <div>↓ 下降：<b>{recStatus.pendingDescendMs || 0}ms</b></div>
+                      <div>匹配：<b>{recStatus.lastPose?.found ? `${Math.round((recStatus.lastPose.score || 0) * 100)}%` : '--'} ({recStatus.locateHits || 0}/{recStatus.locateAttempts || 0})</b></div>
+                      <div>比例：<b>{recStatus.lockedWorldScale || '--'}</b></div>
+                      <div style={{ gridColumn: '1 / -1' }}>
+                        实时高度变化 ΔZ：<b>{recStatus.pendingDeltaZ > 0 ? `+${recStatus.pendingDeltaZ}m (爬升)` : (recStatus.pendingDeltaZ < 0 ? `${recStatus.pendingDeltaZ}m (下降)` : '0m (平飞)')}</b>
+                      </div>
+                    </div>
+                    <div className="muted-sm" style={{ fontSize: 11 }}>
+                      游戏内热键：<b>Alt+P</b> 暂停/继续 · <b>Alt+M</b> 打标 · <b>Alt+N</b> 新段 · <b>Alt+L</b> 锁垂直视角
                     </div>
                     {recStatus.lastError && (
                       <div className="muted-sm" style={{ color: 'var(--danger)' }}>定位提示：{recStatus.lastError}</div>
                     )}
+                    <label className="switch-inline" style={{ fontSize: 11.5, color: recStatus.pitchLock?.enabled ? '#22d3ee' : 'var(--muted)' }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(recStatus.pitchLock?.enabled)}
+                        onChange={(e) => api.routeRecordPitchLock(e.target.checked).then(pollRecStatus)}
+                      />
+                      垂直视角锁定（{recStatus.pitchLock?.enabled ? (recStatus.pitchLock?.activeNow ? `生效中·已抵消 ${recStatus.pitchLock?.canceledDy || 0}px` : '待命·菜单放行') : '已关闭'}）
+                    </label>
                     <div className="row gap-6" style={{ flexWrap: 'wrap' }}>
                       {recStatus.paused ? (
                         <button className="btn small primary" onClick={() => api.routeRecordResume().then(pollRecStatus)}><Play size={12} /> 继续</button>
@@ -939,15 +1032,11 @@ export default function RouteStudioModal({
                         <button className="btn small" onClick={() => api.routeRecordPause().then(pollRecStatus)}><Pause size={12} /> 暂停</button>
                       )}
                       <button className="btn small" onClick={() => api.routeRecordNewStroke().then(pollRecStatus)}><Plus size={12} /> 新路段</button>
-                      <button className="btn small" onClick={() => api.routeRecordMark({ climbMs: 1000, tag: 'climb' }).then(pollRecStatus)}><ArrowUp size={12} /> 标爬升</button>
+                      <button className="btn small" onClick={() => api.routeRecordMark({ deltaZ: 10, tag: 'climb' }).then(pollRecStatus)}><ArrowUp size={12} /> 标+10m</button>
                       <button className="btn small" onClick={() => api.routeRecordMark({ tag: 'landmark' }).then(pollRecStatus)}><Flag size={12} /> 打标</button>
                     </div>
-                    <label className="switch-inline" style={{ fontSize: 11.5, color: 'var(--muted)' }}>
-                      <input type="checkbox" checked={stopWithSmooth} onChange={(e) => setStopWithSmooth(e.target.checked)} />
-                      停止保存时自动平滑/倒圆角
-                    </label>
                     <button className="btn small danger w-full" disabled={recBusy} onClick={handleStopRecord}>
-                      <Square size={11} fill="currentColor" /> 停止并保存 .meoroute.json
+                      <Square size={11} fill="currentColor" /> 停止并 1:1 保存 .meoroute.json
                     </button>
                   </div>
                 )}
@@ -1153,14 +1242,14 @@ export default function RouteStudioModal({
                     {previewUrl ? (
                       <>
                         <img
-                          src={previewUrl}
+                          src={api.authUrl(previewUrl)}
                           alt="map"
                           draggable={false}
                           style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', opacity: 0.94, pointerEvents: 'none' }}
                         />
                         {useFineLayer && (
                           <img
-                            src={finePreviewUrl}
+                            src={api.authUrl(finePreviewUrl)}
                             alt="map-hd"
                             draggable={false}
                             onLoad={() => setFineLoaded(true)}
@@ -1278,8 +1367,8 @@ export default function RouteStudioModal({
                           {/* Waypoint nodes (draggable in select mode, deletable in delete mode) */}
                           {pts.map((p, pIdx) => {
                             const isSel = selectedPt && selectedPt.sIdx === sIdx && selectedPt.pIdx === pIdx;
-                            const hasClimb = (p.climbMs || 0) > 0;
-                            const hasDesc = (p.descendMs || 0) > 0;
+                            const hasClimb = (p.deltaZ || 0) > 0 || (p.climbMs || 0) > 0;
+                            const hasDesc = (p.deltaZ || 0) < 0 || (p.descendMs || 0) > 0;
                             const fill = isSel ? '#ffffff' : (hasClimb ? '#34d399' : (hasDesc ? '#f59e0b' : (pIdx === 0 ? '#22c55e' : color)));
                             const r = isSel ? nodeR * 1.45 : ((hasClimb || hasDesc) && show3DMarkers ? nodeR * 1.2 : nodeR);
                             return (
@@ -1310,6 +1399,27 @@ export default function RouteStudioModal({
                         </g>
                       );
                     })}
+                    {/* Live player position marker (during recording or after probe) */}
+                    {(() => {
+                      const livePose = recStatus.recording ? recStatus.lastPose : (recProbe?.found ? recProbe.pose : null);
+                      if (!livePose || !livePose.found || !Number.isFinite(Number(livePose.x)) || !Number.isFinite(Number(livePose.y))) return null;
+                      const lx = Number(livePose.x);
+                      const ly = Number(livePose.y);
+                      const rOuter = 11 / pxPerWorld;
+                      const rInner = 5.5 / pxPerWorld;
+                      const hdg = Number(livePose.heading);
+                      const hasHdg = Number.isFinite(hdg);
+                      const rad = (hdg - 90) * (Math.PI / 180);
+                      const hx = lx + Math.cos(rad) * (18 / pxPerWorld);
+                      const hy = ly + Math.sin(rad) * (18 / pxPerWorld);
+                      return (
+                        <g style={{ pointerEvents: 'none' }}>
+                          <circle cx={lx} cy={ly} r={rOuter} fill="rgba(16, 185, 129, 0.28)" stroke="#10b981" strokeWidth={1.8 / pxPerWorld} />
+                          {hasHdg && <line x1={lx} y1={ly} x2={hx} y2={hy} stroke="#34d399" strokeWidth={2.2 / pxPerWorld} strokeLinecap="round" />}
+                          <circle cx={lx} cy={ly} r={rInner} fill="#10b981" stroke="#ffffff" strokeWidth={1.6 / pxPerWorld} />
+                        </g>
+                      );
+                    })()}
                   </svg>
 
                   {/* Floating Zoom Controls (Top-Right) */}
@@ -1348,11 +1458,26 @@ export default function RouteStudioModal({
                   <label className="row gap-4" style={{ fontSize: 11.5 }}>Y
                     <input className="input" style={{ width: 68, height: 24 }} type="number" value={selectedPointObj.y} onChange={(e) => updateSelectedPoint({ y: Number(e.target.value) })} />
                   </label>
-                  <label className="row gap-4" style={{ fontSize: 11.5 }}>爬升ms
-                    <input className="input" style={{ width: 64, height: 24 }} type="number" step={100} value={selectedPointObj.climbMs || 0} onChange={(e) => updateSelectedPoint({ climbMs: Number(e.target.value) || 0 })} />
+                  <label className="row gap-4" style={{ fontSize: 11.5 }} title="通用物理高度变化（正数=爬升米数，负数=下降米数，不同游戏自动按各自执行器换算）">ΔZ(m)
+                    <input
+                      className="input"
+                      style={{ width: 66, height: 24 }}
+                      type="number"
+                      step={1}
+                      value={selectedPointObj.deltaZ ?? 0}
+                      onChange={(e) => {
+                        const v = Number(e.target.value) || 0;
+                        updateSelectedPoint({ deltaZ: v === 0 ? undefined : v, climbMs: undefined, descendMs: undefined });
+                      }}
+                    />
                   </label>
-                  <label className="row gap-4" style={{ fontSize: 11.5 }}>下降ms
-                    <input className="input" style={{ width: 64, height: 24 }} type="number" step={100} value={selectedPointObj.descendMs || 0} onChange={(e) => updateSelectedPoint({ descendMs: Number(e.target.value) || 0 })} />
+                  <label className="row gap-4" style={{ fontSize: 11.5 }} title="勾选表示先停住原地升降，不勾选表示边前进边升降">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(selectedPointObj.hover)}
+                      onChange={(e) => updateSelectedPoint({ hover: e.target.checked || undefined })}
+                    />
+                    悬停升降
                   </label>
                   <label className="row gap-4" style={{ fontSize: 11.5 }}>停留s
                     <input className="input" style={{ width: 54, height: 24 }} type="number" step={0.5} value={selectedPointObj.pauseSec || 0} onChange={(e) => updateSelectedPoint({ pauseSec: Number(e.target.value) || 0 })} />

@@ -93,7 +93,7 @@ export default function ArtifactsGalleryModal({
 
   const activeMapUrl = useMemo(() => {
     const withMap = pinArtifacts.find((p) => p.mapPreviewUrl);
-    return withMap?.mapPreviewUrl || '';
+    return api.authUrl(withMap?.mapPreviewUrl || '');
   }, [pinArtifacts]);
 
   const worldSize = useMemo(() => {

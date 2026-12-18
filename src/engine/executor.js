@@ -139,12 +139,16 @@ class ExecContext {
     this.coordRef = null;
     const flowRefW = Number(flow?.target?.reference_width || 0);
     const flowRefH = Number(flow?.target?.reference_height || 0);
+    const flowFit = flow?.target?.coord_fit ? String(flow.target.coord_fit) : undefined;
+    const flowInset = (flow?.target?.coord_inset && typeof flow.target.coord_inset === 'object') ? { ...flow.target.coord_inset } : undefined;
     if (flowRefW > 0 && flowRefH > 0) {
       this.coordRef = {
         refW: Math.round(flowRefW),
         refH: Math.round(flowRefH),
         hwnd: Number(windowInfo?.hwnd || 0),
         source: 'flow_target',
+        ...(flowFit ? { fit: flowFit } : {}),
+        ...(flowInset ? { inset: flowInset } : {}),
       };
     } else if (
       inheritedCoordRef
@@ -241,8 +245,17 @@ class ExecContext {
           const flowRefH = Number(this.flow?.target?.reference_height || 0);
           const ownTitle = resolveWindowTitleExpr((this.flow.target || {}).window_title, this.vars, this.opts, this.params);
           const matchesOwn = !ownTitle || this.targetWindowTitle.toLowerCase().includes(ownTitle.toLowerCase());
+          const flowFit = this.flow?.target?.coord_fit ? String(this.flow.target.coord_fit) : undefined;
+          const flowInset = (this.flow?.target?.coord_inset && typeof this.flow.target.coord_inset === 'object') ? { ...this.flow.target.coord_inset } : undefined;
           this.coordRef = (flowRefW > 0 && flowRefH > 0 && matchesOwn)
-            ? { refW: Math.round(flowRefW), refH: Math.round(flowRefH), hwnd: nextHwnd, source: 'flow_target' }
+            ? {
+              refW: Math.round(flowRefW),
+              refH: Math.round(flowRefH),
+              hwnd: nextHwnd,
+              source: 'flow_target',
+              ...(flowFit ? { fit: flowFit } : {}),
+              ...(flowInset ? { inset: flowInset } : {}),
+            }
             : null;
         } else if (this.coordRef.source === 'flow_target') {
           this.coordRef = { ...this.coordRef, hwnd: nextHwnd };
@@ -259,11 +272,25 @@ class ExecContext {
     this.targetWindowTitle = resolveWindowTitleExpr((this.flow.target || {}).window_title, this.vars, this.opts, this.params);
   }
 
-  setCoordReference(refW, refH, hwnd = 0, source = 'resize') {
+  setCoordReference(refW, refH, hwndOrOpts = 0, source = 'resize', optsArg = null) {
     const rw = Math.round(Number(refW || 0));
     const rh = Math.round(Number(refH || 0));
+    let hwnd = 0;
+    let opts = optsArg;
+    let src = source;
+    if (hwndOrOpts && typeof hwndOrOpts === 'object') {
+      opts = hwndOrOpts;
+      src = String(opts.source || 'script');
+    } else {
+      hwnd = Number(hwndOrOpts || 0);
+    }
     if (rw > 0 && rh > 0) {
-      this.coordRef = { refW: rw, refH: rh, hwnd: Number(hwnd || this.window?.hwnd || 0), source };
+      const next = { refW: rw, refH: rh, hwnd: Number(hwnd || this.window?.hwnd || 0), source: src };
+      if (opts && typeof opts === 'object') {
+        if (opts.fit) next.fit = String(opts.fit);
+        if (opts.inset && typeof opts.inset === 'object') next.inset = { ...opts.inset };
+      }
+      this.coordRef = next;
     } else {
       this.coordRef = null;
     }
@@ -477,38 +504,49 @@ class ExecContext {
     return [Math.round(info.client_x + Number(x || 0)), Math.round(info.client_y + Number(y || 0))];
   }
 
-  async dispatchClick(cx, cy, { button = 'left', double = false, hold = 0.04, mode = '', jitterPx = -1, fromReactor = false, occlusionPolicy = '', restoreBackground = false } = {}) {
+  async dispatchClick(cx, cy, { button = 'left', double = false, hold = 0.04, mode = '', jitterPx = -1, fromReactor = false, occlusionPolicy = '', restoreBackground = false, fast = false, settleMs = -1, doubleGapMs = 0 } = {}) {
     const m = this.effectiveInputMode(mode);
     const hu = this.humanizeProfile();
-    await this.applyPreActionDelay(fromReactor);
-    const effHold = hu.mode !== 'off' && hu.holdJitterPct > 0 ? jitterHoldSec(hold, hu.holdJitterPct) : hold;
-    const hoverSteps = hu.mode !== 'off' && hu.hoverApproach ? (hu.hoverSteps || 2) : 0;
+    const isFast = Boolean(fast);
+    await this.applyPreActionDelay(fromReactor || isFast);
+    const effHold = (!isFast && hu.mode !== 'off' && hu.holdJitterPct > 0) ? jitterHoldSec(hold, hu.holdJitterPct) : hold;
+    const hoverSteps = (!isFast && hu.mode !== 'off' && hu.hoverApproach) ? (hu.hoverSteps || 2) : 0;
+    const effJitter = (jitterPx !== -1) ? jitterPx : (isFast ? 0 : -1);
+    const effSettleMs = (settleMs !== undefined && settleMs !== null && Number(settleMs) >= 0)
+      ? Math.round(Number(settleMs))
+      : (isFast ? 8 : -1);
+    const effDoubleGapMs = Number(doubleGapMs) > 0 ? Math.round(Number(doubleGapMs)) : 0;
 
     if (m === 'cdp' && typeof this.host.cdpClick === 'function') {
       const mapped = (cx !== null && cx !== undefined && cy !== null && cy !== undefined)
         ? this.mapPointToPhysical(cx, cy)
         : { x: 0, y: 0 };
-      const pt = this.applyPointJitter(mapped.x, mapped.y, jitterPx);
-      return this.host.cdpClick(this.cdpConfig(), pt.x, pt.y, button, double, effHold, { hoverSteps });
+      const pt = this.applyPointJitter(mapped.x, mapped.y, effJitter);
+      return this.host.cdpClick(this.cdpConfig(), pt.x, pt.y, button, double, effHold, { hoverSteps, fast: isFast });
     }
     if (m === 'background_msg' && typeof this.host.bgClick === 'function') {
       const info = await this.requireWindow();
       const mapped = (cx !== null && cx !== undefined && cy !== null && cy !== undefined)
         ? this.mapPointToPhysical(cx, cy, info)
         : { x: Math.round((info.client_width || 0) / 2), y: Math.round((info.client_height || 0) / 2) };
-      const pt = this.applyPointJitter(Math.round(mapped.x), Math.round(mapped.y), jitterPx);
-      return this.host.bgClick(info.hwnd, pt.x, pt.y, button, double, effHold, { hoverSteps });
+      const pt = this.applyPointJitter(Math.round(mapped.x), Math.round(mapped.y), effJitter);
+      return this.host.bgClick(info.hwnd, pt.x, pt.y, button, double, effHold, {
+        hoverSteps,
+        fast: isFast,
+        ...(effSettleMs >= 0 ? { settleMs: effSettleMs } : {}),
+        ...(effDoubleGapMs > 0 ? { doubleGapMs: effDoubleGapMs } : {}),
+      });
     }
     let sx = null, sy = null, jx = cx, jy = cy;
     if (cx !== null && cx !== undefined && cy !== null && cy !== undefined) {
       const info = await this.requireWindow();
       const mapped = this.mapPointToPhysical(cx, cy, info);
-      const pt = this.applyPointJitter(mapped.x, mapped.y, jitterPx);
+      const pt = this.applyPointJitter(mapped.x, mapped.y, effJitter);
       jx = pt.x;
       jy = pt.y;
       [sx, sy] = await this.toScreen(jx, jy);
     }
-    const moveDuration = (!fromReactor && hu.mode !== 'off' && hu.curveMove && hu.curveDurationMs > 0)
+    const moveDuration = (!fromReactor && !isFast && hu.mode !== 'off' && hu.curveMove && hu.curveDurationMs > 0)
       ? jitterDurationSec(hu.curveDurationMs / 1000, hu.timingPct || 15, 0.04)
       : 0;
     const meta = {
@@ -518,8 +556,11 @@ class ExecContext {
       occlusionPolicy: occlusionPolicy || this.effectiveOcclusionPolicy(),
       restoreBackground: !!restoreBackground,
       moveDuration,
-      curve: !fromReactor && hu.mode !== 'off' && !!hu.curveMove,
+      curve: !fromReactor && !isFast && hu.mode !== 'off' && !!hu.curveMove,
       hoverSteps,
+      ...(isFast ? { fast: true } : {}),
+      ...(effSettleMs >= 0 ? { settleMs: effSettleMs } : {}),
+      ...(effDoubleGapMs > 0 ? { doubleGapMs: effDoubleGapMs } : {}),
     };
     const res = await this.host.click(sx, sy, button, double, effHold, meta);
     return { ...(res && typeof res === 'object' ? res : {}), screenX: sx ?? 0, screenY: sy ?? 0, clientX: jx ?? 0, clientY: jy ?? 0 };
@@ -947,7 +988,7 @@ class ExecContext {
         }
       }
     }
-    return { status: res.status, error: res.error, steps: res.steps };
+    return { status: res.status, error: res.error, steps: res.steps, result: res.result ?? null };
   }
 
   hasAi(providerId = '') {
@@ -1035,13 +1076,18 @@ class Executor {
         type: 'node_enter', node_id: '__script__', node_type: 'flow.script',
         title: `${flow.name || '脚本任务流'} (MeoScript)`, depth, exec_flow_id: flow.id,
       });
+      let scriptResult = null;
       try {
-        const timeoutSec = Math.max(this.nodeTimeout(), Number(flow.settings?.script_timeout || 3600));
-        await this.withTimeout(
+        const rawScriptTimeout = flow.settings?.script_timeout;
+        const timeoutSec = rawScriptTimeout === 0
+          ? 0
+          : Math.max(this.nodeTimeout(), Number(rawScriptTimeout || 3600));
+        const scriptOut = await this.withTimeout(
           runScriptBody(ctx, flow.script || '', { inputs: {}, props: { ...ctx.params, ...ctx.opts }, nodeId: '__script__' }),
           timeoutSec,
           stepCancel,
         );
+        scriptResult = scriptOut?.outputs?.result ?? null;
       } catch (e) {
         if (e instanceof StopRun) {
           status = e.status;
@@ -1062,7 +1108,7 @@ class Executor {
         this.depth = prevDepth;
       }
       const steps = this.runtime.steps - startSteps;
-      const outcome = { status, error, steps, window: ctx.window, coordRef: ctx.coordRef };
+      const outcome = { status, error, steps, result: scriptResult, window: ctx.window, coordRef: ctx.coordRef };
       if (top) {
         this.runtime.status = status;
         if (error) this.runtime.emit({ type: 'log', level: 'error', message: error });
@@ -1134,6 +1180,7 @@ class Executor {
                     scanRes = await this.host.scan({
                       hwnd: win?.hwnd || 0,
                       mode,
+                      ephemeral: true,
                       checks: nativeChecks,
                     }) || { results: {} };
                   }
@@ -1335,6 +1382,7 @@ class Executor {
   }
 
   withTimeout(promise, seconds, cancelToken = null) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return promise;
     return new Promise((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {

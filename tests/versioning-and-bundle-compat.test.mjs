@@ -73,7 +73,20 @@ test('Bundle forward-compatibility: exportBundle auto-infers min_engine_version 
     assert.equal(impCur.engine_compatible, true);
     assert.equal(impCur.dependency_warnings.length, 0);
 
-    // 5) Explicit flow.min_engine_version is preserved across normalizeFlow & flowSummary
+    // 5) Flow using v0.3.0 primitives or plan_list option auto-infers min_engine_version = '0.3.0'
+    const v03Flow = newFlow({
+      name: '界面路由与计划策略流程',
+      mode: 'script',
+      script: 'await meo.ui.navigateGraph({ graph: "default", target: "shop" });',
+      options: [{ key: 'plan', label: '计划', type: 'plan_list', default: [] }],
+    });
+    assert.equal(inferFlowMinEngineVersion(v03Flow), '0.3.0');
+    const v03Bundle = await exportBundle({ storage, dataDir: tmpDir }, {
+      flowIds: [baseFlow.id],
+    });
+    assert.equal(v03Bundle.engine_version, pkg.version);
+
+    // 6) Explicit flow.min_engine_version is preserved across normalizeFlow & flowSummary
     const norm = normalizeFlow({ id: 'f_explicit', name: '显式版本', min_engine_version: '0.3.0' });
     assert.equal(norm.min_engine_version, '0.3.0');
     assert.equal(flowSummary(norm).min_engine_version, '0.3.0');

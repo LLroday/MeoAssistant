@@ -1,7 +1,7 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Trash2, Copy, ArrowUp, ArrowDown, GripVertical, Sliders,
-  ChevronDown, ChevronRight, Loader2, RefreshCw, MonitorCog,
+  ChevronDown, ChevronRight, Loader2, RefreshCw, MonitorCog, CheckCircle2, Check,
 } from 'lucide-react';
 import { Select } from '../common/Select.jsx';
 import OptionForm, { resolveInitialOptionValues } from '../common/OptionForm.jsx';
@@ -32,41 +32,80 @@ export default function AutoTaskStepCard({
   duplicateStep,
   removeStep,
   ensureFlowLoaded,
+  onSaveFlowOptions = null,
+  isCompletedToday = false,
+  onOpenRouteStudio = null,
 }) {
   const useCustom = step.use_custom_options !== false;
-  const resolvedOptions = fullFlow
-    ? { ...resolveInitialOptionValues(fullFlow), ...(step.options || {}) }
-    : (step.options || {});
+  const [sharedDraft, setSharedDraft] = useState(null);
+  const [sharedSaveState, setSharedSaveState] = useState('');
+  const saveTimerRef = useRef(null);
+
+  useEffect(() => {
+    setSharedDraft(null);
+  }, [fullFlow?.id, fullFlow?.updated_at]);
+
+  useEffect(() => () => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+  }, []);
+
+  const sharedBaseOptions = fullFlow ? resolveInitialOptionValues(fullFlow) : {};
+  const resolvedOptions = useCustom
+    ? (fullFlow ? { ...sharedBaseOptions, ...(step.options || {}) } : (step.options || {}))
+    : (sharedDraft || sharedBaseOptions);
+
   const effStepMode = draftPlan?.stepModes?.[idx] || 'local';
   const isInvalid = flowMeta?.supports_child_session === false && effStepMode === 'child_session';
 
+  const handleSharedOptionsChange = (nextVals) => {
+    setSharedDraft(nextVals);
+    if (!fullFlow?.id || !onSaveFlowOptions) return;
+    setSharedSaveState('saving');
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(async () => {
+      try {
+        await onSaveFlowOptions(fullFlow.id, nextVals);
+        setSharedSaveState('saved');
+      } catch {
+        setSharedSaveState('error');
+      }
+    }, 350);
+  };
+
   return (
     <div
-      className={`at-step-card ${step.enabled === false ? 'disabled' : ''} ${liveStep?.status === 'running' ? 'is-running' : ''} ${isOver ? 'drag-over' : ''}`}
-      draggable
-      onDragStart={(e) => {
-        if (e.target?.closest?.('input, button, select, textarea, .at-step-config-drawer')) {
-          e.preventDefault();
-          return;
-        }
-        setDragIdx(idx);
-        e.dataTransfer.effectAllowed = 'move';
-      }}
+      className={`at-step-card ${step.enabled === false ? 'disabled' : ''} ${isCompletedToday ? 'is-done-today' : ''} ${liveStep?.status === 'running' ? 'is-running' : ''} ${isOver ? 'drag-over' : ''}`}
       onDragOver={(e) => {
+        // Only intercept when a step card itself is being dragged — NEVER hijack inner PriorityList / PlanList drags!
+        if (dragIdx === null) return;
         e.preventDefault();
-        if (dragIdx !== null && dragIdx !== idx) setDragOverIdx(idx);
+        if (dragIdx !== idx) setDragOverIdx(idx);
       }}
       onDrop={(e) => {
+        if (dragIdx === null) return;
         e.preventDefault();
-        if (dragIdx !== null && dragIdx !== idx) reorderStep(dragIdx, idx);
+        if (dragIdx !== idx) reorderStep(dragIdx, idx);
         setDragIdx(null);
         setDragOverIdx(null);
       }}
-      onDragEnd={() => { setDragIdx(null); setDragOverIdx(null); }}
     >
-      <div className="at-step-main">
+      {/* Only the step header row is draggable — keeps the expanded config drawer 100% drag-free for inner sortable lists */}
+      <div
+        className="at-step-main"
+        draggable
+        onDragStart={(e) => {
+          if (e.target?.closest?.('input, button, select, textarea')) {
+            e.preventDefault();
+            return;
+          }
+          setDragIdx(idx);
+          e.dataTransfer.effectAllowed = 'move';
+          try { e.dataTransfer.setData('text/plain', `step:${idx}`); } catch { /* ignore */ }
+        }}
+        onDragEnd={() => { setDragIdx(null); setDragOverIdx(null); }}
+      >
         <div className="at-step-left">
-          <span className="at-drag-grip" title="按住上下拖动调整顺序"><GripVertical size={14} /></span>
+          <span className="at-drag-grip" title="按住上下拖动调整步骤顺序"><GripVertical size={14} /></span>
           <span className="at-step-index">#{idx + 1}</span>
           <input
             type="checkbox"
@@ -90,9 +129,18 @@ export default function AutoTaskStepCard({
               >
                 <MonitorCog size={10} /> {isInvalid ? '不支持子会话' : (effStepMode === 'child_session' ? '子会话' : '本机')}
               </span>
-              {useCustom && (
+              {isCompletedToday && (
+                <span className="at-meta-chip status-success" title="今日周期已完成，下次续跑将自动跳过此步">
+                  <CheckCircle2 size={10} /> 今日已完成
+                </span>
+              )}
+              {useCustom ? (
                 <span className="at-custom-opt-badge">
-                  <Sliders size={10} /> 独立配置
+                  <Sliders size={10} /> 独立覆写
+                </span>
+              ) : (
+                <span className="at-inherit-opt-badge" title="与运行台策略双向同步，修改即生效">
+                  同步运行台策略
                 </span>
               )}
             </div>
@@ -102,7 +150,7 @@ export default function AutoTaskStepCard({
               <span className="at-step-type-pill autotask">子自动任务</span>
               <Select
                 className="tiny"
-                style={{ minWidth: 190 }}
+                style={{ minWidth: 220 }}
                 value={step.auto_task_id || ''}
                 onChange={(e) => {
                   const t = taskMap.get(e.target.value);
@@ -143,11 +191,11 @@ export default function AutoTaskStepCard({
           {step.type === 'flow' ? (
             <button
               type="button"
-              className={`btn tiny ${isOpen ? 'accent' : 'ghost'}`}
+              className={`btn tiny ${isOpen ? 'accent' : ''}`}
               onClick={() => toggleStepExpand(step)}
             >
               <Sliders size={11} />
-              {isOpen ? '收起配置' : '配置项与策略'}
+              {isOpen ? '收起策略' : '运行策略'}
               {isOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
             </button>
           ) : (
@@ -156,7 +204,7 @@ export default function AutoTaskStepCard({
               className={`btn tiny ${isOpen ? 'accent' : 'ghost'}`}
               onClick={() => toggleStepExpand(step)}
             >
-              策略 {isOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+              选项 {isOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
             </button>
           )}
           <button type="button" className="icon-btn tiny" disabled={idx === 0} onClick={() => moveStep(idx, -1)} title="上移">
@@ -240,18 +288,18 @@ export default function AutoTaskStepCard({
         <div className="at-step-config-drawer">
           <div className="at-drawer-timing-row">
             <label className="at-inline-field">
-              <span>步骤备注名</span>
+              <span>步骤备注</span>
               <input
                 type="text"
                 className="input"
-                style={{ width: 180, height: 26 }}
+                style={{ width: 220, height: 26 }}
                 placeholder="可选备注…"
                 value={step.label || ''}
                 onChange={(e) => updateStep(step.id, { label: e.target.value })}
               />
             </label>
             <label className="at-inline-field">
-              <span>执行前等待(秒)</span>
+              <span>前置等待(秒)</span>
               <input
                 type="number"
                 min={0}
@@ -261,7 +309,7 @@ export default function AutoTaskStepCard({
               />
             </label>
             <label className="at-inline-field">
-              <span>执行后等待(秒)</span>
+              <span>后置等待(秒)</span>
               <input
                 type="number"
                 min={0}
@@ -272,12 +320,12 @@ export default function AutoTaskStepCard({
             </label>
             {step.type === 'flow' && (
               <label className="at-inline-field">
-                <span>高级底层通道</span>
+                <span>底层通道</span>
                 <select
                   value={step.input_mode || ''}
                   onChange={(e) => updateStep(step.id, { input_mode: e.target.value })}
                 >
-                  <option value="">跟随流程（推荐前台穿透）</option>
+                  <option value="">跟随流程（推荐）</option>
                   <option value="foreground">前台点击穿透</option>
                   <option value="background_msg">传统后台消息</option>
                   <option value="cdp">浏览器 CDP</option>
@@ -288,57 +336,79 @@ export default function AutoTaskStepCard({
 
           {step.type === 'flow' && (
             <div className="at-step-options-box">
-              <div className="row justify-between mb-8">
-                <label className="row gap-6" style={{ cursor: 'pointer', fontWeight: 500 }}>
-                  <input
-                    type="checkbox"
-                    checked={useCustom}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      const baseVals = fullFlow ? resolveInitialOptionValues(fullFlow) : {};
-                      updateStep(step.id, {
-                        use_custom_options: checked,
-                        options: checked && Object.keys(step.options || {}).length === 0 ? baseVals : (step.options || {}),
-                      });
-                    }}
-                  />
-                  <span>为此步骤使用独立配置项（默认开启，初始沿用任务流默认设置，修改不影响原任务流）</span>
-                </label>
-                {useCustom && fullFlow && (
+              <div className="at-step-opt-modebar">
+                <div className="at-seg">
                   <button
                     type="button"
-                    className="btn tiny ghost"
-                    onClick={() => updateStep(step.id, { options: resolveInitialOptionValues(fullFlow) })}
+                    className={`at-seg-btn ${!useCustom ? 'active' : ''}`}
+                    onClick={() => updateStep(step.id, { use_custom_options: false })}
+                    title="直接编辑任务流共享策略，自动保存并与运行台实时同步"
                   >
-                    <RefreshCw size={11} /> 同步任务流默认配置
+                    同步运行台策略（推荐 · 直改即生效）
                   </button>
-                )}
+                  <button
+                    type="button"
+                    className={`at-seg-btn ${useCustom ? 'active' : ''}`}
+                    onClick={() => {
+                      const baseVals = fullFlow ? resolveInitialOptionValues(fullFlow) : {};
+                      updateStep(step.id, {
+                        use_custom_options: true,
+                        options: Object.keys(step.options || {}).length === 0 ? baseVals : (step.options || {}),
+                      });
+                    }}
+                    title="仅在本自动任务里使用一份独立副本，不影响运行台默认配置"
+                  >
+                    仅本任务独立覆写
+                  </button>
+                </div>
+
+                <div className="row gap-6">
+                  {!useCustom && sharedSaveState === 'saving' && (
+                    <span className="at-meta-chip"><Loader2 size={10} className="spin" /> 同步保存中…</span>
+                  )}
+                  {!useCustom && sharedSaveState === 'saved' && (
+                    <span className="at-meta-chip status-success"><Check size={10} /> 已同步保存</span>
+                  )}
+                  {useCustom && fullFlow && (
+                    <button
+                      type="button"
+                      className="btn tiny ghost"
+                      onClick={() => updateStep(step.id, { options: resolveInitialOptionValues(fullFlow) })}
+                    >
+                      <RefreshCw size={11} /> 重置为运行台默认
+                    </button>
+                  )}
+                </div>
               </div>
 
-              {useCustom ? (
-                loadErr ? (
-                  <div className="row gap-8 p-8">
-                    <span className="text-danger text-sm">加载失败：{loadErr}</span>
-                    <button type="button" className="btn tiny" onClick={() => ensureFlowLoaded(step.flow_id, true)}>
-                      <RefreshCw size={11} /> 重试加载
-                    </button>
-                  </div>
-                ) : !fullFlow ? (
-                  <div className="muted-sm p-8"><Loader2 size={13} className="spin" /> 正在加载任务流配置项结构…</div>
-                ) : (fullFlow.options || []).length === 0 ? (
-                  <div className="muted-sm p-8">该任务流暂未定义可配置的运行策略项。</div>
-                ) : (
-                  <OptionForm
-                    options={fullFlow.options || []}
-                    presets={fullFlow.option_presets || []}
-                    values={resolvedOptions}
-                    compact
-                    title={`步骤 #${idx + 1} 专属配置：${fullFlow.name}`}
-                    onChange={(vals) => updateStep(step.id, { use_custom_options: true, options: vals })}
-                  />
-                )
+              {loadErr ? (
+                <div className="row gap-8 p-8">
+                  <span className="text-danger text-sm">加载失败：{loadErr}</span>
+                  <button type="button" className="btn tiny" onClick={() => ensureFlowLoaded(step.flow_id, true)}>
+                    <RefreshCw size={11} /> 重试加载
+                  </button>
+                </div>
+              ) : !fullFlow ? (
+                <div className="muted-sm p-8"><Loader2 size={13} className="spin" /> 正在加载任务流配置项结构…</div>
+              ) : (fullFlow.options || []).length === 0 ? (
+                <div className="muted-sm p-8">该任务流暂未定义可配置的运行策略项。</div>
               ) : (
-                <div className="muted-sm">当前关闭独立配置，运行时将始终动态沿用「{flowMeta?.name || step.flow_name}」的最新默认配置项。</div>
+                <OptionForm
+                  options={fullFlow.options || []}
+                  presets={fullFlow.option_presets || []}
+                  values={resolvedOptions}
+                  projectId={fullFlow.project || step.project || ''}
+                  onOpenRouteStudio={onOpenRouteStudio}
+                  compact
+                  title={useCustom ? `步骤 #${idx + 1} 独立覆写：${fullFlow.name}` : `实时共享策略：${fullFlow.name}`}
+                  onChange={(vals) => {
+                    if (useCustom) {
+                      updateStep(step.id, { use_custom_options: true, options: vals });
+                    } else {
+                      handleSharedOptionsChange(vals);
+                    }
+                  }}
+                />
               )}
             </div>
           )}

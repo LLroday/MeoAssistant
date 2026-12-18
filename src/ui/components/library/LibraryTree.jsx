@@ -95,23 +95,12 @@ export default function LibraryTree({
         }}
         onClick={() => (onSelectFlow ? onSelectFlow(f) : onOpenFlow(f.id))}
         title={f.kind === 'main'
-          ? `${f.name}\n点击跳转至运行台并置顶展示；拖拽到画布可创建「调用任务流」节点`
-          : `${f.name}\n点击进入编辑器；拖拽到蓝图画布可创建「调用任务流」节点`}
+          ? `${f.name}${f.mode === 'script' ? ' [JS]' : ''}${f.options_count ? ` · ${f.options_count} 策略` : ''}${f.params_count ? ` · ${f.params_count} 参数` : ''}\n点击跳转至运行台并置顶展示；拖拽到画布可创建「调用任务流」节点`
+          : `${f.name}${f.mode === 'script' ? ' [JS]' : ''}${f.options_count ? ` · ${f.options_count} 策略` : ''}${f.params_count ? ` · ${f.params_count} 参数` : ''}\n点击进入编辑器；拖拽到蓝图画布可创建「调用任务流」节点`}
       >
         <span className={`kind-badge ${f.kind || 'sub'}`}>{kindLabel(f.kind)}</span>
-        {f.mode === 'script' && <span className="kind-badge script">JS</span>}
         <span className="tree-flow-name">{f.name}</span>
         {isRunning && <span className="running-dot" title="正在运行" />}
-        {f.options_count > 0 && (
-          <span className="opt-pill" title={`含 ${f.options_count} 个运行策略`}>
-            <Sliders size={10} /> {f.options_count}
-          </span>
-        )}
-        {f.params_count > 0 && (
-          <span className="param-pill" title={`含 ${f.params_count} 个流程参数`}>
-            <Wrench size={10} /> {f.params_count}
-          </span>
-        )}
         <button
           className="tree-more"
           onClick={(e) => {

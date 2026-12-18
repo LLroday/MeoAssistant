@@ -1,5 +1,10 @@
 'use strict';
 
+const { isStopError } = require('./primitives');
+const { compileRealtimePlan } = require('./realtime-plan');
+const { createReceipts, checkVerification } = require('./realtime-receipts');
+const { checkFields, checkCallbacks, checkInputSteps } = require('../shared/realtime-schema');
+
 /**
  * Generic Real-Time Preemptive Action Scheduler & Priority Reactive Controller (GAP-43).
  *
@@ -44,6 +49,9 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
   if (!sdk || typeof sdk.scan !== 'function') {
     throw new Error('createRealtimeController 需要有效的 meo SDK 实例');
   }
+  checkFields(config, 'config', 'createRealtimeController');
+  checkCallbacks(config, ['onTick', 'stopWhen'], 'createRealtimeController');
+  if (config.rules !== undefined && !Array.isArray(config.rules)) throw new Error('rules 必须是数组');
   const onHeartbeat = typeof hooks?.onHeartbeat === 'function' ? hooks.onHeartbeat : null;
   const heartbeatIntervalMs = Math.max(500, Number(hooks?.heartbeatIntervalMs ?? 3000));
 
@@ -102,17 +110,22 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
   const maxOccludedMs = Math.max(1000, Number(config.maxOccludedMs ?? 8000));
   const existingCursorSensor = sensors.find((s) => String(s.kind || '').toLowerCase() === 'cursor_state');
   const fgGuardSensorId = existingCursorSensor ? String(existingCursorSensor.id) : '__meo_fg_guard';
-  const effectiveSensors = (requireForeground && !existingCursorSensor && sensors.length > 0)
+  const effectiveSensors = (requireForeground && !existingCursorSensor)
     ? [...sensors, { id: fgGuardSensorId, kind: 'cursor_state' }]
     : sensors;
   const hudCfg = (config.hud && typeof config.hud === 'object') ? config.hud : null;
   const onTick = typeof config.onTick === 'function' ? config.onTick : null;
   const stopWhen = typeof config.stopWhen === 'function' ? config.stopWhen : null;
 
+  if (hudCfg) checkCallbacks(hudCfg, ['formatLines', 'overlayBoxes'], 'hud');
   const rawRules = Array.isArray(config.rules) ? config.rules : [];
   for (let i = 0; i < rawRules.length; i += 1) {
     const r = rawRules[i];
-    if (!r || r.enabled === false) continue;
+    const path = `rules[${i}]`;
+    checkFields(r, 'rule', path);
+    if (r.enabled === false) continue;
+    checkCallbacks(r, ['onTrigger', 'verifyEffect', 'onReceipt'], path);
+    checkVerification(r, path);
     if (typeof r.when !== 'function') {
       throw new Error(`createRealtimeController: rules[${i}] ("${r.id || r.name || i}") 的 when 必须是函数`);
     }
@@ -138,17 +151,32 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
         ? String(r.confidence).trim().toLowerCase()
         : '',
       verifyEffect: typeof r.verifyEffect === 'function' ? r.verifyEffect : null,
-      verifyAfterMs: Math.max(30, Math.min(4000, Number(r.verifyAfterMs ?? 280))),
-      verifyWindowMs: Array.isArray(r.verifyWindowMs) && r.verifyWindowMs.length >= 2
-        ? [
-          Math.max(20, Math.min(4000, Number(r.verifyWindowMs[0] ?? 80))),
-          Math.max(60, Math.min(6000, Number(r.verifyWindowMs[1] ?? 800))),
-        ]
-        : null,
+      onReceipt: r.onReceipt,
+      verifyAfterMs: r.verifyAfterMs ?? 280,
+      verifyWindowMs: r.verifyWindowMs?.slice(),
+      maxVerifyStaleMs: r.maxVerifyStaleMs ?? Math.max(250, tickBudgetMs * 4),
       verifyMode: String(r.verifyMode || 'any').trim().toLowerCase() === 'hold' ? 'hold' : 'any',
       order: idx,
     }))
     .sort((a, b) => (b.priority - a.priority) || (a.order - b.order));
+
+  if (new Set(rules.map(rule => rule.id)).size !== rules.length) throw new Error('rules 中的规则 id 不能重复');
+  const planSpec = config.plan === undefined ? null : compileRealtimePlan(config.plan, rules);
+  for (const rule of rules) {
+    rule.tracked = Boolean(rule.onReceipt || planSpec?.members.has(rule.id));
+    if (rule.tracked) {
+      if (typeof rule.steps !== 'function') checkInputSteps(rule.steps, rule.id);
+    } else {
+      // Preserve the original single-point and window bounds for legacy audits.
+      rule.verifyAfterMs = Math.max(30, Math.min(4000, rule.verifyAfterMs));
+      if (rule.verifyWindowMs) {
+        const [start, end] = rule.verifyWindowMs;
+        const min = Math.max(20, Math.min(4000, start));
+        rule.verifyWindowMs = [min, Math.max(min + 40, Math.min(6000, Math.max(60, end)))];
+      }
+    }
+  }
+  let lastAttemptId = 0;
 
   // Signal conditioning state per sensor
   const sigState = new Map();
@@ -218,45 +246,37 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
   async function keyUp(k) {
     const key = String(k || '').trim().toLowerCase();
     if (!key) return;
-    heldKeys.delete(key);
     await sdk.key(key, 'up', 0);
+    heldKeys.delete(key);
   }
 
   async function mouseDown(btn) {
     const b = String(btn || 'left').trim().toLowerCase();
     heldButtons.add(b);
-    if (typeof sdk.mouseButton === 'function') {
-      await sdk.mouseButton(b, 'down');
-    }
+    if (typeof sdk.mouseButton !== 'function') throw new Error('当前 SDK 缺少 mouseButton，无法派发鼠标输入');
+    await sdk.mouseButton(b, 'down');
   }
 
   async function mouseUp(btn) {
     const b = String(btn || 'left').trim().toLowerCase();
-    heldButtons.delete(b);
     if (typeof sdk.mouseButton === 'function') {
       await sdk.mouseButton(b, 'up');
     }
+    heldButtons.delete(b);
   }
 
-  async function releaseAllInputs() {
-    for (const k of [...heldKeys]) {
-      try { await keyUp(k); } catch { /* ignore */ }
-    }
-    for (const b of [...heldButtons]) {
-      try { await mouseUp(b); } catch { /* ignore */ }
-    }
+  async function releaseInputs(keys, buttons) {
+    const results = await Promise.allSettled([...Array.from(keys, keyUp), ...Array.from(buttons, mouseUp)]);
+    const failure = results.find(result => isStopError(result.reason)) || results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
   }
 
-  async function releaseOwnedInputs(activeSeq) {
-    if (!activeSeq) return;
-    for (const k of [...activeSeq.ownedKeys]) {
-      try { await keyUp(k); } catch { /* ignore */ }
-    }
-    activeSeq.ownedKeys.clear();
-    for (const b of [...activeSeq.ownedButtons]) {
-      try { await mouseUp(b); } catch { /* ignore */ }
-    }
-    activeSeq.ownedButtons.clear();
+  function releaseAllInputs() {
+    return releaseInputs(heldKeys, heldButtons);
+  }
+
+  function releaseOwnedInputs(seq) {
+    return releaseInputs(seq.ownedKeys, seq.ownedButtons);
   }
 
   // Cross-modal temporal sensor fusion state (GAP-55)
@@ -315,16 +335,20 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
 
   // Multi-track non-blocking step sequencer (GAP-55)
   // Keyed by track name (default 'action'; supports 'movement', 'camera', etc. running in parallel!)
-  const activeSeqs = new Map(); // track -> { rule, steps, index, phase, deadlineMs, ownedKeys, ownedButtons, subStep }
+  const activeSeqs = new Map(); // A trailing wait can still reserve a track after input completes.
 
-  async function startSequence(rule, steps, nowMs, state) {
+  async function startSequence(rule, steps, nowMs, state, attempt, receipts) {
+    if (rule.tracked && typeof rule.steps === 'function') checkInputSteps(steps, rule.id);
     const cleanSteps = (Array.isArray(steps) ? steps : []).map(normalizeStep).filter(Boolean);
     if (!cleanSteps.length) return;
     const track = rule.track || 'action';
     const seq = {
       track,
       rule,
+      attempt,
+      receipts,
       steps: cleanSteps,
+      lastInputIdx: cleanSteps.findLastIndex(step => step.type !== 'wait'),
       index: 0,
       phase: 'enter', // 'enter' | 'waiting' | 'stepping_move'
       deadlineMs: nowMs,
@@ -338,15 +362,21 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
 
   async function advanceSequence(track, nowMs, state) {
     let guardSteps = 0;
-    while (activeSeqs.has(track) && guardSteps < 16) {
+    while (activeSeqs.has(track)) {
       const seq = activeSeqs.get(track);
       if (!seq) return;
-      guardSteps += 1;
-      if (seq.index >= seq.steps.length) {
+      const finished = seq.index >= seq.steps.length;
+      if (finished) {
         await releaseOwnedInputs(seq);
         activeSeqs.delete(track);
-        return;
       }
+      // Only the remaining inputs can be interrupted. A trailing wait owns no receipt.
+      if (seq.attempt && seq.index > seq.lastInputIdx) {
+        seq.receipts.complete(seq.attempt, nowMs);
+        seq.attempt = null;
+      }
+      if (finished) return;
+      if (++guardSteps > 16) return;
       const step = seq.steps[seq.index];
 
       if (seq.phase === 'stepping_move' && seq.moveState) {
@@ -359,6 +389,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
         ms.accDy += stepDy;
         ms.sent += 1;
         if (stepDx !== 0 || stepDy !== 0) {
+          seq.receipts.dispatch(seq.attempt, state);
           await sdk.moveRelative(stepDx, stepDy, { duration: 0, steps: 1 });
         }
         if (ms.sent >= ms.totalSteps) {
@@ -407,6 +438,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
         const holdMs = Math.max(15, Number(step.holdMs ?? (step.type === 'hold_key' ? 250 : 40)));
         if (k) {
           seq.ownedKeys.add(k);
+          seq.receipts.dispatch(seq.attempt, state);
           await keyDown(k);
           seq.deadlineMs = nowMs + holdMs;
           seq.phase = 'waiting';
@@ -420,6 +452,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
         const k = String(step.key || '').trim().toLowerCase();
         if (k) {
           if (step.persistent !== true) seq.ownedKeys.add(k);
+          seq.receipts.dispatch(seq.attempt, state);
           await keyDown(k);
         }
         seq.index += 1;
@@ -430,6 +463,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
         const k = String(step.key || '').trim().toLowerCase();
         if (k) {
           seq.ownedKeys.delete(k);
+          seq.receipts.dispatch(seq.attempt, state);
           await keyUp(k);
         }
         seq.index += 1;
@@ -440,6 +474,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
         const b = String(step.button || 'left').trim().toLowerCase();
         const holdMs = Math.max(15, Number(step.holdMs ?? (step.type === 'hold_mouse' ? 350 : 35)));
         seq.ownedButtons.add(b);
+        seq.receipts.dispatch(seq.attempt, state);
         await mouseDown(b);
         seq.deadlineMs = nowMs + holdMs;
         seq.phase = 'waiting';
@@ -449,6 +484,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
       if (step.type === 'mouse_down') {
         const b = String(step.button || 'left').trim().toLowerCase();
         if (step.persistent !== true) seq.ownedButtons.add(b);
+        seq.receipts.dispatch(seq.attempt, state);
         await mouseDown(b);
         seq.index += 1;
         continue;
@@ -457,12 +493,14 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
       if (step.type === 'mouse_up') {
         const b = String(step.button || 'left').trim().toLowerCase();
         seq.ownedButtons.delete(b);
+        seq.receipts.dispatch(seq.attempt, state);
         await mouseUp(b);
         seq.index += 1;
         continue;
       }
 
       if (step.type === 'click') {
+        seq.receipts.dispatch(seq.attempt, state);
         await sdk.click(Number(step.x || 0), Number(step.y || 0), {
           button: step.button || 'left',
           hold: Number(step.holdMs || 40) / 1000,
@@ -486,6 +524,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
             seq.deadlineMs = nowMs;
             continue;
           }
+          seq.receipts.dispatch(seq.attempt, state);
           await sdk.moveRelative(dx, dy, { duration: Number(step.duration || 0), steps: nSteps });
         }
         seq.index += 1;
@@ -493,17 +532,22 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
       }
 
       if (step.type === 'combo') {
-        if (step.combo) await sdk.combo(String(step.combo), Number(step.holdMs || 50) / 1000);
+        if (step.combo) {
+          seq.receipts.dispatch(seq.attempt, state);
+          await sdk.combo(String(step.combo), Number(step.holdMs || 50) / 1000);
+        }
         seq.index += 1;
         continue;
       }
 
       if (step.type === 'fn' && typeof step.run === 'function') {
+        seq.receipts.dispatch(seq.attempt, state);
         await step.run(state);
         seq.index += 1;
         continue;
       }
 
+      if (seq.attempt?.tracked) throw new Error(`规则「${seq.rule.id}」含无效步骤「${step.type}」`);
       seq.index += 1;
     }
   }
@@ -517,8 +561,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
     const captureSamples = [];
     const tickSamples = [];
     let preemptions = 0;
-    let lastGcdAt = 0;
-    let lastHudAt = 0;
+    let lastHudAt = -Infinity;
     let ticks = 0;
     let prevTickMs = startMs;
     let stopReason = 'completed';
@@ -534,8 +577,10 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
     }));
 
     const sharedContext = { ...(initialContext || {}) };
-    const pendingVerifications = [];
-    const ruleEffStats = {};
+    const plan = planSpec?.create();
+    const ruleEffStats = Object.create(null);
+    const receipts = createReceipts(ruleEffStats, plan, () => ++lastAttemptId);
+    let lastState = { nowMs: startMs, context: sharedContext };
     for (const rule of rules) {
       ruleEffStats[rule.id] = {
         hits: 0,
@@ -545,15 +590,6 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
       };
     }
     let lastHeartbeatAt = 0;
-
-    function snapshotForVerify(scanObj, signalsObj, ctxObj, tsMs) {
-      return {
-        scan: scanObj || {},
-        signals: signalsObj || {},
-        context: { ...(ctxObj || {}) },
-        nowMs: tsMs,
-      };
-    }
 
     function buildEfficacyReport() {
       const ruleEfficacy = {};
@@ -603,7 +639,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
       };
     }
 
-    let occludedSince = 0;
+    let occludedSince = null;
     let occludedTicks = 0;
     let lastOccludedWarnAt = 0;
     let lastRefocusAt = 0;
@@ -615,7 +651,9 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
         const tickStartMs = Date.now();
         if (onHeartbeat && (tickStartMs - lastHeartbeatAt >= heartbeatIntervalMs)) {
           lastHeartbeatAt = tickStartMs;
-          try { onHeartbeat({ ticks, elapsedSec: (tickStartMs - startMs) / 1000 }); } catch { /* ignore */ }
+          try { onHeartbeat({ ticks, elapsedSec: (tickStartMs - startMs) / 1000 }); } catch (err) {
+            if (isStopError(err)) throw err;
+          }
         }
         const elapsedSec = (tickStartMs - startMs) / 1000;
         const dtSec = Math.max(0.001, (tickStartMs - prevTickMs) / 1000);
@@ -650,10 +688,16 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
           const fgInfo = scanResults[fgGuardSensorId];
           if (fgInfo && fgInfo.isForeground === false) {
             occludedTicks += 1;
-            if (!occludedSince) occludedSince = tickStartMs;
-            if (activeSeqs.size > 0) {
-              await cancelAllSequences();
+            occludedSince ??= tickStartMs;
+            lastState = { ...lastState, nowMs: tickStartMs, scan: {}, signals: {}, fusions: {}, occluded: true };
+            plan?.attach(lastState);
+            plan?.occluded();
+            await releaseAllInputs();
+            for (const [track, seq] of activeSeqs) {
+              activeSeqs.delete(track);
+              await receipts.interrupt(seq.attempt, lastState, 'window_occluded');
             }
+            if (plan?.aborted) { stopReason = 'plan_aborted'; break; }
             if (tickStartMs - lastOccludedWarnAt >= 2000) {
               lastOccludedWarnAt = tickStartMs;
               sdk.log?.('⚠️ fast_screen 前景遮挡守卫触发：目标窗口已失去前台焦点或被其他窗口覆盖，已暂停输出防误操作', 'warn');
@@ -661,7 +705,9 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
             if (autoRefocus && refocusAttempts < 3 && (tickStartMs - lastRefocusAt >= 1500)) {
               lastRefocusAt = tickStartMs;
               refocusAttempts += 1;
-              try { await sdk.focusWindow?.(); } catch { /* ignore */ }
+              try { await sdk.focusWindow?.(); } catch (err) {
+                if (isStopError(err)) throw err;
+              }
             }
             if ((tickStartMs - occludedSince) >= maxOccludedMs) {
               stopReason = 'window_occluded';
@@ -672,7 +718,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
             await sdk.sleep(ocSleepMs / 1000);
             continue;
           } else {
-            occludedSince = 0;
+            occludedSince = null;
             refocusAttempts = 0;
           }
         }
@@ -704,58 +750,22 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
           ruleHits,
         };
 
-        // 2b. Drain due post-trigger causal effect verifications (GAP-50 & GAP-62 verifyWindowMs)
-        if (pendingVerifications.length > 0) {
-          const afterSnap = snapshotForVerify(scanResults, signals, sharedContext, tickStartMs);
-          for (let vi = pendingVerifications.length - 1; vi >= 0; vi -= 1) {
-            const item = pendingVerifications[vi];
-            if (tickStartMs < item.windowStartAt) continue;
-
-            const eff = ruleEffStats[item.rule.id];
-            if (!eff) {
-              pendingVerifications.splice(vi, 1);
-              continue;
-            }
-
-            let okEff = false;
-            try {
-              okEff = Boolean(item.rule.verifyEffect(item.before, afterSnap));
-            } catch {
-              okEff = false;
-            }
-
-            if (item.isWindow) {
-              if (item.verifyMode === 'hold') {
-                // Hold mode: must remain true across the entire window; first failure resolves immediately
-                if (!okEff) {
-                  eff.verifiedSamples += 1;
-                  pendingVerifications.splice(vi, 1);
-                } else if (tickStartMs >= item.windowEndAt) {
-                  eff.verifiedSamples += 1;
-                  eff.effectiveHits += 1;
-                  pendingVerifications.splice(vi, 1);
-                }
-              } else {
-                // Any mode (default): first true inside [minMs, maxMs] confirms immediately!
-                if (okEff) {
-                  eff.verifiedSamples += 1;
-                  eff.effectiveHits += 1;
-                  pendingVerifications.splice(vi, 1);
-                } else if (tickStartMs >= item.windowEndAt) {
-                  eff.verifiedSamples += 1;
-                  pendingVerifications.splice(vi, 1);
-                }
-              }
-            } else {
-              // Single-point verifyAfterMs (legacy / state-flip checks)
-              pendingVerifications.splice(vi, 1);
-              eff.verifiedSamples += 1;
-              if (okEff) eff.effectiveHits += 1;
-            }
+        // 3. Derive context from this scan before evaluating the plan or sampling effects.
+        lastState = state;
+        plan?.attach(state);
+        if (onTick) await onTick(state);
+        plan?.tick(state);
+        await receipts.sample(state);
+        if (plan?.aborted) { stopReason = 'plan_aborted'; break; }
+        if (stopWhen) {
+          const stopVal = await stopWhen(state);
+          if (stopVal) {
+            stopReason = typeof stopVal === 'string' ? stopVal : 'stop_condition';
+            break;
           }
         }
 
-        // 3. Fire non-blocking periodic slow probes
+        // 4. Fire non-blocking periodic slow probes
         for (const pm of probeMeta) {
           if (typeof pm.run !== 'function' || pm.inFlight) continue;
           if (pm.lastStartedAt > 0 && (tickStartMs - pm.lastStartedAt) < pm.intervalMs) continue;
@@ -768,26 +778,19 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
             .finally(() => { pm.inFlight = false; });
         }
 
-        // 4. Optional per-tick custom hook & stop condition
-        if (onTick) await onTick(state);
-        if (stopWhen) {
-          const stopVal = await stopWhen(state);
-          if (stopVal) {
-            stopReason = typeof stopVal === 'string' ? stopVal : 'stop_condition';
-            break;
-          }
-        }
-
         // 5. Advance ALL currently active parallel track sequences first
         for (const tr of [...activeSeqs.keys()]) {
           await advanceSequence(tr, tickStartMs, state);
         }
 
+        plan?.select(state);
+        if (plan?.aborted) { stopReason = 'plan_aborted'; break; }
+
         // 6. Multi-track priority rule arbitration (parallel tracks + intra/cross-track preemption!)
         const launchedTracks = new Set();
         for (const rule of rules) {
           const track = rule.track || 'action';
-          if (launchedTracks.has(track)) continue;
+          if (launchedTracks.has(track) || (plan && !plan.allows(rule.id))) continue;
 
           // Determine which currently active sequences this rule would need to preempt
           const trackSeq = activeSeqs.get(track) || null;
@@ -806,7 +809,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
             } else if (trackSeq) {
               targetsToPreempt.push([track, trackSeq]);
             }
-            // Cannot preempt if own track (or any target track) is non-interruptible or >= priority
+            // Every track can veto interruption. Numeric priorities are local to a track.
             let blocked = false;
             for (const [tr, sq] of targetsToPreempt) {
               if (!sq.rule.interruptible) { blocked = true; break; }
@@ -819,24 +822,26 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
 
           // Check independent cooldown
           if (rule.cooldownMs > 0) {
-            const last = ruleCooldowns.get(rule.id) || 0;
-            if (last > 0 && (tickStartMs - last) < rule.cooldownMs) continue;
+            const last = ruleCooldowns.get(rule.id);
+            if (last !== undefined && (tickStartMs - last) < rule.cooldownMs) continue;
           }
           // Check group cooldown
           if (rule.group && rule.groupCooldownMs > 0) {
-            const gLast = groupCooldowns.get(rule.group) || 0;
-            if (gLast > 0 && (tickStartMs - gLast) < rule.groupCooldownMs) continue;
+            const gLast = groupCooldowns.get(rule.group);
+            if (gLast !== undefined && (tickStartMs - gLast) < rule.groupCooldownMs) continue;
           }
           // Check per-track shared GCD
-          const prevTrackGcd = trackGcdAt.get(track) || 0;
-          if (gcdMs > 0 && !rule.ignoreGcd && prevTrackGcd > 0 && (tickStartMs - prevTrackGcd) < gcdMs) {
+          const prevTrackGcd = trackGcdAt.get(track);
+          if (gcdMs > 0 && !rule.ignoreGcd && prevTrackGcd !== undefined && (tickStartMs - prevTrackGcd) < gcdMs) {
             continue;
           }
 
           let matched = false;
           try {
             matched = Boolean(rule.when(state));
-          } catch {
+          } catch (err) {
+            if (isStopError(err)) throw err;
+            if (plan?.owns(rule.id) || rule.onReceipt) throw err;
             matched = false;
           }
           if (!matched) continue;
@@ -848,6 +853,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
               activeSeqs.delete(tr);
               launchedTracks.add(tr);
               preemptions += 1;
+              await receipts.interrupt(sq.attempt, state, 'preempted');
             }
           }
 
@@ -856,29 +862,14 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
           if (!rule.ignoreGcd) trackGcdAt.set(track, tickStartMs);
           ruleHits[rule.id] = (ruleHits[rule.id] || 0) + 1;
           if (ruleEffStats[rule.id]) ruleEffStats[rule.id].hits += 1;
-          if (rule.verifyEffect) {
-            const winRange = rule.verifyWindowMs;
-            const winStart = winRange ? tickStartMs + winRange[0] : tickStartMs + rule.verifyAfterMs;
-            const winEnd = winRange ? tickStartMs + Math.max(winRange[0] + 40, winRange[1]) : winStart;
-            pendingVerifications.push({
-              rule,
-              isWindow: Boolean(winRange),
-              verifyMode: rule.verifyMode || 'any',
-              windowStartAt: winStart,
-              windowEndAt: winEnd,
-              before: snapshotForVerify(scanResults, signals, sharedContext, tickStartMs),
-            });
-            if (pendingVerifications.length > 64) pendingVerifications.shift();
-          }
-
+          const attempt = receipts.request(rule, state);
           if (rule.onTrigger) await rule.onTrigger(state);
           const resolvedSteps = typeof rule.steps === 'function' ? rule.steps(state) : rule.steps;
-          if (Array.isArray(resolvedSteps) && resolvedSteps.length > 0) {
-            await startSequence(rule, resolvedSteps, tickStartMs, state);
-          }
+          await startSequence(rule, resolvedSteps, tickStartMs, state, attempt, receipts);
           launchedTracks.add(track);
-          if (rule.interrupt && rule.interruptTracks === 'all') break;
+          if (plan?.aborted || (rule.interrupt && rule.interruptTracks === 'all')) break;
         }
+        if (plan?.aborted) { stopReason = 'plan_aborted'; break; }
 
         const tickElapsedMs = Date.now() - tickStartMs;
         tickSamples.push(tickElapsedMs);
@@ -930,22 +921,31 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
         }
       }
     } finally {
-      await releaseAllInputs();
+      activeSeqs.clear();
+      const cleanup = [releaseAllInputs()];
       if (hudCfg && hudCfg.enabled !== false && hudCfg.hideOnExit !== false) {
-        if (typeof sdk.hudHide === 'function') {
-          try { await sdk.hudHide(); } catch { /* ignore */ }
-        }
-        if (sdk.debug && typeof sdk.debug.clearOverlay === 'function') {
-          try { await sdk.debug.clearOverlay(); } catch { /* ignore */ }
-        }
+        cleanup.push(Promise.resolve().then(() => sdk.hudHide?.()));
+        cleanup.push(Promise.resolve().then(() => sdk.debug?.clearOverlay?.()));
+      }
+      const results = await Promise.allSettled(cleanup);
+      const finalState = { ...lastState, nowMs: prevTickMs };
+      plan?.attach(finalState);
+      const cancelled = receipts.cancelAll(finalState,
+        stopReason === 'completed' ? 'controller_stopped' : stopReason);
+      const settled = results.concat(await Promise.allSettled(cancelled));
+      const stop = settled.find(item => isStopError(item.reason));
+      if (stop) throw stop.reason;
+      for (const result of settled) {
+        if (result.status === 'rejected') sdk.log?.(`实时控制器退出清理失败：${result.reason}`, 'warn');
       }
     }
 
     const totalElapsedSec = Math.max(0.001, (Date.now() - startMs) / 1000);
     const { ruleEfficacy, maturity } = buildEfficacyReport();
     return {
-      ok: true,
+      ok: !plan?.aborted,
       reason: stopReason,
+      ...(plan && { plan: plan.snapshot() }),
       ticks,
       elapsedSec: Math.round(totalElapsedSec * 100) / 100,
       actualHz: Math.round((ticks / totalElapsedSec) * 10) / 10,

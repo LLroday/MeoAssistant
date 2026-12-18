@@ -57,10 +57,19 @@ function sendWindowsToast(title, message) {
   return new Promise((resolve) => {
     const safeTitle = String(title || 'MeoAssistant').replace(/['"`$]/g, ' ').slice(0, 80);
     const safeMsg = String(message || '').replace(/['"`$]/g, ' ').replace(/\r?\n/g, ' ').slice(0, 220);
+    const icoCandidates = [
+      path.resolve(__dirname, '../../assets/meo-assistant.ico'),
+      path.resolve(process.resourcesPath || '', 'assets/meo-assistant.ico'),
+    ];
+    const icoFile = icoCandidates.find((p) => { try { return fs.existsSync(p); } catch { return false; } }) || '';
+    const iconExpr = icoFile
+      ? `(New-Object System.Drawing.Icon('${icoFile.replace(/'/g, "''")}'))`
+      : '[System.Drawing.SystemIcons]::Information';
     const ps = [
       'Add-Type -AssemblyName System.Windows.Forms;',
+      'Add-Type -AssemblyName System.Drawing;',
       '$n = New-Object System.Windows.Forms.NotifyIcon;',
-      '$n.Icon = [System.Drawing.SystemIcons]::Information;',
+      `$n.Icon = ${iconExpr};`,
       '$n.Visible = $true;',
       `$n.ShowBalloonTip(4000, '${safeTitle}', '${safeMsg}', [System.Windows.Forms.ToolTipIcon]::Info);`,
       'Start-Sleep -Milliseconds 1200;',

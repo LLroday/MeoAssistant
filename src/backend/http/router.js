@@ -7,8 +7,19 @@ function createRouter() {
 
   function add(method, pattern, handler) {
     const m = String(method || 'GET').toUpperCase();
-    const re = pattern instanceof RegExp ? pattern : new RegExp(`^${String(pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
-    routes.push({ method: m, re, handler });
+    let re;
+    const paramNames = [];
+    if (pattern instanceof RegExp) {
+      re = pattern;
+    } else {
+      const escaped = String(pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const withParams = escaped.replace(/:([A-Za-z0-9_]+)/g, (_, name) => {
+        paramNames.push(name);
+        return '([^/]+)';
+      });
+      re = new RegExp(`^${withParams}$`);
+    }
+    routes.push({ method: m, re, paramNames, handler });
   }
 
   async function dispatch(req, res, url, services) {
@@ -20,6 +31,7 @@ function createRouter() {
       req,
       res,
       url,
+      params: {},
       services,
       async body(limitBytes) {
         if (!bodyRead) {
@@ -33,6 +45,14 @@ function createRouter() {
       if (r.method !== method) continue;
       const match = r.re.exec(pathname);
       if (!match) continue;
+      ctx.params = {};
+      for (let i = 0; i < r.paramNames.length; i += 1) {
+        try {
+          ctx.params[r.paramNames[i]] = decodeURIComponent(match[i + 1] || '');
+        } catch {
+          ctx.params[r.paramNames[i]] = match[i + 1] || '';
+        }
+      }
       await r.handler(ctx, match);
       return true;
     }

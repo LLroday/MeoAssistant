@@ -36,6 +36,7 @@
         "meo-childsession-host.exe",
         "ocr.ps1",
         "ocr-server.ps1",
+        "ocr-models/**/*",
         "!**/*.old*.exe",
         "!**/*.tmp.exe",
         "!**/*.pdb",

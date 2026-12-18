@@ -163,8 +163,10 @@ export function useFlowEditor({ metaMap, toast, onLibraryRefresh }) {
       nodesRef.current = next;
       return next;
     });
-    const list = Array.isArray(changes) ? changes : [];
-    if (!list.length || list.some((c) => c.type === 'position' || c.type === 'remove' || c.type === 'add')) {
+    const list = Array.isArray(changes)
+      ? changes
+      : (typeof changes?.toArray === 'function' ? changes.toArray() : []);
+    if (list.some((c) => c.type === 'position' || c.type === 'remove' || c.type === 'add')) {
       markDirty();
     }
   }, [markDirty]);
@@ -175,8 +177,10 @@ export function useFlowEditor({ metaMap, toast, onLibraryRefresh }) {
       edgesRef.current = next;
       return next;
     });
-    const list = Array.isArray(changes) ? changes : [];
-    if (!list.length || list.some((c) => c.type === 'remove' || c.type === 'add')) {
+    const list = Array.isArray(changes)
+      ? changes
+      : (typeof changes?.toArray === 'function' ? changes.toArray() : []);
+    if (list.some((c) => c.type === 'remove' || c.type === 'add')) {
       markDirty();
     }
   }, [markDirty]);

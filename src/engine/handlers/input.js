@@ -16,12 +16,15 @@ HANDLERS['input.click'] = async (ctx, node, p, inputs) => {
   if (ctx.dryRun) return ok('then', { screenX: 0, screenY: 0 });
   try {
     await focusIfNeeded(ctx, p);
+    const isFast = boolean(p.fast, false);
+    const hasExplicitHold = p.hold !== undefined && p.hold !== null && p.hold !== '' && Number(p.hold) !== 0.04;
     const res = await ctx.dispatchClick(xy ? xy[0] : null, xy ? xy[1] : null, {
       button: text(p.button, 'left'),
       double: boolean(p.double),
-      hold: num(p.hold, 0.04),
+      hold: hasExplicitHold ? num(p.hold, 0.04) : (isFast ? 0.015 : 0.04),
       mode: text(p.inputMode, 'inherit'),
       jitterPx: num(p.jitterPx, -1),
+      fast: isFast,
     });
     const after = num(p.after, 0);
     if (after > 0) await ctx.sleep(typeof ctx.jitterWait === 'function' ? ctx.jitterWait(after) : after);

@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
+const { cycleKeyFor } = require('../engine/checkpoint');
 
 const FORMAT_STORE = 'meo-auto-task-store';
 const FORMAT_SINGLE = 'meo-auto-task';
@@ -120,8 +121,20 @@ function normalizePostAction(raw = {}) {
   };
 }
 
+function normalizeCheckpoint(raw = {}) {
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  return {
+    enabled: Boolean(src.enabled),
+    reset_hour: Math.floor(clampNum(src.reset_hour, 0, 23, 4)),
+  };
+}
+
 function normalizeState(raw = {}) {
   const src = (raw && typeof raw === 'object') ? raw : {};
+  const dc = (src.daily_checkpoint && typeof src.daily_checkpoint === 'object') ? src.daily_checkpoint : {};
+  const completedIds = Array.isArray(dc.completed_step_ids)
+    ? [...new Set(dc.completed_step_ids.map((x) => String(x || '').trim()).filter(Boolean))]
+    : [];
   return {
     run_count: Math.max(0, Math.floor(Number(src.run_count) || 0)),
     next_run_at: (Number.isFinite(Number(src.next_run_at)) && Number(src.next_run_at) > 0) ? Number(src.next_run_at) : null,
@@ -129,6 +142,10 @@ function normalizeState(raw = {}) {
     last_finished_at: (Number.isFinite(Number(src.last_finished_at)) && Number(src.last_finished_at) > 0) ? Number(src.last_finished_at) : null,
     last_status: String(src.last_status || ''),
     last_error: String(src.last_error || ''),
+    daily_checkpoint: {
+      cycle_key: String(dc.cycle_key || '').trim(),
+      completed_step_ids: completedIds,
+    },
   };
 }
 
@@ -137,16 +154,23 @@ function normalizeTask(raw = {}, now = Date.now()) {
   const kind = src.kind === 'sub' ? 'sub' : 'main';
   const steps = Array.isArray(src.steps) ? src.steps.map(normalizeStep) : [];
   const history = Array.isArray(src.history) ? src.history.slice(0, MAX_HISTORY) : [];
+  let project = String(src.project || '').trim();
+  if (!project) {
+    const firstProjStep = steps.find((s) => s.type === 'flow' && s.project);
+    if (firstProjStep) project = firstProjStep.project;
+  }
   return {
     id: String(src.id || '').trim() || uid('autotask'),
     name: String(src.name || '未命名自动任务').trim() || '未命名自动任务',
     description: String(src.description || '').trim(),
+    project,
     kind,
     parent_id: String(src.parent_id || '').trim(),
     color: String(src.color || '#6d4aff').trim() || '#6d4aff',
     enabled: Boolean(src.enabled),
     execution_mode: TASK_EXECUTION_MODES.has(src.execution_mode) ? src.execution_mode : 'local',
     trigger: normalizeTrigger(src.trigger),
+    checkpoint: normalizeCheckpoint(src.checkpoint),
     steps,
     post_action: normalizePostAction(src.post_action),
     state: normalizeState(src.state),
@@ -553,6 +577,26 @@ function createAutoTaskManager({
     };
   }
 
+  function computeCycleProgress(task) {
+    const cp = normalizeCheckpoint(task?.checkpoint);
+    const resetHour = cp.reset_hour;
+    const curKey = cycleKeyFor(nowFn(), resetHour);
+    const dc = task?.state?.daily_checkpoint;
+    const activeSteps = (task?.steps || []).filter((s) => s.enabled !== false && s.type !== 'delay');
+    const validIds = new Set(activeSteps.map((s) => s.id));
+    const completedIds = (dc && dc.cycle_key === curKey && Array.isArray(dc.completed_step_ids))
+      ? dc.completed_step_ids.filter((id) => validIds.has(id))
+      : [];
+    return {
+      enabled: cp.enabled,
+      reset_hour: resetHour,
+      cycle_key: curKey,
+      completed_step_ids: completedIds,
+      completed_count: completedIds.length,
+      total_count: activeSteps.length,
+    };
+  }
+
   function list() {
     return [...tasks.values()]
       .sort((a, b) => {
@@ -562,6 +606,7 @@ function createAutoTaskManager({
       .map((t) => ({
         ...t,
         ...inspectChildSessionSupportSync(t),
+        cycle_progress: computeCycleProgress(t),
         active_execution: publicExecution(activeExecutions.get(t.id)),
       }));
   }
@@ -598,8 +643,20 @@ function createAutoTaskManager({
     return {
       ...t,
       ...inspectChildSessionSupportSync(t),
+      cycle_progress: computeCycleProgress(t),
       active_execution: publicExecution(activeExecutions.get(t.id)),
     };
+  }
+
+  function resetCheckpoint(id) {
+    const t = tasks.get(id);
+    if (!t) return null;
+    if (!t.state) t.state = normalizeState({});
+    t.state.daily_checkpoint = { cycle_key: '', completed_step_ids: [] };
+    t.updated_at = nowFn();
+    save();
+    emitUpdate();
+    return get(id);
   }
 
   function hasParentCycle(taskId, candidateParentId) {
@@ -641,6 +698,7 @@ function createAutoTaskManager({
       ...patch,
       id: existing.id,
       trigger: patch.trigger !== undefined ? { ...existing.trigger, ...patch.trigger } : existing.trigger,
+      checkpoint: patch.checkpoint !== undefined ? { ...(existing.checkpoint || {}), ...patch.checkpoint } : existing.checkpoint,
       post_action: patch.post_action !== undefined ? { ...existing.post_action, ...patch.post_action } : existing.post_action,
       steps: patch.steps !== undefined ? patch.steps : existing.steps,
       state: existing.state,
@@ -705,20 +763,210 @@ function createAutoTaskManager({
     return get(cloned.id);
   }
 
+  function stripRuntimeFromTask(src) {
+    const { history: _h, state: _s, checkpoint: _c, ...def } = src;
+    return {
+      ...def,
+      steps: (Array.isArray(src.steps) ? src.steps : []).map((s) => ({
+        ...s,
+        options: { ...(s.options || {}) },
+      })),
+    };
+  }
+
+  function collectTaskTree(rootIds = [], { includeAncestors = false } = {}) {
+    const visited = new Set();
+    const queue = [];
+    for (const rid of (Array.isArray(rootIds) ? rootIds : [rootIds])) {
+      const id = String(rid || '').trim();
+      if (id && tasks.has(id) && !visited.has(id)) {
+        visited.add(id);
+        queue.push(id);
+      }
+    }
+    while (queue.length > 0) {
+      const curId = queue.shift();
+      const cur = tasks.get(curId);
+      if (!cur) continue;
+      if (includeAncestors && cur.parent_id && tasks.has(cur.parent_id) && !visited.has(cur.parent_id)) {
+        visited.add(cur.parent_id);
+        queue.push(cur.parent_id);
+      }
+      // Children via parent_id
+      for (const t of tasks.values()) {
+        if (t.parent_id === curId && !visited.has(t.id)) {
+          visited.add(t.id);
+          queue.push(t.id);
+        }
+      }
+      // Referenced sub auto-tasks via step.auto_task_id
+      for (const s of (cur.steps || [])) {
+        if (s.type === 'auto_task' && s.auto_task_id && tasks.has(s.auto_task_id) && !visited.has(s.auto_task_id)) {
+          visited.add(s.auto_task_id);
+          queue.push(s.auto_task_id);
+        }
+      }
+    }
+    // Topological sort: parents before children
+    const ordered = [];
+    const placed = new Set();
+    const pending = [...visited];
+    let guard = pending.length * pending.length + 10;
+    while (pending.length > 0 && guard-- > 0) {
+      const id = pending.shift();
+      const t = tasks.get(id);
+      if (!t) continue;
+      if (t.parent_id && visited.has(t.parent_id) && !placed.has(t.parent_id)) {
+        pending.push(id);
+        continue;
+      }
+      placed.add(id);
+      ordered.push(stripRuntimeFromTask(t));
+    }
+    for (const id of pending) {
+      if (!placed.has(id) && tasks.has(id)) ordered.push(stripRuntimeFromTask(tasks.get(id)));
+    }
+    return ordered;
+  }
+
   function exportTask(id) {
     const src = tasks.get(id);
     if (!src) throw new Error(`自动任务不存在: ${id}`);
-    // Strip runtime history/state for a clean portable definition
-    const { history: _h, state: _s, ...def } = src;
+    const tree = collectTaskTree([id]);
+    const root = tree.find((t) => t.id === id) || stripRuntimeFromTask(src);
+    const children = tree.filter((t) => t.id !== id);
     return {
       format: FORMAT_SINGLE,
       version: SCHEMA_VERSION,
       exported_at: nowFn(),
-      task: {
-        ...def,
-        steps: src.steps.map((s) => ({ ...s, options: { ...(s.options || {}) } })),
-      },
+      task: root,
+      ...(children.length > 0 ? { child_tasks: children } : {}),
     };
+  }
+
+  function importBatch(rawTasks = [], {
+    conflict = 'overwrite',
+    flowIdMap = null,
+    disableTriggers = false,
+    appendRenameSuffix = true,
+  } = {}) {
+    const listIn = (Array.isArray(rawTasks) ? rawTasks : []).filter((t) => t && typeof t === 'object' && (t.name || Array.isArray(t.steps)));
+    if (!listIn.length) {
+      return { imported: [], skipped: [], taskIdMap: new Map(), disabled_triggers: 0 };
+    }
+    const now = nowFn();
+    const preserveUser = conflict === 'upgrade_preserve_user' || conflict === 'upgrade';
+    const rawById = new Map();
+    for (const r of listIn) {
+      if (r.id) rawById.set(String(r.id), r);
+    }
+    // Topological order: parents before children
+    const ordered = [];
+    const placed = new Set();
+    const pending = [...listIn];
+    let guard = pending.length * pending.length + 10;
+    while (pending.length > 0 && guard-- > 0) {
+      const r = pending.shift();
+      const pid = String(r.parent_id || '').trim();
+      if (pid && rawById.has(pid) && !placed.has(pid)) {
+        pending.push(r);
+        continue;
+      }
+      if (r.id) placed.add(String(r.id));
+      ordered.push(r);
+    }
+    for (const r of pending) ordered.push(r);
+
+    // Pre-assign IDs so cross-references (parent_id / step.auto_task_id) resolve in one pass
+    const taskIdMap = new Map();
+    const skipIds = new Set();
+    for (const r of ordered) {
+      const oldId = String(r.id || '').trim();
+      const exists = Boolean(oldId && tasks.has(oldId));
+      if (exists && conflict === 'skip') {
+        skipIds.add(oldId);
+        taskIdMap.set(oldId, oldId);
+      } else if (exists && conflict === 'rename') {
+        taskIdMap.set(oldId, uid('autotask'));
+      } else if (oldId) {
+        taskIdMap.set(oldId, oldId);
+      }
+    }
+
+    const imported = [];
+    const skipped = [];
+    let disabledTriggers = 0;
+
+    for (const r of ordered) {
+      const oldId = String(r.id || '').trim();
+      if (oldId && skipIds.has(oldId)) {
+        skipped.push(oldId);
+        continue;
+      }
+      const nextId = (oldId && taskIdMap.has(oldId)) ? taskIdMap.get(oldId) : uid('autotask');
+      const existing = tasks.get(nextId) || null;
+      const mappedParentRaw = r.parent_id ? (taskIdMap.get(String(r.parent_id)) || String(r.parent_id)) : '';
+      const mappedSteps = (Array.isArray(r.steps) ? r.steps : []).map((s) => {
+        const nextStep = {
+          ...s,
+          id: uid('step'),
+          options: { ...(s.options || {}) },
+        };
+        if (nextStep.type === 'flow' && nextStep.flow_id && flowIdMap instanceof Map && flowIdMap.has(nextStep.flow_id)) {
+          nextStep.flow_id = flowIdMap.get(nextStep.flow_id);
+        }
+        if (nextStep.type === 'auto_task' && nextStep.auto_task_id && taskIdMap.has(nextStep.auto_task_id)) {
+          nextStep.auto_task_id = taskIdMap.get(nextStep.auto_task_id);
+        }
+        return nextStep;
+      });
+
+      let nextEnabled = Boolean(r.enabled);
+      let nextTrigger = r.trigger;
+      let nextPostAction = r.post_action;
+      let nextExecMode = r.execution_mode;
+      if (preserveUser && existing) {
+        nextEnabled = Boolean(existing.enabled);
+        nextTrigger = existing.trigger;
+        nextPostAction = existing.post_action;
+        nextExecMode = existing.execution_mode;
+      } else if (!existing && disableTriggers && nextEnabled) {
+        nextEnabled = false;
+        disabledTriggers += 1;
+      }
+
+      const candidate = normalizeTask({
+        ...r,
+        id: nextId,
+        name: (appendRenameSuffix && oldId && nextId !== oldId) ? `${r.name || oldId} (导入)` : r.name,
+        parent_id: mappedParentRaw,
+        enabled: nextEnabled,
+        trigger: nextTrigger,
+        post_action: nextPostAction,
+        execution_mode: nextExecMode,
+        steps: mappedSteps,
+        checkpoint: (preserveUser && existing) ? existing.checkpoint : null,
+        state: (preserveUser && existing)
+          ? existing.state
+          : { run_count: 0, next_run_at: null, last_run_at: null, last_finished_at: null, last_status: '', last_error: '' },
+        history: (preserveUser && existing) ? existing.history : [],
+        created_at: existing?.created_at || now,
+        updated_at: now,
+      }, now);
+
+      if (candidate.parent_id && !tasks.has(candidate.parent_id) && !taskIdMap.has(String(r.parent_id || ''))) {
+        candidate.parent_id = '';
+      }
+      candidate.state.next_run_at = candidate.enabled ? computeNextRunAt(candidate, now, { appStartedAt }) : null;
+      tasks.set(candidate.id, candidate);
+      imported.push(candidate.id);
+    }
+
+    if (imported.length > 0) {
+      save();
+      emitUpdate();
+    }
+    return { imported, skipped, taskIdMap, disabled_triggers: disabledTriggers };
   }
 
   function importTask(doc = {}) {
@@ -727,29 +975,14 @@ function createAutoTaskManager({
     if (!raw.name && !Array.isArray(raw.steps)) {
       throw new Error('导入文件缺少有效的自动任务定义（name / steps）');
     }
-    const now = nowFn();
-    const id = (raw.id && !tasks.has(raw.id)) ? String(raw.id) : uid('autotask');
-    const imported = normalizeTask({
-      ...raw,
-      id,
-      steps: (Array.isArray(raw.steps) ? raw.steps : []).map((s) => ({
-        ...s,
-        id: uid('step'),
-        options: { ...(s.options || {}) },
-      })),
-      state: { run_count: 0, next_run_at: null, last_run_at: null, last_finished_at: null, last_status: '', last_error: '' },
-      history: [],
-      created_at: now,
-      updated_at: now,
-    }, now);
-    if (imported.parent_id && !tasks.has(imported.parent_id)) {
-      imported.parent_id = '';
-    }
-    imported.state.next_run_at = imported.enabled ? computeNextRunAt(imported, now, { appStartedAt }) : null;
-    tasks.set(imported.id, imported);
-    save();
-    emitUpdate();
-    return get(imported.id);
+    const children = Array.isArray(doc.child_tasks) ? doc.child_tasks : [];
+    const res = importBatch([raw, ...children], {
+      conflict: 'rename',
+      disableTriggers: false,
+      appendRenameSuffix: false,
+    });
+    const rootId = res.imported[0] || '';
+    return get(rootId);
   }
 
   async function runSingleFlowOnce(step, exec, signal, { dryRun = false, executionMode = 'local' } = {}) {
@@ -864,6 +1097,7 @@ function createAutoTaskManager({
     source = 'manual',
     dryRun = false,
     executionMode = '',
+    ignoreCheckpoint = false,
     visited = new Set(),
     depth = 0,
     parentSignal = null,
@@ -900,6 +1134,21 @@ function createAutoTaskManager({
     }
 
     const startedAt = nowFn();
+    const cpCfg = normalizeCheckpoint(task.checkpoint);
+    const useDailyCheckpoint = Boolean(cpCfg.enabled && !ignoreCheckpoint && !dryRun);
+    const activeCycleKey = cycleKeyFor(startedAt, cpCfg.reset_hour);
+    if (!task.state.daily_checkpoint) {
+      task.state.daily_checkpoint = { cycle_key: '', completed_step_ids: [] };
+    }
+    if (useDailyCheckpoint && task.state.daily_checkpoint.cycle_key !== activeCycleKey) {
+      task.state.daily_checkpoint = { cycle_key: activeCycleKey, completed_step_ids: [] };
+    }
+    const alreadyDoneSet = new Set(
+      useDailyCheckpoint && task.state.daily_checkpoint.cycle_key === activeCycleKey
+        ? task.state.daily_checkpoint.completed_step_ids
+        : [],
+    );
+
     const exec = {
       exec_id: uid('atexec'),
       task_id: task.id,
@@ -949,6 +1198,13 @@ function createAutoTaskManager({
         if (step.enabled === false) {
           resRec.status = 'skipped';
           skipped += 1;
+          continue;
+        }
+        if (useDailyCheckpoint && step.type !== 'delay' && alreadyDoneSet.has(step.id)) {
+          resRec.status = 'skipped';
+          resRec.skipped_reason = 'daily_checkpoint';
+          skipped += 1;
+          emitUpdate();
           continue;
         }
 
@@ -1091,6 +1347,14 @@ function createAutoTaskManager({
         if (stepOk) {
           resRec.status = 'success';
           succeeded += 1;
+          if (useDailyCheckpoint && step.type !== 'delay') {
+            alreadyDoneSet.add(step.id);
+            task.state.daily_checkpoint = {
+              cycle_key: activeCycleKey,
+              completed_step_ids: [...alreadyDoneSet],
+            };
+            save();
+          }
           if (step.delay_after_sec > 0) {
             await cancellableSleep(step.delay_after_sec * 1000, signal);
           }
@@ -1190,6 +1454,7 @@ function createAutoTaskManager({
       source: opts.source || 'manual',
       dryRun: Boolean(opts.dryRun),
       executionMode: overrideMode,
+      ignoreCheckpoint: Boolean(opts.ignoreCheckpoint || opts.ignore_checkpoint),
       visited: opts._visited || new Set(),
       depth: opts._depth || 0,
     });
@@ -1298,9 +1563,12 @@ function createAutoTaskManager({
     update,
     remove,
     duplicate,
+    collectTaskTree,
     exportTask,
     importTask,
+    importBatch,
     runNow,
+    resetCheckpoint,
     stop,
     stopAll,
     cancelSystemShutdown,

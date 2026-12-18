@@ -483,24 +483,24 @@ internal static partial class Program
         BitmapData bd = bmp.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
         try
         {
-            int bytes = Math.Abs(bd.Stride) * bmp.Height;
-            byte[] buf = new byte[bytes];
-            Marshal.Copy(bd.Scan0, buf, 0, bytes);
-            int stride = bd.Stride;
+            int stride = Math.Abs(bd.Stride);
             int w = bmp.Width;
             int h = bmp.Height;
+            int rowBytes = w * 4;
+            byte[] rowBuf = new byte[rowBytes]; // single-row Gen0 buffer (no 8-15MB LOH alloc)
+            long basePtr = bd.Scan0.ToInt64();
             for (int y = 0; y < h; y++)
             {
-                int row = y * stride;
-                for (int x = 0; x < w; x++)
+                IntPtr rowPtr = new IntPtr(basePtr + (long)y * bd.Stride);
+                Marshal.Copy(rowPtr, rowBuf, 0, rowBytes);
+                for (int x = 0; x < rowBytes; x += 4)
                 {
-                    int idx = row + x * 4;
-                    buf[idx] = lut[buf[idx]];
-                    buf[idx + 1] = lut[buf[idx + 1]];
-                    buf[idx + 2] = lut[buf[idx + 2]];
+                    rowBuf[x] = lut[rowBuf[x]];
+                    rowBuf[x + 1] = lut[rowBuf[x + 1]];
+                    rowBuf[x + 2] = lut[rowBuf[x + 2]];
                 }
+                Marshal.Copy(rowBuf, 0, rowPtr, rowBytes);
             }
-            Marshal.Copy(buf, 0, bd.Scan0, bytes);
         }
         finally
         {
@@ -591,19 +591,16 @@ internal static partial class Program
         try
         {
             int stride = bd.Stride;
-            int bytes = Math.Abs(stride) * h;
-            byte[] buf = new byte[bytes];
-            Marshal.Copy(bd.Scan0, buf, 0, bytes);
+            long basePtr = bd.Scan0.ToInt64();
 
             // 1. Detect contiguous uniform/smooth-gradient top bar (Chrome/Edge/Electron PWA titlebar)
-            // Uses adjacent horizontal pixel delta (immune to smooth left-to-right titlebar gradients!)
-            // and tolerates a 1-2px top window border at y=0..1.
+            // Reads sampled pixels directly from locked scanlines (zero 8-15MB LOH copy!).
             double prevR = 0, prevG = 0, prevB = 0;
             bool hasPrev = false;
             int solidRun = 0;
             for (int y = 0; y < maxTopScan; y++)
             {
-                int row = y * stride;
+                long rowPtr = basePtr + (long)y * stride;
                 double sumR = 0, sumG = 0, sumB = 0;
                 double adjSum = 0;
                 int adjCnt = 0;
@@ -611,8 +608,8 @@ internal static partial class Program
                 int lastR = 0, lastG = 0, lastB = 0;
                 for (int x = xStart; x <= xEnd; x += xStep)
                 {
-                    int idx = row + x * 4;
-                    int b = buf[idx], g = buf[idx + 1], r = buf[idx + 2];
+                    int px = Marshal.ReadInt32(new IntPtr(rowPtr + x * 4));
+                    int b = px & 0xFF, g = (px >> 8) & 0xFF, r = (px >> 16) & 0xFF;
                     sumB += b; sumG += g; sumR += r;
                     if (count > 0)
                     {
@@ -680,12 +677,12 @@ internal static partial class Program
             for (int dy = 0; dy < maxBottomScan; dy++)
             {
                 int y = h - 1 - dy;
-                int row = y * stride;
+                long rowPtr = basePtr + (long)y * stride;
                 int dark = 0, total = 0;
                 for (int x = xStart; x <= xEnd; x += xStep)
                 {
-                    int idx = row + x * 4;
-                    if (buf[idx] < 12 && buf[idx + 1] < 12 && buf[idx + 2] < 12) dark++;
+                    int px = Marshal.ReadInt32(new IntPtr(rowPtr + x * 4));
+                    if ((px & 0xFF) < 12 && ((px >> 8) & 0xFF) < 12 && ((px >> 16) & 0xFF) < 12) dark++;
                     total++;
                 }
                 if (total > 0 && dark >= total * 0.96) bottomOffset++;
@@ -700,8 +697,8 @@ internal static partial class Program
                 int dark = 0, total = 0;
                 for (int y = yStartL; y < yEndL; y += yStepL)
                 {
-                    int idx = y * stride + x * 4;
-                    if (buf[idx] < 12 && buf[idx + 1] < 12 && buf[idx + 2] < 12) dark++;
+                    int px = Marshal.ReadInt32(new IntPtr(basePtr + (long)y * stride + x * 4));
+                    if ((px & 0xFF) < 12 && ((px >> 8) & 0xFF) < 12 && ((px >> 16) & 0xFF) < 12) dark++;
                     total++;
                 }
                 if (total > 0 && dark >= total * 0.96) leftOffset++;
@@ -713,8 +710,8 @@ internal static partial class Program
                 int dark = 0, total = 0;
                 for (int y = yStartL; y < yEndL; y += yStepL)
                 {
-                    int idx = y * stride + x * 4;
-                    if (buf[idx] < 12 && buf[idx + 1] < 12 && buf[idx + 2] < 12) dark++;
+                    int px = Marshal.ReadInt32(new IntPtr(basePtr + (long)y * stride + x * 4));
+                    if ((px & 0xFF) < 12 && ((px >> 8) & 0xFF) < 12 && ((px >> 16) & 0xFF) < 12) dark++;
                     total++;
                 }
                 if (total > 0 && dark >= total * 0.96) rightOffset++;
@@ -824,8 +821,7 @@ internal static partial class Program
         int id = GetInt(p, "captureId", 0);
         lock (CaptureLock)
         {
-            if (Captures.ContainsKey(id)) { Captures[id].Dispose(); Captures.Remove(id); }
-            if (CaptureBgra.ContainsKey(id)) CaptureBgra.Remove(id);
+            RemoveCaptureLocked(id);
         }
         return Ok("ok", true);
     }

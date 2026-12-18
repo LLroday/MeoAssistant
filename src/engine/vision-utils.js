@@ -9,8 +9,14 @@
 async function findEmptyRegion(sdk, opts = {}) {
   const o = (opts && typeof opts === 'object') ? opts : {};
   const cap = await sdk.capture(o.fresh === true);
-  const W = Number(o.width || cap?.width || 1920);
-  const H = Number(o.height || cap?.height || 1080);
+  const physW = Number(o.width || cap?.width || 1920);
+  const physH = Number(o.height || cap?.height || 1080);
+  const cs = typeof sdk.window?.getCoordSpace === 'function' ? sdk.window.getCoordSpace() : null;
+  const activeCs = Boolean(cs && cs.active && cs.refWidth > 0 && cs.refHeight > 0 && cs.sx > 0 && cs.sy > 0);
+  const W = activeCs ? Number(cs.refWidth) : physW;
+  const H = activeCs ? Number(cs.refHeight) : physH;
+  const toPhysX = (lx) => (activeCs ? Math.round(Number(cs.ox || 0) + lx * cs.sx) : Math.round(lx));
+  const toPhysY = (ly) => (activeCs ? Math.round(Number(cs.oy || 0) + ly * cs.sy) : Math.round(ly));
 
   const minX = Math.round(o.clampMinX ?? W * 0.12);
   const maxX = Math.round(o.clampMaxX ?? W * 0.84);
@@ -53,7 +59,11 @@ async function findEmptyRegion(sdk, opts = {}) {
 
       const rx = Math.max(0, Math.min(W - boxSize, cx - half));
       const ry = Math.max(0, Math.min(H - boxSize, cy - half));
-      const reg = `${rx},${ry},${boxSize},${boxSize}`;
+      const pRx = Math.max(0, Math.min(physW - 1, toPhysX(rx)));
+      const pRy = Math.max(0, Math.min(physH - 1, toPhysY(ry)));
+      const pBw = Math.max(8, Math.min(physW - pRx, activeCs ? Math.round(boxSize * cs.sx) : boxSize));
+      const pBh = Math.max(8, Math.min(physH - pRy, activeCs ? Math.round(boxSize * cs.sy) : boxSize));
+      const reg = `${pRx},${pRy},${pBw},${pBh}`;
 
       const white = await sdk.hsvBlobAnalyze({
         fresh: false,

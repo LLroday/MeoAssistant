@@ -1,14 +1,16 @@
 'use strict';
 
+const { isStopError, sdkSleep } = require('./primitives');
+
 /**
- * GAP-74: Universal 2D & Perspective/Isometric Grid Board Engine (`meo.ui.createGridBoard`)
+ * GAP-74 / GAP-85 / GAP-127: Universal 2D & Perspective/Isometric Grid Board Engine (`meo.ui.createGridBoard`)
  *
- * Strictly domain-agnostic grid geometry + single-frame cell sensing + verified drag/drop placement:
- * - Supports axis-aligned grids (`rect: { x, y, w, h }`) AND 4-corner perspective/isometric grids
- *   (`corners: { topLeft, topRight, bottomRight, bottomLeft }`) via exact projective homography.
- * - Maps `(row, col) <-> (screenX, screenY)` including multi-cell footprint centers.
- * - Scans all cells in ONE single `meo.scan` frame (`scanCells`) for occupancy/color/tile classification.
- * - Executes verified drag-to-cell placement (`placeItem`) with optional rotation key and visual diff check.
+ * Strictly domain-agnostic grid geometry + single-frame multi-subregion cell sensing + verified interactions:
+ * - Supports axis-aligned grids (`rect: { x, y, w, h }` or `{ originX, originY, stepX, stepY }`) AND
+ *   4-corner perspective/isometric grids (`corners: { topLeft, topRight, bottomRight, bottomLeft }`) via projective homography.
+ * - Maps `(row, col) <-> (screenX, screenY)` including multi-cell footprint centers and cell sub-regions (`cellSubRegion`).
+ * - Scans all cells in ONE single `meo.scan` frame (`scanCells`), supporting per-predicate sub-regions (`subRect` / `anchorX`/`anchorY` / `sampleSize`).
+ * - Executes verified drag-to-cell placement (`placeItem`), modal selection (`selectCell`), and two-step preview-confirm clicks (`confirmCellClick`).
  */
 
 function solveLinear8(A, b) {
@@ -71,12 +73,30 @@ function createGridBoard(sdk, cfg = {}) {
     tr = c.topRight || c.tr || [cols * 50, 0];
     br = c.bottomRight || c.br || [cols * 50, rows * 50];
     bl = c.bottomLeft || c.bl || [0, rows * 50];
-  } else {
-    const r = cfg.rect || { x: 0, y: 0, w: cols * 60, h: rows * 60 };
+  } else if (cfg.rect && typeof cfg.rect === 'object') {
+    const r = cfg.rect;
     tl = [Number(r.x || 0), Number(r.y || 0)];
     tr = [Number(r.x || 0) + Number(r.w || 300), Number(r.y || 0)];
     br = [Number(r.x || 0) + Number(r.w || 300), Number(r.y || 0) + Number(r.h || 300)];
     bl = [Number(r.x || 0), Number(r.y || 0) + Number(r.h || 300)];
+  } else if (cfg.originX !== undefined || cfg.originY !== undefined) {
+    const ox = Number(cfg.originX || 0);
+    const oy = Number(cfg.originY || 0);
+    const sx = Number(cfg.stepX ?? cfg.cellW ?? 60);
+    const sy = Number(cfg.stepY ?? cfg.cellH ?? sx);
+    const w = sx * cols;
+    const h = sy * rows;
+    tl = [ox, oy];
+    tr = [ox + w, oy];
+    br = [ox + w, oy + h];
+    bl = [ox, oy + h];
+  } else {
+    const w = cols * 60;
+    const h = rows * 60;
+    tl = [0, 0];
+    tr = [w, 0];
+    br = [w, h];
+    bl = [0, h];
   }
 
   const unitCorners = [[0, 0], [1, 0], [1, 1], [0, 1]];
@@ -124,6 +144,58 @@ function createGridBoard(sdk, cfg = {}) {
   };
 
   /**
+   * GAP-127: Compute a per-predicate sub-region inside cell `(row, col)`.
+   * Supports:
+   * - `subRect`: normalized `[u0, v0, uw, vh]` (0..1 within cell) OR `{ u0, v0, uw, vh }`
+   * - `subRect`: pixel `{ dx, dy, w, h }` (relative to cell top-left) OR `{ offsetX, offsetY, w, h }` (relative to cell center)
+   * - `anchorX`/`anchorY` (0..1 within cell) + `sampleSize` (or `w`, `h`)
+   */
+  const cellSubRegion = (row, col, spec = null, defaultSize = cellSampleSize) => {
+    if (!spec || typeof spec !== 'object') return cellRegion(row, col, defaultSize);
+    const sr = spec.subRect;
+    if (Array.isArray(sr) && sr.length === 4) {
+      const [u0, v0, uw, vh] = sr.map(Number);
+      if ([u0, v0, uw, vh].every(Number.isFinite) && uw > 0 && vh > 0) {
+        const p1 = uvToScreen((Number(col) + u0) / cols, (Number(row) + v0) / rows);
+        const p2 = uvToScreen((Number(col) + u0 + uw) / cols, (Number(row) + v0 + vh) / rows);
+        const rx = Math.max(0, Math.min(p1.x, p2.x));
+        const ry = Math.max(0, Math.min(p1.y, p2.y));
+        const rw = Math.max(2, Math.abs(p2.x - p1.x));
+        const rh = Math.max(2, Math.abs(p2.y - p1.y));
+        return `${rx},${ry},${rw},${rh}`;
+      }
+    } else if (sr && typeof sr === 'object') {
+      if (sr.u0 !== undefined && sr.v0 !== undefined && sr.uw !== undefined && sr.vh !== undefined) {
+        return cellSubRegion(row, col, { subRect: [sr.u0, sr.v0, sr.uw, sr.vh] }, defaultSize);
+      }
+      if (sr.dx !== undefined || sr.dy !== undefined) {
+        const topLeft = uvToScreen(Number(col) / cols, Number(row) / rows);
+        const rx = Math.max(0, Math.round(topLeft.x + Number(sr.dx || 0)));
+        const ry = Math.max(0, Math.round(topLeft.y + Number(sr.dy || 0)));
+        const rw = Math.max(2, Math.round(Number(sr.w ?? sr.width ?? defaultSize)));
+        const rh = Math.max(2, Math.round(Number(sr.h ?? sr.height ?? rw)));
+        return `${rx},${ry},${rw},${rh}`;
+      }
+      if (sr.offsetX !== undefined || sr.offsetY !== undefined || sr.w !== undefined || sr.h !== undefined) {
+        const center = cellToScreen(row, col);
+        const rw = Math.max(2, Math.round(Number(sr.w ?? sr.width ?? defaultSize)));
+        const rh = Math.max(2, Math.round(Number(sr.h ?? sr.height ?? rw)));
+        const cx = center.x + Number(sr.offsetX || 0);
+        const cy = center.y + Number(sr.offsetY || 0);
+        return `${Math.max(0, Math.round(cx - rw / 2))},${Math.max(0, Math.round(cy - rh / 2))},${rw},${rh}`;
+      }
+    }
+    const ax = spec.anchorX !== undefined ? Number(spec.anchorX) : 0.5;
+    const ay = spec.anchorY !== undefined ? Number(spec.anchorY) : 0.5;
+    const pt = cellToScreen(row, col, Number.isFinite(ax) ? ax : 0.5, Number.isFinite(ay) ? ay : 0.5);
+    const rw = Math.max(2, Math.round(Number(spec.w ?? spec.width ?? spec.sampleSize ?? defaultSize)));
+    const rh = Math.max(2, Math.round(Number(spec.h ?? spec.height ?? spec.sampleSize ?? rw)));
+    const ox = Number(spec.offsetX || 0);
+    const oy = Number(spec.offsetY || 0);
+    return `${Math.max(0, Math.round(pt.x + ox - rw / 2))},${Math.max(0, Math.round(pt.y + oy - rh / 2))},${rw},${rh}`;
+  };
+
+  /**
    * Compute screen center for a multi-cell piece footprint (e.g. [[col, row], ...] or [{ row, col }]).
    */
   const footprintToScreen = (cells = []) => {
@@ -160,18 +232,23 @@ function createGridBoard(sdk, cfg = {}) {
         return all;
       })();
 
+    const GEOM_KEYS = new Set(['subRect', 'anchorX', 'anchorY', 'sampleSize', 'offsetX', 'offsetY', 'dx', 'dy', 'w', 'h', 'width', 'height']);
     const checks = [];
     const sampleSz = Math.max(6, Math.round(Number(opts.sampleSize || cellSampleSize)));
     for (const [r, c] of targetCells) {
-      const reg = cellRegion(r, c, sampleSz);
       for (const [tag, spec] of preds) {
+        const reg = cellSubRegion(r, c, spec, sampleSz);
         const minR = Number(spec.minRatio ?? spec.threshold ?? 0.12);
+        const cleanSpec = {};
+        for (const [k, v] of Object.entries(spec || {})) {
+          if (!GEOM_KEYS.has(k)) cleanSpec[k] = v;
+        }
         checks.push({
           id: `c_${r}_${c}_${tag}`,
           kind: spec.kind || 'hsv_ratio',
           region: reg,
           threshold: minR,
-          ...spec,
+          ...cleanSpec,
         });
       }
     }
@@ -348,16 +425,127 @@ function createGridBoard(sdk, cfg = {}) {
     return { ok: false, row: -1, col: -1, x: 0, y: 0, attempts, rejected, reason: queue.length === 0 ? 'no_candidates' : 'none_accepted' };
   };
 
+  /**
+   * GAP-127: Closed-loop two-step preview-and-confirm click on a grid cell `(row, col)`.
+   * Handles board/tactical/shop UIs where Click 1 opens a selection/preview highlight and Click 2 confirms execution,
+   * automatically recovering when Click 1 is dropped (Click 2 opens preview -> triggers one extra confirm click).
+   */
+  const confirmCellClick = async (opts = {}) => {
+    const r = Number(opts.row ?? opts.r);
+    const c = Number(opts.col ?? opts.c);
+    if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || r >= rows || c < 0 || c >= cols) {
+      throw new Error(`createGridBoard.confirmCellClick: 坐标越界 (${opts.row}, ${opts.col})，有效范围 row=0..${rows - 1}, col=0..${cols - 1}`);
+    }
+    const pt = cellToScreen(r, c);
+    const previewSpec = (opts.previewPredicate && typeof opts.previewPredicate === 'object') ? opts.previewPredicate : null;
+    const verifyDone = typeof opts.verifyDone === 'function' ? opts.verifyDone : null;
+    const scanMode = opts.mode || 'fast_screen';
+    const previewSettleSec = Math.max(0.01, Number(opts.previewSettleSec ?? 0.05));
+    const confirmSettleSec = Math.max(0.02, Number(opts.confirmSettleSec ?? 0.10));
+    const maxRetries = Math.max(0, Math.min(5, Math.round(Number(opts.maxRetries ?? 2))));
+    const requirePreview = Boolean(opts.requirePreview);
+    const clickOpts = {
+      jitterPx: 0,
+      fast: opts.fast !== false,
+      ...(opts.clickOpts && typeof opts.clickOpts === 'object' ? opts.clickOpts : {}),
+    };
+
+    const checkPreview = async () => {
+      if (!previewSpec) return { active: false, ratio: 0 };
+      const reg = cellSubRegion(r, c, previewSpec, Math.max(8, Math.round(Number(opts.sampleSize || cellSampleSize))));
+      const minR = Number(previewSpec.minRatio ?? previewSpec.threshold ?? 0.05);
+      const GEOM_KEYS = new Set(['subRect', 'anchorX', 'anchorY', 'sampleSize', 'offsetX', 'offsetY', 'dx', 'dy', 'w', 'h', 'width', 'height']);
+      const clean = {};
+      for (const [k, v] of Object.entries(previewSpec)) {
+        if (!GEOM_KEYS.has(k)) clean[k] = v;
+      }
+      const res = await sdk.scan([
+        { id: 'preview', kind: previewSpec.kind || 'hsv_ratio', region: reg, minRatio: minR, ...clean },
+      ], { mode: scanMode, ephemeral: true });
+      const item = res?.results?.preview || {};
+      const ratio = Number(item.ratio || 0);
+      const active = Number.isFinite(ratio) ? ratio >= minR : Boolean(item.matched || item.found);
+      return { active, ratio, raw: item };
+    };
+
+    const evalDone = async (clicks, stage) => {
+      if (!verifyDone) return null;
+      try {
+        return Boolean(await verifyDone({ row: r, col: c, x: pt.x, y: pt.y, clicks, stage }));
+      } catch (e) {
+        if (isStopError(e)) throw e;
+        return false;
+      }
+    };
+
+    let clicks = 0;
+    let previewSeen = false;
+
+    if (opts.checkAlreadyPreview && previewSpec) {
+      const pre = await checkPreview();
+      if (pre.active) previewSeen = true;
+    }
+
+    // Step 1: Open preview (unless already active)
+    if (!previewSeen) {
+      for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        await sdk.click(pt.x, pt.y, clickOpts);
+        clicks += 1;
+        await sdkSleep(sdk, previewSettleSec);
+        if (verifyDone && await evalDone(clicks, 'preview')) {
+          return { ok: true, row: r, col: c, x: pt.x, y: pt.y, clicks, previewSeen, verified: true, stage: 'first_click_done' };
+        }
+        if (!previewSpec) break;
+        const p = await checkPreview();
+        if (p.active) {
+          previewSeen = true;
+          break;
+        }
+        if (!requirePreview) break;
+      }
+      if (requirePreview && previewSpec && !previewSeen) {
+        return { ok: false, row: r, col: c, x: pt.x, y: pt.y, clicks, previewSeen: false, verified: false, reason: 'preview_not_shown' };
+      }
+    }
+
+    // Step 2: Confirm execution (with automatic extra confirm if preview lingers because Click 1 was dropped)
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      await sdk.click(pt.x, pt.y, clickOpts);
+      clicks += 1;
+      await sdkSleep(sdk, confirmSettleSec);
+      const done = await evalDone(clicks, 'confirm');
+      if (done === true) {
+        return { ok: true, row: r, col: c, x: pt.x, y: pt.y, clicks, previewSeen, verified: true, stage: 'confirmed' };
+      }
+      if (previewSpec) {
+        const p = await checkPreview();
+        if (p.active) {
+          previewSeen = true;
+          continue; // preview still up (e.g. Click 1 missed and Click 2 just opened preview) -> click again to confirm
+        }
+        if (!verifyDone) {
+          return { ok: true, row: r, col: c, x: pt.x, y: pt.y, clicks, previewSeen, verified: true, stage: 'preview_cleared' };
+        }
+      } else if (!verifyDone) {
+        return { ok: true, row: r, col: c, x: pt.x, y: pt.y, clicks, previewSeen, verified: false, stage: 'blind_double_click' };
+      }
+    }
+
+    return { ok: false, row: r, col: c, x: pt.x, y: pt.y, clicks, previewSeen, verified: false, reason: 'confirm_not_verified' };
+  };
+
   return {
     rows,
     cols,
     cellToScreen,
     screenToCell,
     cellRegion,
+    cellSubRegion,
     footprintToScreen,
     scanCells,
     placeItem,
     selectCell,
+    confirmCellClick,
   };
 }
 

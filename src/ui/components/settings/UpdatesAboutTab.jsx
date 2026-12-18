@@ -204,32 +204,41 @@ export default function UpdatesAboutTab({ health, settings, onChangeSetting, toa
         )}
       </div>
 
-      <label className="checkbox-row mt-8">
-        <input
-          type="checkbox"
-          checked={settings?.auto_check_updates !== false}
-          onChange={(e) => onChangeSetting?.('auto_check_updates', e.target.checked)}
-        />
-        <span>启动时自动静默检查新版本（不会自动强制下载）</span>
-      </label>
+      <div className="settings-card">
+        <label className="settings-toggle-row">
+          <span className="meo-switch sm">
+            <input
+              type="checkbox"
+              checked={settings?.auto_check_updates !== false}
+              onChange={(e) => onChangeSetting?.('auto_check_updates', e.target.checked)}
+            />
+            <span className="meo-switch-track" />
+          </span>
+          <span className="settings-toggle-text">
+            <strong>启动时自动静默检查新版本</strong>
+            <span className="settings-toggle-desc">仅在后台检查是否有新版可用，不会自动强制下载或打断当前操作</span>
+          </span>
+        </label>
 
-      <div className="field mt-6">
-        <label>自定义更新镜像源（可选，用于国内加速）</label>
-        <input
-          type="text"
-          value={settings?.update_mirror_url || ''}
-          onChange={(e) => onChangeSetting?.('update_mirror_url', e.target.value)}
-          placeholder="留空默认使用 GitHub Releases，或填写含 latest.yml 的镜像地址（如 https://dl.example.com/meo）"
-        />
-        <span className="muted-sm">修改后点击「保存设置」并重新检查更新即可生效。</span>
+        <div className="field mt-10">
+          <label>自定义更新镜像源（可选，用于国内加速）</label>
+          <input
+            type="text"
+            className="input mono"
+            value={settings?.update_mirror_url || ''}
+            onChange={(e) => onChangeSetting?.('update_mirror_url', e.target.value)}
+            placeholder="留空默认使用 GitHub Releases，或填写含 latest.yml 的镜像地址（如 https://dl.example.com/meo）"
+          />
+          <span className="field-help">修改后点击右下角「保存设置」并重新检查更新即可生效。</span>
+        </div>
       </div>
 
       {window.meoDesktop && (
-        <div className="bench-box mt-10">
-          <div className="row justify-between">
-            <div>
-              <strong>运行权限状态</strong>
-              <div className="muted-sm mt-2">
+        <div className="bench-box">
+          <div className="row justify-between gap-12">
+            <div className="min-w-0 flex-1">
+              <div style={{ fontWeight: 600, fontSize: 13 }}>运行权限状态</div>
+              <div className="settings-toggle-desc mt-4">
                 {isElevated
                   ? '当前已以管理员身份运行，可正常操控管理员权限启动的游戏/应用窗口。'
                   : '当前为普通用户权限；若目标游戏以管理员身份运行导致键鼠无法生效，可一键提权重启。'}
@@ -237,7 +246,7 @@ export default function UpdatesAboutTab({ health, settings, onChangeSetting, toa
             </div>
             <button
               type="button"
-              className="btn small"
+              className={`btn small ${isElevated ? '' : 'primary'}`}
               disabled={isElevated || elevating}
               onClick={handleRelaunchAdmin}
             >
@@ -270,6 +279,16 @@ export default function UpdatesAboutTab({ health, settings, onChangeSetting, toa
             <Heart size={12} /> 爱发电自愿赞助 <ExternalLink size={11} />
           </button>
         </div>
+      </div>
+
+      <div className="bench-box mt-10">
+        <div className="row justify-between mb-6">
+          <strong>开源致谢与设计借鉴</strong>
+          <span className="muted-sm">详见 docs/ACKNOWLEDGMENTS.md</span>
+        </div>
+        <p className="muted-sm" style={{ margin: 0, lineHeight: 1.65 }}>
+          妙妙助手以 <strong>AGPL-3.0</strong> 协议开源，内置模型目录与桌面自动化 Agent 架构吸收并感谢了开源社区的多项优秀工程实践，所有第三方开源数据、依赖组件与许可证声明均如实归档于仓库 <code>docs/ACKNOWLEDGMENTS.md</code> 与对应 <code>NOTICE</code> 文件中。
+        </p>
       </div>
     </div>
   );

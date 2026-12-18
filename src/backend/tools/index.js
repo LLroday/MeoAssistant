@@ -1,11 +1,19 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
 const { NODE_TYPES, nodeTypes } = require('../../shared/nodes');
 const { newFlow, addNode, findNode, addEdge, normalizeFlowSpec } = require('../../shared/flow');
 const { autoLayout } = require('../../shared/layout');
 const { compileBuilderDsl } = require('../../shared/dsl');
 const { reclassifyFlowConfig } = require('../../shared/options');
 const { validateUserCode } = require('../../engine/sandbox');
+const {
+  projectAnchoredPoint,
+  unprojectAnchoredPoint,
+  projectAnchoredRegion,
+} = require('../../engine/coord-space');
+const { cleanSlug: cleanGraphSlug } = require('../../shared/ui-graph-schema');
 const {
   getEngineGuide,
   searchSdk,
@@ -17,6 +25,77 @@ const { num } = require('../../shared/util');
 const { withFlowLock } = require('../locks');
 const { TOOL_SCHEMAS, MUTATING } = require('./schemas');
 const { hotReloadEngine } = require('../engine-reloader');
+const { readFlowScriptSlice, applyScriptEdits } = require('./script-patch');
+const { safeWebFetch } = require('./web-fetch');
+
+const UI_REF_MIME = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+};
+
+function probeImageMeta(buf, fallbackExt = 'jpg') {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) {
+    return { format: fallbackExt || 'jpg', width: 0, height: 0 };
+  }
+  // PNG
+  if (
+    buf.length >= 24
+    && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    return { format: 'png', width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  // JPEG
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 3 < buf.length) {
+      if (buf[i] !== 0xff) { i += 1; continue; }
+      while (i < buf.length && buf[i] === 0xff) i += 1;
+      if (i >= buf.length) break;
+      const marker = buf[i];
+      i += 1;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (i + 1 >= buf.length) break;
+      const segLen = buf.readUInt16BE(i);
+      if (segLen < 2 || i + segLen > buf.length) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3)
+        || (marker >= 0xc5 && marker <= 0xc7)
+        || (marker >= 0xc9 && marker <= 0xcb)
+        || (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (i + 7 <= buf.length) {
+          return { format: 'jpg', height: buf.readUInt16BE(i + 3), width: buf.readUInt16BE(i + 5) };
+        }
+        break;
+      }
+      i += segLen;
+    }
+    return { format: 'jpg', width: 0, height: 0 };
+  }
+  // WebP
+  if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+    const chunk = buf.toString('ascii', 12, 16);
+    if (chunk === 'VP8X' && buf.length >= 30) {
+      const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+      const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+      return { format: 'webp', width: w, height: h };
+    }
+    if (chunk === 'VP8 ' && buf.length >= 30) {
+      return { format: 'webp', width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    }
+    if (chunk === 'VP8L' && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      return { format: 'webp', width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+    }
+    return { format: 'webp', width: 0, height: 0 };
+  }
+  const cleanExt = String(fallbackExt || 'jpg').replace(/^\./, '').toLowerCase();
+  return { format: cleanExt === 'jpeg' ? 'jpg' : (['png', 'jpg', 'webp'].includes(cleanExt) ? cleanExt : 'jpg'), width: 0, height: 0 };
+}
 
 function catalog(category) {
   const out = [];
@@ -168,13 +247,37 @@ function suggestApplyOp(rawKind) {
 
 function createToolkit({
   storage, projectStore = null, customNodeStore = null, collectionStore = null, agentBridge = null,
-  runner, configStore, llm, broadcast, childSession = null, autoTaskManager = null, liveDebug = null, demoRecorder = null, benchmarkStore = null, rootDir = '', onRestartRequest = null, getSupervisor = null,
+  runner, configStore, llm, broadcast, childSession = null, autoTaskManager = null, liveDebug = null, demoRecorder = null, benchmarkStore = null, uiGraphStore = null, uiGraphRecorder = null, rootDir = '', onRestartRequest = null, getSupervisor = null, getAssistantController = null,
 }) {
   function notifyFlowUpdated(flowId, source = 'ai') {
     if (typeof broadcast === 'function') {
       broadcast({ type: 'flow_updated', flow_id: flowId, source });
       broadcast({ type: 'library_updated', source });
     }
+  }
+
+  function resolveUiGraphTarget(args = {}, { allowCreate = false, strictProjectForMutation = false } = {}) {
+    const reqProjRaw = String(args?.project || '').trim();
+    const reqProj = reqProjRaw ? cleanGraphSlug(reqProjRaw, 'global') : '';
+    const reqGid = String(args?.graph_id || 'default').trim() || 'default';
+    if (!uiGraphStore) return { ok: false, error: 'UI 路由图服务未启用' };
+    const existing = uiGraphStore.resolveGraph
+      ? uiGraphStore.resolveGraph(reqGid, reqProj)
+      : uiGraphStore.get(reqProj || 'global', reqGid);
+    if (existing) {
+      const boundList = Array.isArray(existing.bound_projects) ? existing.bound_projects : [];
+      const projectMatches = !reqProj
+        || reqProj === 'global'
+        || existing.project === reqProj
+        || boundList.includes(reqProj);
+      if (!strictProjectForMutation || projectMatches) {
+        return { ok: true, project: existing.project, graphId: existing.id, graph: existing };
+      }
+    }
+    if (allowCreate) {
+      return { ok: true, project: reqProj || 'global', graphId: reqGid, graph: null };
+    }
+    return { ok: false, error: `未找到 UI 路由图: ${reqProj || 'global'}/${reqGid}` };
   }
 
   async function runToolUnlocked(name, args = {}) {
@@ -289,20 +392,71 @@ function createToolkit({
 
       if (name === 'list_project_knowledge') {
         if (!projectStore) return { ok: false, error: '项目存储未初始化' };
+        const { toSummary } = require('../knowledge-store');
         const knowledge = projectStore.listKnowledge(a.project_id, {
           category: a.category || '',
           verification: a.verification || '',
+          tag: a.tag || '',
+          linked_screen: a.linked_screen || '',
+          linked_flow: a.linked_flow || '',
+          locked: a.locked,
         });
         if (knowledge === null) return { ok: false, error: `项目不存在: ${a.project_id}` };
-        const verifiedCount = knowledge.filter((k) => String(k.verification || '').startsWith('verified_')).length;
-        const hypothesisCount = knowledge.length - verifiedCount;
+        const summaryOnly = Boolean(a.summary_only);
+        const health = projectStore.knowledgeHealth(a.project_id);
         return {
           ok: true,
           project_id: a.project_id,
+          summary_only: summaryOnly,
           count: knowledge.length,
-          verified_count: verifiedCount,
-          hypothesis_count: hypothesisCount,
-          knowledge,
+          verified_count: health?.verified_count ?? 0,
+          hypothesis_count: health?.hypothesis_count ?? 0,
+          locked_count: health?.locked_count ?? 0,
+          pending_proposals_count: health?.pending_proposals_count ?? 0,
+          tags: projectStore.knowledgeTags(a.project_id) || [],
+          knowledge: summaryOnly ? knowledge.map(toSummary) : knowledge,
+        };
+      }
+
+      if (name === 'search_project_knowledge') {
+        if (!projectStore) return { ok: false, error: '项目存储未初始化' };
+        const sr = projectStore.searchKnowledge(a.project_id, {
+          query: a.query || a.q || '',
+          category: a.category || '',
+          verification: a.verification || '',
+          tags: Array.isArray(a.tags) ? a.tags : (a.tag ? [a.tag] : []),
+          linked_screen: a.linked_screen || '',
+          linked_flow: a.linked_flow || '',
+          linked_asset: a.linked_asset || '',
+          linked_config: a.linked_config || '',
+          top_k: a.top_k,
+          summary_only: Boolean(a.summary_only),
+        });
+        if (sr === null) return { ok: false, error: `项目不存在: ${a.project_id}` };
+        return {
+          ok: true,
+          project_id: a.project_id,
+          query: a.query || a.q || '',
+          total_matched: sr.total_matched,
+          count: sr.results.length,
+          results: sr.results,
+        };
+      }
+
+      if (name === 'get_project_knowledge') {
+        if (!projectStore) return { ok: false, error: '项目存储未初始化' };
+        const ids = Array.isArray(a.ids) && a.ids.length
+          ? a.ids
+          : (a.item_id ? [a.item_id] : (a.id ? [a.id] : []));
+        if (!ids.length) return { ok: false, error: '请提供 ids 或 item_id' };
+        const items = projectStore.getKnowledgeByIds(a.project_id, ids);
+        if (items === null) return { ok: false, error: `项目不存在: ${a.project_id}` };
+        return {
+          ok: true,
+          project_id: a.project_id,
+          count: items.length,
+          items,
+          item: items[0] || null,
         };
       }
 
@@ -317,33 +471,48 @@ function createToolkit({
           : (srcEntry.content ?? srcEntry.body ?? srcEntry.description ?? '');
         const res = projectStore.upsertKnowledge(projId, {
           id: srcEntry.id || '',
-          category: srcEntry.category || 'controls',
+          category: srcEntry.category || '',
           title: srcEntry.title || '',
           detail: detailVal,
-          source: srcEntry.source || saveSource || 'agent',
+          tags: srcEntry.tags,
+          links: srcEntry.links,
+          images: srcEntry.images,
+          source: srcEntry.source || (srcEntry.id ? '' : (saveSource || 'agent')),
           verification: srcEntry.verification || '',
-          evidence: srcEntry.evidence || '',
+          evidence: srcEntry.evidence !== undefined ? srcEntry.evidence : undefined,
+          reason: srcEntry.reason || '',
           supersedes: Array.isArray(srcEntry.supersedes) ? srcEntry.supersedes : [],
-        });
+        }, { actor: 'agent' });
         if (!res) return { ok: false, error: `项目不存在: ${projId}` };
-        broadcast?.({ type: 'library_updated', source: saveSource });
+        broadcast?.({ type: 'library_updated', source: saveSource, knowledge_project: projId });
         return {
           ok: true,
           project_id: projId,
           item: res.item,
+          blocked_by_lock: Boolean(res.blocked_by_lock),
+          proposal_saved: Boolean(res.proposal_saved),
+          ...(res.proposal ? { proposal: res.proposal } : {}),
+          ...(res.blocked_by_lock ? { note: '目标条目已被用户锁定（locked=true），本次修订已保存为待审建议等待用户在知识库工作台确认。' } : {}),
           count: res.knowledge.length,
           removed_superseded: res.removed_superseded || [],
+          skipped_locked_supersedes: res.skipped_locked_supersedes || [],
           potential_conflicts: res.potential_conflicts || [],
-          knowledge: res.knowledge,
         };
       }
 
       if (name === 'delete_project_knowledge') {
         if (!projectStore) return { ok: false, error: '项目存储未初始化' };
-        const res = projectStore.deleteKnowledge(a.project_id, a.item_id);
+        const res = projectStore.deleteKnowledge(a.project_id, a.item_id, { actor: 'agent' });
         if (!res) return { ok: false, error: `项目不存在: ${a.project_id}` };
-        if (res.deleted) broadcast?.({ type: 'library_updated', source: saveSource });
-        return { ok: true, deleted: res.deleted, count: res.knowledge.length, knowledge: res.knowledge };
+        if (res.blocked_by_lock) {
+          return {
+            ok: false,
+            blocked_by_lock: true,
+            error: `条目 ${a.item_id} 已被用户锁定（locked=true），禁止 Agent 直接删除，请提示用户在知识库工作台确认。`,
+          };
+        }
+        if (res.deleted) broadcast?.({ type: 'library_updated', source: saveSource, knowledge_project: a.project_id });
+        return { ok: true, deleted: res.deleted, count: res.knowledge.length };
       }
 
       if (name === 'list_flows') {
@@ -606,27 +775,56 @@ function createToolkit({
             draft.script = op.script;
             if (op.mode === 'script' || op.mode === 'blueprint') draft.mode = op.mode;
           } else if (kind === 'update_flow') {
-            if (op.name) draft.name = String(op.name);
-            if (op.description !== undefined) draft.description = String(op.description);
-            if (op.spec && typeof op.spec === 'object') draft.spec = normalizeFlowSpec({ ...(draft.spec || {}), ...op.spec });
-            if (op.supports_child_session !== undefined) draft.supports_child_session = Boolean(op.supports_child_session);
-            const tObj = (op.target && typeof op.target === 'object') ? op.target : {};
-            const wt = op.window_title !== undefined ? op.window_title : tObj.window_title;
-            const rwIn = op.reference_width !== undefined ? op.reference_width : tObj.reference_width;
-            const rhIn = op.reference_height !== undefined ? op.reference_height : tObj.reference_height;
-            if (wt !== undefined || rwIn !== undefined || rhIn !== undefined) {
+            const nested = (op.updates && typeof op.updates === 'object' && !Array.isArray(op.updates)) ? op.updates : {};
+            const u = { ...nested, ...op };
+            let appliedFields = 0;
+            if (u.name !== undefined && String(u.name).trim()) { draft.name = String(u.name); appliedFields += 1; }
+            if (u.description !== undefined) { draft.description = String(u.description); appliedFields += 1; }
+            if (u.project !== undefined && String(u.project).trim()) { draft.project = String(u.project).trim(); appliedFields += 1; }
+            if (u.folder !== undefined) { draft.folder = String(u.folder); appliedFields += 1; }
+            if (u.kind !== undefined && ['main', 'sub', 'tool'].includes(String(u.kind))) { draft.kind = String(u.kind); appliedFields += 1; }
+            if (Array.isArray(u.tags)) { draft.tags = u.tags.map((t) => String(t)).filter(Boolean); appliedFields += 1; }
+            if (u.spec && typeof u.spec === 'object') { draft.spec = normalizeFlowSpec({ ...(draft.spec || {}), ...u.spec }); appliedFields += 1; }
+            if (u.supports_child_session !== undefined) { draft.supports_child_session = Boolean(u.supports_child_session); appliedFields += 1; }
+            if (u.settings && typeof u.settings === 'object' && !Array.isArray(u.settings)) {
+              draft.settings = { ...(draft.settings || {}), ...u.settings };
+              appliedFields += 1;
+            }
+            const tObj = {
+              ...((nested.target && typeof nested.target === 'object') ? nested.target : {}),
+              ...((op.target && typeof op.target === 'object') ? op.target : {}),
+            };
+            const wt = u.window_title !== undefined ? u.window_title : tObj.window_title;
+            const rwIn = u.reference_width !== undefined ? u.reference_width : tObj.reference_width;
+            const rhIn = u.reference_height !== undefined ? u.reference_height : tObj.reference_height;
+            const hwndIn = u.hwnd !== undefined ? u.hwnd : tObj.hwnd;
+            const clsIn = u.class_name !== undefined ? u.class_name : tObj.class_name;
+            const procIn = u.process_name !== undefined ? u.process_name : tObj.process_name;
+            if (wt !== undefined || rwIn !== undefined || rhIn !== undefined || hwndIn !== undefined || clsIn !== undefined || procIn !== undefined) {
               draft.target = draft.target || {};
-              if (wt !== undefined) draft.target.window_title = String(wt);
+              if (wt !== undefined) { draft.target.window_title = String(wt); appliedFields += 1; }
+              if (hwndIn !== undefined) { draft.target.hwnd = Number(hwndIn) || 0; appliedFields += 1; }
+              if (clsIn !== undefined) { draft.target.class_name = String(clsIn || ''); appliedFields += 1; }
+              if (procIn !== undefined) { draft.target.process_name = String(procIn || ''); appliedFields += 1; }
               if (rwIn !== undefined) {
                 const rw = Number(rwIn);
                 if (rw > 0) draft.target.reference_width = Math.round(rw);
                 else delete draft.target.reference_width;
+                appliedFields += 1;
               }
               if (rhIn !== undefined) {
                 const rh = Number(rhIn);
                 if (rh > 0) draft.target.reference_height = Math.round(rh);
                 else delete draft.target.reference_height;
+                appliedFields += 1;
               }
+            }
+            if (appliedFields === 0) {
+              return {
+                ok: false,
+                failed_index: i,
+                error: 'apply_ops.update_flow 未提供任何可识别的有效字段（支持 window_title/reference_width/reference_height/target/name/description/spec/supports_child_session/settings/project/folder/kind/tags，可直接平铺或放在 updates 对象内）',
+              };
             }
           } else {
             const suggested = suggestApplyOp(kind);
@@ -1107,7 +1305,203 @@ function createToolkit({
 
       if (name === 'inspect_screen_region') {
         if (typeof runner.inspectScreenRegion !== 'function') return { ok: false, error: '当前运行器未启用区域采样原语' };
+        if (a.ui_graph_ref && typeof a.ui_graph_ref === 'object' && !a.image_base64) {
+          const refSpec = a.ui_graph_ref;
+          const target = resolveUiGraphTarget({
+            project: refSpec.project || a.project || '',
+            graph_id: refSpec.graph_id || a.graph_id || 'default',
+          }, { allowCreate: false });
+          if (!target.ok) return { ok: false, error: target.error };
+          const sid = String(refSpec.screen_id || '').trim();
+          const sc = target.graph.screens?.[sid];
+          if (!sc) return { ok: false, error: `界面节点不存在: ${sid}` };
+          const refs = Array.isArray(sc.refs) ? sc.refs : [];
+          if (refs.length === 0) return { ok: false, error: `界面「${sid}」暂无已保存参考截图，请先调用 save_ui_screen_ref 录入` };
+          const chosen = refSpec.ref_id
+            ? refs.find((r) => r.id === refSpec.ref_id || r.file === refSpec.ref_id)
+            : refs[refs.length - 1];
+          if (!chosen) return { ok: false, error: `界面「${sid}」中未找到参考图: ${refSpec.ref_id}` };
+          const fp = uiGraphStore.getRefFilePath(target.project, target.graphId, chosen.file);
+          if (!fp || !fs.existsSync(fp)) return { ok: false, error: `参考截图文件缺失: ${chosen.file}` };
+          const buf = fs.readFileSync(fp);
+          const meta = probeImageMeta(buf, path.extname(fp));
+          const refW = Number(target.graph.reference_width || 1920);
+          const refH = Number(target.graph.reference_height || 1080);
+          const imgW = Number(meta.width || chosen.width || refW);
+          const imgH = Number(meta.height || chosen.height || refH);
+          const fit = target.graph.coord_fit || 'edge_auto';
+          const needsScale = imgW > 0 && imgH > 0 && (imgW !== refW || imgH !== refH);
+          const nextArgs = { ...a, image_base64: buf.toString('base64') };
+          delete nextArgs.ui_graph_ref;
+          if (needsScale && a.region) {
+            const regStr = typeof a.region === 'object'
+              ? `${a.region.x},${a.region.y},${a.region.w ?? a.region.width},${a.region.h ?? a.region.height}`
+              : String(a.region);
+            nextArgs.region = projectAnchoredRegion(regStr, refW, refH, imgW, imgH, fit, a.layout_anchor || 'auto');
+          }
+          if (needsScale && a.x !== undefined && a.y !== undefined && Number.isFinite(Number(a.x)) && Number.isFinite(Number(a.y))) {
+            const pt = projectAnchoredPoint(Number(a.x), Number(a.y), refW, refH, imgW, imgH, fit, a.layout_anchor || 'auto');
+            nextArgs.x = pt.x;
+            nextArgs.y = pt.y;
+          }
+          const res = await runner.inspectScreenRegion(nextArgs);
+          if (res && res.ok) {
+            if (needsScale) {
+              const mapPtBack = (px, py) => unprojectAnchoredPoint(Number(px || 0), Number(py || 0), refW, refH, imgW, imgH, fit, a.layout_anchor || 'auto');
+              if (Array.isArray(res.pixel_samples)) {
+                res.pixel_samples = res.pixel_samples.map((s) => {
+                  const p = mapPtBack(s.x, s.y);
+                  return { ...s, x: p.x, y: p.y };
+                });
+              }
+              if (res.color_ratio && (res.color_ratio.center_x || res.color_ratio.center_y)) {
+                const c = mapPtBack(res.color_ratio.center_x, res.color_ratio.center_y);
+                res.color_ratio.center_x = c.x;
+                res.color_ratio.center_y = c.y;
+              }
+              if (res.ocr && Array.isArray(res.ocr.lines)) {
+                const sx = refW / imgW;
+                const sy = refH / imgH;
+                res.ocr.lines = res.ocr.lines.map((l) => {
+                  const center = mapPtBack(l.x, l.y);
+                  const tl = mapPtBack(l.left, l.top);
+                  return {
+                    ...l,
+                    x: center.x,
+                    y: center.y,
+                    left: tl.x,
+                    top: tl.y,
+                    width: Math.round(Number(l.width || 0) * sx),
+                    height: Math.round(Number(l.height || 0) * sy),
+                  };
+                });
+              }
+              res.reference_width = refW;
+              res.reference_height = refH;
+              if (a.region) res.region = typeof a.region === 'string' ? a.region : nextArgs.region;
+            }
+            res.ui_graph_ref = {
+              project: target.project,
+              graph_id: target.graphId,
+              screen_id: sid,
+              ref_id: chosen.id,
+              ref_file: chosen.file,
+              cursor_locked: chosen.cursor_locked ?? null,
+              image_actual_width: imgW,
+              image_actual_height: imgH,
+              graph_coord_space: `${refW}x${refH}`,
+            };
+          }
+          return res;
+        }
         return runner.inspectScreenRegion(a);
+      }
+
+      if (name === 'evaluate_scan_on_capture') {
+        if (typeof runner.evaluateScanOnCapture !== 'function') return { ok: false, error: '当前运行器未启用离线批量视觉规则评测原语' };
+        if (a.ui_graph_ref && typeof a.ui_graph_ref === 'object' && !a.image_base64 && !a.file_path && !a.capture_name) {
+          const refSpec = a.ui_graph_ref;
+          const target = resolveUiGraphTarget({
+            project: refSpec.project || a.project || '',
+            graph_id: refSpec.graph_id || a.graph_id || 'default',
+          }, { allowCreate: false });
+          if (!target.ok) return { ok: false, error: target.error };
+          const sid = String(refSpec.screen_id || '').trim();
+          const sc = target.graph.screens?.[sid];
+          if (!sc) return { ok: false, error: `界面节点不存在: ${sid}` };
+          const refs = Array.isArray(sc.refs) ? sc.refs : [];
+          if (refs.length === 0) return { ok: false, error: `界面「${sid}」暂无已保存参考截图，请先调用 save_ui_screen_ref 录入` };
+          const chosen = refSpec.ref_id
+            ? refs.find((r) => r.id === refSpec.ref_id || r.file === refSpec.ref_id)
+            : refs[refs.length - 1];
+          if (!chosen) return { ok: false, error: `界面「${sid}」中未找到参考图: ${refSpec.ref_id}` };
+          const fp = uiGraphStore.getRefFilePath(target.project, target.graphId, chosen.file);
+          if (!fp || !fs.existsSync(fp)) return { ok: false, error: `参考截图文件缺失: ${chosen.file}` };
+          const nextArgs = {
+            ...a,
+            file_path: fp,
+            reference_width: Number(a.reference_width || target.graph.reference_width || 0),
+            reference_height: Number(a.reference_height || target.graph.reference_height || 0),
+          };
+          delete nextArgs.ui_graph_ref;
+          const res = await runner.evaluateScanOnCapture(nextArgs);
+          if (res && res.ok) {
+            res.ui_graph_ref = { project: target.project, graph_id: target.graphId, screen_id: sid, ref_id: chosen.id };
+          }
+          return res;
+        }
+        return runner.evaluateScanOnCapture(a);
+      }
+
+      if (name === 'test_vision_offline') {
+        if (typeof runner.testVisionOffline !== 'function') return { ok: false, error: '当前运行器未启用离线多图视觉评测实验室' };
+        const rawSamples = Array.isArray(a.samples) ? a.samples : [];
+        const resolvedSamples = [];
+        for (const s of rawSamples) {
+          if (s && s.ui_graph_ref && typeof s.ui_graph_ref === 'object' && !s.image_base64 && !s.file_path && !s.capture_name) {
+            const refSpec = s.ui_graph_ref;
+            const target = resolveUiGraphTarget({
+              project: refSpec.project || a.project || '',
+              graph_id: refSpec.graph_id || a.graph_id || 'default',
+            }, { allowCreate: false });
+            if (!target.ok) return { ok: false, error: target.error };
+            const sid = String(refSpec.screen_id || '').trim();
+            const sc = target.graph.screens?.[sid];
+            if (!sc) return { ok: false, error: `界面节点不存在: ${sid}` };
+            const refs = Array.isArray(sc.refs) ? sc.refs : [];
+            if (!refs.length) return { ok: false, error: `界面「${sid}」暂无参考截图` };
+            const chosen = refSpec.ref_id
+              ? refs.find((r) => r.id === refSpec.ref_id || r.file === refSpec.ref_id)
+              : refs[refs.length - 1];
+            const fp = chosen ? uiGraphStore.getRefFilePath(target.project, target.graphId, chosen.file) : '';
+            if (!fp || !fs.existsSync(fp)) return { ok: false, error: `参考截图文件缺失: ${chosen?.file || sid}` };
+            resolvedSamples.push({
+              ...s,
+              label: s.label || `${sid}/${chosen.id}`,
+              file_path: fp,
+              reference_width: Number(s.reference_width || target.graph.reference_width || 0),
+              reference_height: Number(s.reference_height || target.graph.reference_height || 0),
+            });
+          } else {
+            resolvedSamples.push(s);
+          }
+        }
+        return runner.testVisionOffline({ ...a, samples: resolvedSamples });
+      }
+
+      if (name === 'eval_flow_snippet') {
+        if (typeof runner.evalFlowSnippet !== 'function') return { ok: false, error: '当前运行器未启用只读脚本沙盒' };
+        const nextArgs = { ...a };
+        if (a.ui_graph_ref && typeof a.ui_graph_ref === 'object' && !a.image_base64 && !a.file_path && !a.capture_name) {
+          const refSpec = a.ui_graph_ref;
+          const target = resolveUiGraphTarget({
+            project: refSpec.project || a.project || '',
+            graph_id: refSpec.graph_id || a.graph_id || 'default',
+          }, { allowCreate: false });
+          if (!target.ok) return { ok: false, error: target.error };
+          const sid = String(refSpec.screen_id || '').trim();
+          const sc = target.graph.screens?.[sid];
+          if (!sc) return { ok: false, error: `界面节点不存在: ${sid}` };
+          const refs = Array.isArray(sc.refs) ? sc.refs : [];
+          if (!refs.length) return { ok: false, error: `界面「${sid}」暂无参考截图` };
+          const chosen = refSpec.ref_id
+            ? refs.find((r) => r.id === refSpec.ref_id || r.file === refSpec.ref_id)
+            : refs[refs.length - 1];
+          const fp = chosen ? uiGraphStore.getRefFilePath(target.project, target.graphId, chosen.file) : '';
+          if (!fp || !fs.existsSync(fp)) return { ok: false, error: `参考截图文件缺失: ${chosen?.file || sid}` };
+          nextArgs.file_path = fp;
+          nextArgs.reference_width = Number(a.reference_width || target.graph.reference_width || 0);
+          nextArgs.reference_height = Number(a.reference_height || target.graph.reference_height || 0);
+        }
+        return runner.evalFlowSnippet(nextArgs);
+      }
+
+      if (name === 'web_fetch') {
+        const allowFetch = Boolean(configStore?.loadConfig?.()?.assistant?.enable_web_fetch);
+        if (!allowFetch) {
+          return { ok: false, error: '只读网页抓取 (web_fetch) 默认关闭；请在「Agent 策略与权限」中开启「允许只读网页抓取」后再试。' };
+        }
+        return safeWebFetch(a.url, { maxChars: a.max_chars });
       }
 
       if (name === 'save_asset_from_capture') {
@@ -1277,10 +1671,33 @@ function createToolkit({
       }
 
       if (name === 'list_assets') {
-        const assets = await storage.listAssets();
+        const audit = typeof storage.auditAssets === 'function'
+          ? await storage.auditAssets({ uiGraphStore, projectStore })
+          : { assets: await storage.listAssets(), summary: null };
+        let items = audit.assets || [];
+        const projFilter = String(a.project || '').trim();
+        const usageFilter = String(a.usage || '').trim().toLowerCase();
+        if (projFilter && projFilter !== 'all') {
+          items = projFilter === 'unassigned'
+            ? items.filter((it) => !it.project)
+            : items.filter((it) => it.project === projFilter);
+        }
+        if (usageFilter && usageFilter !== 'all') {
+          items = items.filter((it) => it.usage_status === usageFilter);
+        }
         return {
           ok: true,
-          assets: assets.map((item) => ({ name: item.name, size: item.size, mtime: item.mtime })),
+          summary: audit.summary || null,
+          assets: items.map((item) => ({
+            name: item.name,
+            size: item.size,
+            mtime: item.mtime,
+            project: item.project || '',
+            usage_status: item.usage_status || 'unused',
+            ref_count: item.ref_count || 0,
+            referenced_by: item.referenced_by || [],
+            note: item.note || '',
+          })),
         };
       }
 
@@ -1331,7 +1748,10 @@ function createToolkit({
       }
 
       if (name === 'create_script_flow') {
-        const syn = validateUserCode(a.script || '', 'async');
+        if (typeof a.script !== 'string' || !a.script.trim()) {
+          return { ok: false, error: 'create_script_flow 缺少非空的 script 脚本代码（未创建任务流）' };
+        }
+        const syn = validateUserCode(a.script, 'async');
         if (!syn.ok) return { ok: false, error: `脚本语法错误：${syn.error}` };
         const effWinTitle = a.window_title !== undefined ? a.window_title : (a.target?.window_title || '');
         const effRefW = a.reference_width !== undefined ? a.reference_width : a.target?.reference_width;
@@ -1360,6 +1780,48 @@ function createToolkit({
         broadcast?.({ type: 'flow_created', flow_id: flow.id, source: saveSource });
         broadcast?.({ type: 'library_updated', source: saveSource });
         return { ok: true, flow_id: flow.id, validation: await storage.validateFlow(flow) };
+      }
+
+      if (name === 'read_flow_script') {
+        const flow = await storage.loadFlow(a.flow_id);
+        if (!flow) return { ok: false, error: `任务流不存在: ${a.flow_id}` };
+        const sliced = readFlowScriptSlice(flow.script || '', {
+          start_line: a.start_line,
+          end_line: a.end_line,
+          search: a.search,
+          context_lines: a.context_lines,
+          outline_only: Boolean(a.outline_only),
+        });
+        if (!sliced.ok) return sliced;
+        return {
+          ...sliced,
+          flow_id: flow.id,
+          name: flow.name,
+          mode: flow.mode || 'blueprint',
+        };
+      }
+
+      if (name === 'patch_flow_script') {
+        const flow = await storage.loadFlow(a.flow_id);
+        if (!flow) return { ok: false, error: `任务流不存在: ${a.flow_id}` };
+        const patched = applyScriptEdits(flow.script || '', a.edits);
+        if (!patched.ok) return patched;
+        const syn = validateUserCode(patched.script, 'async');
+        if (!syn.ok) {
+          return { ok: false, error: `补丁后脚本语法错误${syn.line ? ` (第 ${syn.line} 行)` : ''}：${syn.error}（已回退，未修改原任务流）` };
+        }
+        flow.script = patched.script;
+        const saved = await storage.saveFlow(flow, { source: saveSource, reason: a.reason || `AI 局部补丁修改 (${patched.applied_edits} 处)` });
+        notifyFlowUpdated(saved.id, saveSource);
+        return {
+          ok: true,
+          flow_id: saved.id,
+          applied_edits: patched.applied_edits,
+          changed: patched.changed,
+          total_lines: patched.total_lines,
+          touched_lines: patched.touched_lines,
+          validation: await storage.validateFlow(saved),
+        };
       }
 
       if (name === 'update_flow_script') {
@@ -1439,6 +1901,8 @@ function createToolkit({
           severity: a.severity || 'info',
           decision: a.decision || 'continue',
           proposal: a.proposal || null,
+          knowledge_proposals: Array.isArray(a.knowledge_proposals) ? a.knowledge_proposals : [],
+          ui_graph_hints: Array.isArray(a.ui_graph_hints) ? a.ui_graph_hints : [],
           agent_name: a.agent_name || 'Local Agent (MCP)',
         });
       }
@@ -1484,6 +1948,421 @@ function createToolkit({
           content: a.content,
           subdir: a.subdir || 'configs',
         });
+      }
+
+      if (name === 'list_ui_graphs') {
+        if (!uiGraphStore) return { ok: true, graphs: [] };
+        return {
+          ok: true,
+          graphs: uiGraphStore.list({
+            project: a.project || '',
+            unboundOnly: Boolean(a.unbound_only),
+          }),
+        };
+      }
+
+      if (name === 'create_ui_graph') {
+        if (!uiGraphStore) return { ok: false, error: 'UI 路由图服务未启用' };
+        const graph = uiGraphStore.createGraph({
+          id: a.id || '',
+          name: a.name || '',
+          description: a.description || '',
+          project: a.project || '',
+          bound_projects: Array.isArray(a.bound_projects) ? a.bound_projects : undefined,
+          reference_width: a.reference_width,
+          reference_height: a.reference_height,
+          coord_fit: a.coord_fit,
+        });
+        broadcast?.({ type: 'ui_graph_updated', project: graph.project, graph_id: graph.id, created: true });
+        return { ok: true, graph };
+      }
+
+      if (name === 'update_ui_graph') {
+        const target = resolveUiGraphTarget(a, { allowCreate: false, strictProjectForMutation: true });
+        if (!target.ok) return { ok: false, error: target.error };
+        const graph = uiGraphStore.updateGraphMeta(target.project, target.graphId, {
+          ...(a.name !== undefined ? { name: a.name } : {}),
+          ...(a.description !== undefined ? { description: a.description } : {}),
+          ...(Array.isArray(a.bound_projects) ? { bound_projects: a.bound_projects } : {}),
+          ...(a.coord_fit !== undefined ? { coord_fit: a.coord_fit } : {}),
+        });
+        broadcast?.({ type: 'ui_graph_updated', project: target.project, graph_id: target.graphId });
+        return { ok: true, graph };
+      }
+
+      if (name === 'delete_ui_graph') {
+        const target = resolveUiGraphTarget(a, { allowCreate: false, strictProjectForMutation: true });
+        if (!target.ok) return { ok: false, error: target.error };
+        const ok = uiGraphStore.remove(target.project, target.graphId);
+        if (!ok) return { ok: false, error: `删除失败: ${target.project}/${target.graphId}` };
+        broadcast?.({ type: 'ui_graph_updated', project: target.project, graph_id: target.graphId, deleted: true });
+        return { ok: true, deleted: true, project: target.project, graph_id: target.graphId };
+      }
+
+      if (name === 'get_ui_graph') {
+        const target = resolveUiGraphTarget(a, { allowCreate: false });
+        if (!target.ok) return { ok: false, error: target.error };
+        const graph = target.graph;
+        const out = { ok: true, graph };
+        if (a.include_images) {
+          const maxImgs = Math.max(1, Math.min(24, Number(a.max_images || 16)));
+          const reqScreenIds = Array.isArray(a.screen_ids)
+            ? a.screen_ids.map((s) => String(s || '').trim()).filter((s) => s && graph.screens[s])
+            : Object.keys(graph.screens);
+          const singleScreenMode = Array.isArray(a.screen_ids) && reqScreenIds.length === 1;
+          const imgs = [];
+          let omitted = 0;
+          for (const sid of reqScreenIds) {
+            const sc = graph.screens[sid];
+            const refs = Array.isArray(sc?.refs) ? sc.refs : [];
+            if (refs.length === 0) continue;
+            const picked = singleScreenMode ? refs : [refs[refs.length - 1]];
+            for (const ref of picked) {
+              if (imgs.length >= maxImgs) {
+                omitted += 1;
+                continue;
+              }
+              const fp = uiGraphStore.getRefFilePath(graph.project, graph.id, ref.file);
+              if (!fp || !fs.existsSync(fp)) continue;
+              try {
+                const buf = fs.readFileSync(fp);
+                const ext = path.extname(fp).toLowerCase();
+                const lockStr = ref.cursor_locked === true ? 'locked' : (ref.cursor_locked === false ? 'free' : 'unknown');
+                imgs.push({
+                  label: `${sid} (${sc.name || sid}) [${ref.width || '?'}x${ref.height || '?'}, cursor=${lockStr}, ref=${ref.id}]`,
+                  mime: UI_REF_MIME[ext] || 'image/jpeg',
+                  data: buf.toString('base64'),
+                });
+              } catch { /* ignore unreadable ref */ }
+            }
+          }
+          out.images_returned = imgs.length;
+          if (omitted > 0) out.images_omitted = omitted;
+          if (imgs.length > 0) out._images = imgs;
+        }
+        return out;
+      }
+
+      if (name === 'upsert_ui_screen') {
+        const target = resolveUiGraphTarget(a, { allowCreate: true, strictProjectForMutation: true });
+        if (!target.ok) return { ok: false, error: target.error };
+        const proj = target.project;
+        const gid = target.graphId;
+        if (a.shared_anchors || a.key_bindings || a.reference_width || a.reference_height || a.coord_fit) {
+          const cur = uiGraphStore.getOrCreate(proj, gid);
+          uiGraphStore.save(proj, {
+            ...cur,
+            ...(a.reference_width ? { reference_width: Number(a.reference_width) } : {}),
+            ...(a.reference_height ? { reference_height: Number(a.reference_height) } : {}),
+            ...(a.coord_fit ? { coord_fit: String(a.coord_fit) } : {}),
+            shared_anchors: { ...(cur.shared_anchors || {}), ...(a.shared_anchors || {}) },
+            key_bindings: { ...(cur.key_bindings || {}), ...(a.key_bindings || {}) },
+          });
+        }
+        const res = uiGraphStore.upsertScreen(proj, gid, a.screen || {});
+        broadcast?.({ type: 'ui_graph_updated', project: proj, graph_id: gid });
+        return { ok: true, project: proj, graph_id: gid, created: res.created, screen: res.screen, screen_count: Object.keys(res.graph.screens).length };
+      }
+
+      if (name === 'save_ui_screen_ref') {
+        const target = resolveUiGraphTarget(a, { allowCreate: false, strictProjectForMutation: true });
+        if (!target.ok) return { ok: false, error: target.error };
+        const sid = String(a.screen_id || '').trim();
+        if (!sid || !target.graph.screens?.[sid]) {
+          return { ok: false, error: `界面节点不存在: ${sid || '(空)'}（请先用 upsert_ui_screen 创建节点）` };
+        }
+        let base64 = String(a.base64 || '').trim();
+        let format = String(a.format || '').trim().toLowerCase();
+        let width = Number(a.width || 0);
+        let height = Number(a.height || 0);
+        let cursorLocked = a.cursor_locked;
+        let sourceKind = 'base64';
+
+        if (!base64 && a.capture_name) {
+          if (!storage?.resolveImageBase64) return { ok: false, error: '截图存储读取不可用' };
+          const cleanCap = path.basename(String(a.capture_name).trim());
+          const resolved = await storage.resolveImageBase64(cleanCap);
+          if (!resolved?.base64) return { ok: false, error: `未找到缓存截图: ${cleanCap}` };
+          base64 = resolved.base64;
+          if (!format) format = path.extname(cleanCap).replace(/^\./, '').toLowerCase();
+          sourceKind = 'capture_name';
+        } else if (!base64 && a.file_path) {
+          const fp = path.resolve(String(a.file_path).trim());
+          if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) {
+            return { ok: false, error: `参考图文件不存在: ${a.file_path}` };
+          }
+          const ext = path.extname(fp).toLowerCase();
+          if (!['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
+            return { ok: false, error: `不支持的图片格式: ${ext || '(无扩展名)'}（仅支持 png/jpg/jpeg/webp）` };
+          }
+          const buf = fs.readFileSync(fp);
+          base64 = buf.toString('base64');
+          const meta = probeImageMeta(buf, ext);
+          if (!format) format = meta.format;
+          if (!width && meta.width) width = meta.width;
+          if (!height && meta.height) height = meta.height;
+          sourceKind = 'file_path';
+        } else if (!base64 && a.capture_window !== false) {
+          if (!runner?.captureScreenshot) return { ok: false, error: '当前运行器未启用实时截窗' };
+          const findOpts = {
+            ...(a.class_name ? { class_name: String(a.class_name) } : {}),
+            ...(a.process_name ? { process_name: String(a.process_name) } : {}),
+            ...(Number(a.hwnd || 0) > 0 ? { hwnd: Number(a.hwnd) } : {}),
+            ...(a.exact_title ? { exact_title: true } : {}),
+          };
+          const shot = await runner.captureScreenshot(a.window_title || '', true, Object.keys(findOpts).length ? findOpts : null, {});
+          if (!shot?.ok || !shot.image_base64) {
+            return { ok: false, error: shot?.error || '实时截取目标窗口失败' };
+          }
+          base64 = shot.image_base64;
+          if (!format) format = 'jpg';
+          if (!width) width = Number(shot.capture?.original_width || shot.window?.client_width || shot.capture?.width || 0);
+          if (!height) height = Number(shot.capture?.original_height || shot.window?.client_height || shot.capture?.height || 0);
+          if (cursorLocked === undefined && runner.winhelper && Number(shot.window?.hwnd || 0) > 0) {
+            try {
+              const cur = await runner.winhelper.call('cursor_state', { hwnd: Number(shot.window.hwnd) }, 3000);
+              if (cur?.ok) cursorLocked = Boolean(cur.pointerLocked);
+            } catch { /* ignore */ }
+          }
+          sourceKind = 'live_window';
+        }
+
+        if (!base64) {
+          return { ok: false, error: '缺少图片来源：请提供 window_title（默认截窗）、capture_name、file_path 或 base64' };
+        }
+        const rawBuf = Buffer.from(String(base64).replace(/^data:[^;]+;base64,/i, '').trim(), 'base64');
+        const probed = probeImageMeta(rawBuf, format || 'jpg');
+        if (!format) format = probed.format;
+        if (!width && probed.width) width = probed.width;
+        if (!height && probed.height) height = probed.height;
+
+        if (a.replace_refs) {
+          const prevRefs = [...(target.graph.screens[sid]?.refs || [])];
+          for (const old of prevRefs) {
+            uiGraphStore.deleteScreenRef(target.project, target.graphId, sid, old.id);
+          }
+        }
+        const added = uiGraphStore.addScreenRef(target.project, target.graphId, sid, {
+          base64,
+          format: format || 'jpg',
+          width,
+          height,
+          cursor_locked: cursorLocked,
+          note: a.note || '',
+        });
+        broadcast?.({ type: 'ui_graph_updated', project: target.project, graph_id: target.graphId });
+        return {
+          ok: true,
+          project: target.project,
+          graph_id: target.graphId,
+          screen_id: sid,
+          source: sourceKind,
+          ref: added.ref,
+          ref_count: (added.screen?.refs || []).length,
+        };
+      }
+
+      if (name === 'merge_ui_screens') {
+        const target = resolveUiGraphTarget(a, { allowCreate: false, strictProjectForMutation: true });
+        if (!target.ok) return { ok: false, error: target.error };
+        const dstId = String(a.target_id || '').trim();
+        if (!dstId) return { ok: false, error: '缺少 target_id（保留的目标界面 ID）' };
+        const rawSources = [
+          ...(Array.isArray(a.source_ids) ? a.source_ids : []),
+          ...(a.source_id ? [a.source_id] : []),
+        ].map((s) => String(s || '').trim()).filter((s) => s && s !== dstId);
+        const sources = [...new Set(rawSources)];
+        if (sources.length === 0) {
+          return { ok: false, error: '请提供至少一个不同于 target_id 的 source_id 或 source_ids' };
+        }
+        let totalMigrated = 0;
+        let totalDropped = 0;
+        let lastGraph = target.graph;
+        const mergedSources = [];
+        for (const srcId of sources) {
+          const res = uiGraphStore.mergeScreens(target.project, target.graphId, srcId, dstId);
+          totalMigrated += Number(res.migrated_edges || 0);
+          totalDropped += Number(res.dropped_edges || 0);
+          lastGraph = res.graph;
+          mergedSources.push(srcId);
+        }
+        broadcast?.({ type: 'ui_graph_updated', project: target.project, graph_id: target.graphId });
+        return {
+          ok: true,
+          project: target.project,
+          graph_id: target.graphId,
+          target_id: dstId,
+          merged_sources: mergedSources,
+          migrated_edges: totalMigrated,
+          dropped_edges: totalDropped,
+          screen_count: Object.keys(lastGraph.screens || {}).length,
+          edge_count: (lastGraph.edges || []).length,
+        };
+      }
+
+      if (name === 'delete_ui_screen') {
+        const target = resolveUiGraphTarget(a, { allowCreate: false, strictProjectForMutation: true });
+        if (!target.ok) return { ok: false, error: target.error };
+        const batchIds = Array.isArray(a.screen_ids)
+          ? a.screen_ids.map((s) => String(s || '').trim()).filter(Boolean)
+          : [];
+        if (batchIds.length > 0) {
+          const res = uiGraphStore.deleteScreensBatch(target.project, target.graphId, batchIds);
+          if (res.deleted_ids.length > 0) {
+            broadcast?.({ type: 'ui_graph_updated', project: target.project, graph_id: target.graphId });
+          }
+          return {
+            ok: true,
+            project: target.project,
+            graph_id: target.graphId,
+            deleted: res.deleted_ids.length > 0,
+            deleted_ids: res.deleted_ids,
+            removed_edges: res.removed_edges,
+            screen_count: Object.keys(res.graph.screens || {}).length,
+          };
+        }
+        const sid = String(a.screen_id || '').trim();
+        if (!sid) return { ok: false, error: '请提供 screen_id 或 screen_ids' };
+        const res = uiGraphStore.deleteScreen(target.project, target.graphId, sid);
+        if (res.deleted) broadcast?.({ type: 'ui_graph_updated', project: target.project, graph_id: target.graphId });
+        return { ...res, project: target.project, graph_id: target.graphId };
+      }
+
+      if (name === 'upsert_ui_edge') {
+        const target = resolveUiGraphTarget(a, { allowCreate: true, strictProjectForMutation: true });
+        if (!target.ok) return { ok: false, error: target.error };
+        const res = uiGraphStore.upsertEdge(target.project, target.graphId, a.edge || {});
+        broadcast?.({ type: 'ui_graph_updated', project: target.project, graph_id: target.graphId });
+        return { ok: true, project: target.project, graph_id: target.graphId, created: res.created, edge: res.edge, edge_count: res.graph.edges.length };
+      }
+
+      if (name === 'delete_ui_edge') {
+        const target = resolveUiGraphTarget(a, { allowCreate: false, strictProjectForMutation: true });
+        if (!target.ok) return { ok: false, error: target.error };
+        const res = uiGraphStore.deleteEdge(target.project, target.graphId, a.edge_id || '');
+        if (res.deleted) broadcast?.({ type: 'ui_graph_updated', project: target.project, graph_id: target.graphId });
+        return { ...res, project: target.project, graph_id: target.graphId };
+      }
+
+      if (name === 'validate_ui_graph') {
+        if (!runner?.validateUiGraph) return { ok: false, error: 'UI 路由图校验服务未启用' };
+        const target = resolveUiGraphTarget(a, { allowCreate: false });
+        if (!target.ok) return { ok: false, error: target.error };
+        return runner.validateUiGraph({
+          project: target.project,
+          graphId: target.graphId,
+          runOfflineEval: a.run_offline_eval !== false,
+        });
+      }
+
+      if (name === 'test_ui_route') {
+        if (!runner?.testUiRoute) return { ok: false, error: 'UI 路由图测试服务未启用' };
+        const target = resolveUiGraphTarget(a, { allowCreate: false });
+        if (!target.ok) return { ok: false, error: target.error };
+        return runner.testUiRoute({
+          project: target.project,
+          graphId: target.graphId,
+          target: a.target,
+          windowTitle: a.window_title || '',
+          dryRun: a.dry_run !== false,
+          startScreen: a.start_screen || '',
+          maxSteps: Number(a.max_steps || 12),
+        });
+      }
+
+      if (name === 'start_ui_graph_recording') {
+        if (!uiGraphRecorder) return { ok: false, error: '跟手录图服务未启用' };
+        const target = resolveUiGraphTarget(a, { allowCreate: true, strictProjectForMutation: true });
+        if (!target.ok) return { ok: false, error: target.error };
+        return uiGraphRecorder.start({
+          project: target.project,
+          graph_id: target.graphId,
+          window_title: a.window_title || '',
+          mode: a.mode === 'manual' ? 'manual' : 'auto',
+          max_settle_ms: a.max_settle_ms,
+          merge_into_existing: a.merge_into_existing !== false,
+        });
+      }
+
+      if (name === 'stop_ui_graph_recording') {
+        if (!uiGraphRecorder) return { ok: false, error: '跟手录图服务未启用' };
+        return uiGraphRecorder.stop({ apply_to_graph: a.apply_to_graph !== false });
+      }
+
+      // ── External <-> Built-in Agent Bidirectional Bridge ──
+      if (name === 'run_builtin_agent') {
+        const assistant = typeof getAssistantController === 'function' ? getAssistantController() : null;
+        if (!assistant || typeof assistant.startBackgroundTurn !== 'function') {
+          return { ok: false, error: '内置 Agent 服务未初始化' };
+        }
+        const msg = String(a.message || '').trim();
+        if (!msg) return { ok: false, error: 'run_builtin_agent 缺少非空的 message 指令' };
+        return assistant.startBackgroundTurn({
+          sessionId: a.session_id || '',
+          userMessage: msg,
+          projectId: a.project_id || 'global',
+          flowId: a.flow_id || '',
+          mode: a.mode || '',
+          approvalPolicy: a.approval_policy || '',
+          providerId: a.provider_id || '',
+          modelId: a.model_id || '',
+          reasoningEffort: a.reasoning_effort || '',
+          attachScreenshot: Boolean(a.attach_screenshot),
+          waitSec: Number(a.wait_sec || 0),
+        });
+      }
+
+      if (name === 'get_builtin_agent_session') {
+        const assistant = typeof getAssistantController === 'function' ? getAssistantController() : null;
+        if (!assistant || typeof assistant.getSessionSnapshot !== 'function') {
+          return { ok: false, error: '内置 Agent 服务未初始化' };
+        }
+        return assistant.getSessionSnapshot(a.session_id || '', { tailEvents: Number(a.tail_events || 24) });
+      }
+
+      if (name === 'respond_builtin_agent') {
+        const assistant = typeof getAssistantController === 'function' ? getAssistantController() : null;
+        if (!assistant) return { ok: false, error: '内置 Agent 服务未初始化' };
+        const sid = String(a.session_id || '').trim();
+        if (!sid) return { ok: false, error: 'respond_builtin_agent 缺少 session_id' };
+        if (a.cancel) {
+          return assistant.cancelRun(sid);
+        }
+        return assistant.respondToInteraction(sid, {
+          interaction_id: a.interaction_id || '',
+          decision: a.decision || '',
+          answer: a.answer || '',
+          note: a.note || '',
+        });
+      }
+
+      if (name === 'handoff_to_external_agent') {
+        const assistant = typeof getAssistantController === 'function' ? getAssistantController() : null;
+        if (assistant && typeof assistant.handoffSessionToExternal === 'function') {
+          return assistant.handoffSessionToExternal(a.session_id || '', {
+            title: a.title || '',
+            reason: a.reason || '',
+            summary: a.summary || '',
+            flow_id: a.flow_id || '',
+            project_id: a.project_id || '',
+            blockers: Array.isArray(a.blockers) ? a.blockers : [],
+            tried_steps: Array.isArray(a.tried_steps) ? a.tried_steps : [],
+            include_screenshot: a.include_screenshot !== false,
+            delivery: a.delivery || 'mcp_queue',
+          });
+        }
+        if (!agentBridge || typeof agentBridge.createHandoff !== 'function') {
+          return { ok: false, error: '外置 Agent 协作桥未启用' };
+        }
+        const task = await agentBridge.createHandoff({
+          kind: 'custom',
+          title: String(a.title || '内置 Agent 疑难转交'),
+          project: String(a.project_id || 'global'),
+          flow_id: String(a.flow_id || ''),
+          intent: 'diagnose_fix',
+          note: [a.reason, a.summary].filter(Boolean).join('\n\n'),
+        });
+        return { ok: true, task_id: task.id, brief_path: task.brief_path || '', delivery: 'mcp_queue' };
       }
 
       return { ok: false, error: `未知工具: ${name}` };

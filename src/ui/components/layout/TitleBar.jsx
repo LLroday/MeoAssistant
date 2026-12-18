@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
   Play, Pause, Square, Sparkles, Settings, Sun, Moon, LayoutDashboard, GitBranch,
-  Activity, ShieldAlert, Clock, X, Layers, Route, BookmarkCheck, CalendarClock, MonitorCog,
-  Eye, EyeOff, BookOpen, Video,
+  Activity, ShieldAlert, Clock, X, Route, BookmarkCheck, CalendarClock,
+  Eye, EyeOff, BookOpen, Video, Network,
 } from 'lucide-react';
 import { formatDuration } from '../../helpers.js';
 import { Select } from '../common/Select.jsx';
+import brandIcon from '../../assets/meo-assistant.png';
 
 export default function TitleBar({
   projects,
@@ -27,6 +28,7 @@ export default function TitleBar({
   onToggleAI,
   onOpenCollector,
   onOpenRouteStudio,
+  onOpenUiGraphStudio,
   onOpenDemoStudio,
   demoRecorderStatus = null,
   onOpenArtifacts,
@@ -40,6 +42,7 @@ export default function TitleBar({
   onCancelSchedule,
   childSessionStatus = null,
   onToggleChildPreview,
+  knowledgePendingCount = 0,
 }) {
   const [now, setNow] = useState(() => Date.now());
   const pendingSchedules = (Array.isArray(schedules) ? schedules : []).filter((s) => s.status === 'pending').sort((a, b) => a.run_at - b.run_at);
@@ -77,7 +80,7 @@ export default function TitleBar({
     <header className="titlebar">
       <div className="tb-left">
         <div className="brand">
-          <div className="brand-mark">M</div>
+          <img src={brandIcon} alt="妙妙助手" className="brand-mark-img" />
           <div className="brand-text">
             <span className="brand-name">妙妙助手</span>
             <span className="brand-ver">v2</span>
@@ -118,14 +121,6 @@ export default function TitleBar({
             onClick={() => onChangeMode('editor')}
           >
             <GitBranch size={14} /> 编辑器
-          </button>
-          <button
-            className={`mode-btn ${mode === 'child_session' ? 'active' : ''}`}
-            onClick={() => onChangeMode('child_session')}
-            title={childOnline ? 'Windows 子会话（已连接）' : 'Windows 子会话隔离桌面管理'}
-          >
-            <MonitorCog size={14} /> 子会话
-            <span className={`tb-cs-dot ${childOnline ? 'online' : ''}`} />
           </button>
         </div>
 
@@ -229,6 +224,15 @@ export default function TitleBar({
           </button>
 
           <button
+            className="btn small ghost tb-tool-btn"
+            onClick={onOpenUiGraphStudio}
+            title="项目级界面路由图谱工作台（可视化连线、跟手录图、全图冲突体检与实机试跑）"
+          >
+            <Network size={14} />
+            <span className="tb-btn-label">界面图</span>
+          </button>
+
+          <button
             className={`btn small tb-tool-btn ${demoRecording ? 'danger' : 'ghost'}`}
             onClick={onOpenDemoStudio}
             title={demoRecording
@@ -240,21 +244,12 @@ export default function TitleBar({
           </button>
 
           <button
-            className="btn small ghost tb-tool-btn"
-            onClick={onOpenCollector}
-            title="素材快速收集台"
-          >
-            <Layers size={14} />
-            <span className="tb-btn-label">素材</span>
-          </button>
-
-          <button
             className={`btn small tb-tool-btn ${showAI ? 'accent' : 'ghost'}`}
             onClick={onToggleAI}
-            title="打开 / 收起本机 Agent 协作台"
+            title="打开 / 收起外置 Agent (MCP) 推送与协作队列"
           >
             <Sparkles size={14} />
-            <span className="tb-btn-label">Agent</span>
+            <span className="tb-btn-label">外置协作</span>
           </button>
 
           <button className="icon-btn" onClick={onOpenGuide} title="引擎能力手册、meo.* SDK 词典与经典配方库">

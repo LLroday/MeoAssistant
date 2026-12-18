@@ -3,7 +3,8 @@ import {
   Play, Square, Plus, Trash2, Copy, Download, Upload,
   Clock, Power, AlertTriangle, Loader2, Sparkles, Layers,
   Search, ShieldAlert, CornerDownRight, Pencil, Activity,
-  CalendarClock, X, MonitorCog, Eye, EyeOff,
+  CalendarClock, X, MonitorCog, Eye, EyeOff, RotateCcw, CheckCircle2,
+  ChevronDown, ChevronRight, Sliders,
 } from 'lucide-react';
 import { formatDuration } from '../../helpers.js';
 import { Select } from '../common/Select.jsx';
@@ -29,6 +30,13 @@ export default function AutoTasksOverview({
   setSearch,
   filterKind,
   setFilterKind,
+  filterProject = 'all',
+  setFilterProject = null,
+  projects = [],
+  projectMap = new Map(),
+  handleResetCheckpoint = null,
+  toggleCollapseParent = null,
+  onOpenQuickConfig = null,
   childOnline,
   childAutoConnect,
   childSessionStatus,
@@ -49,6 +57,7 @@ export default function AutoTasksOverview({
   onRunScheduleNow,
   onCancelSchedule,
   onCancelAllSchedules,
+  onSendToReview = null,
 }) {
   return (
     <div className="at-overview">
@@ -73,8 +82,8 @@ export default function AutoTasksOverview({
         </div>
 
         <div className="row gap-8">
-          <button type="button" className="btn small" onClick={handleImport}>
-            <Upload size={13} /> 导入 (.meoauto.json)
+          <button type="button" className="btn small" onClick={handleImport} title="支持导入完整分享包 (.meobundle.json) 或轻量队列 (.meoauto.json)">
+            <Upload size={13} /> 导入分享包 / 任务
           </button>
           <button type="button" className="btn small primary" onClick={() => handleCreateTask()}>
             <Plus size={14} /> 新建自动任务
@@ -90,8 +99,8 @@ export default function AutoTasksOverview({
               <Layers size={15} className="muted-icon" />
               <h2 className="at-ov-panel-title">自动任务列表 ({tasks.length})</h2>
             </div>
-            <div className="row gap-8">
-              <div className="at-search-box" style={{ width: 200 }}>
+            <div className="row gap-8 flex-wrap">
+              <div className="at-search-box" style={{ width: 175 }}>
                 <Search size={13} className="muted-icon" />
                 <input
                   type="text"
@@ -100,7 +109,21 @@ export default function AutoTasksOverview({
                   onChange={(e) => setSearch(e.target.value)}
                 />
               </div>
-              <div className="at-filter-pills" style={{ width: 220 }}>
+              {setFilterProject && projects.length > 0 && (
+                <div style={{ width: 146 }}>
+                  <Select
+                    className="tiny"
+                    value={filterProject}
+                    onChange={(e) => setFilterProject(e.target.value)}
+                    options={[
+                      { value: 'all', label: '全部项目' },
+                      ...projects.filter((p) => p.id !== 'global').map((p) => ({ value: p.id, label: p.name, color: p.color })),
+                      { value: 'global', label: '通用 / 跨项目' },
+                    ]}
+                  />
+                </div>
+              )}
+              <div className="at-filter-pills" style={{ width: 210 }}>
                 {[
                   { id: 'all', label: '全部' },
                   { id: 'main', label: '主任务' },
@@ -151,47 +174,146 @@ export default function AutoTasksOverview({
               </div>
             ) : (
               <div className="at-ov-task-list">
-                {treeItems.map(({ task, depth }) => {
+                {treeItems.map(({ task, depth, childCount = 0, isCollapsed = false }) => {
                   const exec = activeExecutions.find((e) => e.task_id === task.id);
                   const nextAt = task.enabled ? task.state?.next_run_at : null;
                   const leftMs = nextAt ? Math.max(0, nextAt - now) : 0;
                   const stepCount = task.steps?.length || 0;
                   const plan = inspectTaskExecPlan(task);
                   const modeMeta = formatExecModeMeta(plan.effectiveMode, task.execution_mode || 'local');
+                  const taskProj = task.project ? projectMap.get(task.project) : null;
+                  const cp = task.cycle_progress;
                   return (
                     <div
                       key={task.id}
-                      className={`at-ov-task-card ${exec ? 'is-running' : ''} ${task.enabled ? 'is-enabled' : ''}`}
+                      className={`at-ov-task-card ${exec ? 'is-running' : ''} ${task.enabled ? 'is-enabled' : ''} ${depth > 0 ? 'is-child' : ''}`}
                       style={{ marginLeft: Math.min(depth, 3) * 20 }}
-                      onDoubleClick={() => openEditorFor(task.id)}
                     >
-                      <div className="at-ov-card-left">
-                        <div className="row gap-8">
-                          {depth > 0 && <CornerDownRight size={13} className="muted-icon" />}
-                          <span className="at-color-dot lg" style={{ background: task.color || '#6d4aff' }} />
-                          <strong className="at-ov-card-name">{task.name}</strong>
-                          <span className={`at-kind-tag ${task.kind}`}>{task.kind === 'sub' ? '子任务' : '主任务'}</span>
-                          <span className={`at-meta-chip ${modeMeta.cls}`} title={modeMeta.tip}>
-                            <MonitorCog size={10} /> {modeMeta.label}
-                          </span>
-                          {plan.invalidSteps.length > 0 && (
-                            <span
-                              className="at-meta-chip status-error"
-                              title={`以下任务流不支持子会话，请在编辑中将对应步骤设为「本机运行」：${plan.invalidSteps.join('、')}`}
+                      {/* Row 1: Title + collapse chevron + primary quick actions */}
+                      <div className="at-ov-card-top">
+                        <div className="at-ov-card-title-group">
+                          {childCount > 0 && toggleCollapseParent ? (
+                            <button
+                              type="button"
+                              className="at-collapse-btn"
+                              onClick={(e) => toggleCollapseParent(task.id, e)}
+                              title={isCollapsed ? `展开 ${childCount} 个子任务` : `折叠 ${childCount} 个子任务`}
                             >
-                              <AlertTriangle size={10} /> 含不支持子会话步骤
+                              {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                            </button>
+                          ) : depth > 0 ? (
+                            <CornerDownRight size={13} className="muted-icon flex-shrink-0" />
+                          ) : null}
+                          <span className="at-color-dot lg" style={{ background: task.color || '#6d4aff' }} />
+                          <strong className="at-ov-card-name" title={task.name}>{task.name}</strong>
+                          <span className={`at-kind-tag ${task.kind}`}>{task.kind === 'sub' ? '子任务' : '主任务'}</span>
+                          {childCount > 0 && toggleCollapseParent && (
+                            <button
+                              type="button"
+                              className="at-child-count-btn"
+                              onClick={(e) => toggleCollapseParent(task.id, e)}
+                              title={isCollapsed ? '点击展开全部子任务' : '点击折叠子任务'}
+                            >
+                              {childCount} 子任务
+                            </button>
+                          )}
+                          {taskProj && depth === 0 && (
+                            <span className="at-proj-chip">
+                              <span className="at-color-dot" style={{ background: taskProj.color || '#6d4aff' }} />
+                              {taskProj.name}
                             </span>
                           )}
                           {exec && (
                             <span className="at-meta-chip running">
-                              <Loader2 size={11} className="spin" /> {exec.execution_mode === 'mixed' ? '混合运行中' : (exec.execution_mode === 'child_session' ? '子会话运行中' : '运行中')} {exec.current_step_index + 1}/{exec.total_steps}
+                              <Loader2 size={11} className="spin" /> {exec.current_step_index + 1}/{exec.total_steps}
                             </span>
                           )}
                         </div>
-                        {task.description && <div className="at-ov-card-desc">{task.description}</div>}
+
+                        <div className="at-ov-card-actions">
+                          <label
+                            className="at-switch"
+                            title={task.enabled ? `定时已激活（触发时将按「${modeMeta.label}」执行，点击暂停）` : '定时未启用（点击激活）'}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={Boolean(task.enabled)}
+                              onChange={(e) => handleQuickToggleEnabled(task, e)}
+                            />
+                            <span className="at-switch-slider" />
+                          </label>
+
+                          {onOpenQuickConfig && stepCount > 0 && (
+                            <button
+                              type="button"
+                              className="btn tiny"
+                              onClick={(e) => onOpenQuickConfig(task.id, e)}
+                              title="一键快捷修改本任务关联的副本/BOSS/路线/生产等运行策略（实时自动保存，无需进入编辑器）"
+                            >
+                              <Sliders size={11} /> 策略
+                            </button>
+                          )}
+
+                          {exec ? (
+                            <button type="button" className="btn tiny danger" onClick={(e) => handleStopTaskById(task, e)}>
+                              <Square size={11} /> 停止
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className={`btn tiny ${plan.effectiveMode === 'child_session' ? 'accent' : 'primary'}`}
+                              disabled={stepCount === 0}
+                              title={stepCount === 0
+                                ? '队列为空，请先点击编辑添加步骤'
+                                : `按当前配置立即运行：${modeMeta.label}${plan.usesChild && !childOnline && childAutoConnect ? '（未连接时自动连接子会话）' : ''}`}
+                              onClick={(e) => handleRunTaskById(task, e)}
+                            >
+                              <Play size={11} /> 运行
+                            </button>
+                          )}
+
+                          <button type="button" className="btn tiny ghost" onClick={() => openEditorFor(task.id)} title="编辑定时规则、步骤顺序与收尾动作">
+                            <Pencil size={11} /> 编辑
+                          </button>
+
+                          <button type="button" className="icon-btn tiny" onClick={(e) => handleDuplicateTask(task, e)} title="复制">
+                            <Copy size={12} />
+                          </button>
+                          <button type="button" className="icon-btn tiny" onClick={(e) => handleExportTask(task, e)} title="打包分享完整资源包 (.meobundle.json)">
+                            <Download size={12} />
+                          </button>
+                          <button type="button" className="icon-btn tiny danger" onClick={(e) => handleDeleteTask(task, e)} title="删除">
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {task.description && <div className="at-ov-card-desc">{task.description}</div>}
+
+                      {/* Row 2: Compact metadata & execution environment selector */}
+                      <div className="at-ov-card-bottom">
                         <div className="at-task-item-meta">
                           <span className="at-meta-chip"><Clock size={11} /> {summarizeTrigger(task.trigger)}</span>
-                          <span className="at-meta-chip"><Layers size={11} /> {stepCount} 个步骤</span>
+                          <span className="at-meta-chip"><Layers size={11} /> {stepCount} 步</span>
+                          {cp?.enabled && (
+                            <span
+                              className={`at-meta-chip ${cp.completed_count >= cp.total_count && cp.total_count > 0 ? 'status-success' : 'countdown'}`}
+                              title={`每日 ${String(cp.reset_hour ?? 4).padStart(2, '0')}:00 自动刷新周期，中断后重跑自动跳过今日已完成步骤`}
+                            >
+                              <CheckCircle2 size={10} /> 今日 {cp.completed_count}/{cp.total_count} 步
+                              {cp.completed_count > 0 && handleResetCheckpoint && !exec && (
+                                <button
+                                  type="button"
+                                  className="at-inline-reset-btn"
+                                  onClick={(e) => handleResetCheckpoint(task.id, e)}
+                                  title="重置今日周期进度，下次从第 1 步重新执行"
+                                >
+                                  <RotateCcw size={10} />
+                                </button>
+                              )}
+                            </span>
+                          )}
                           {(task.post_action?.type || 'none') !== 'none' && (
                             <span className="at-meta-chip"><Power size={11} /> {summarizePostAction(task.post_action, taskMap)}</span>
                           )}
@@ -203,16 +325,22 @@ export default function AutoTasksOverview({
                               上次{statusBadgeMeta(task.state.last_status).label}
                             </span>
                           )}
+                          {plan.invalidSteps.length > 0 && (
+                            <span
+                              className="at-meta-chip status-error"
+                              title={`以下任务流不支持子会话，请在编辑中将对应步骤设为「本机运行」：${plan.invalidSteps.join('、')}`}
+                            >
+                              <AlertTriangle size={10} /> 含不支持子会话步骤
+                            </span>
+                          )}
                         </div>
-                      </div>
 
-                      <div className="at-ov-card-actions">
-                        <div onClick={(e) => e.stopPropagation()} style={{ width: 122 }}>
+                        <div onClick={(e) => e.stopPropagation()} style={{ width: 112, flexShrink: 0 }}>
                           <Select
                             className="tiny"
                             value={task.execution_mode || 'local'}
                             disabled={Boolean(exec)}
-                            title="持久化运行环境（手动运行与定时触发统一遵循此配置；可在编辑中为单个步骤单独覆写实现混合队列）"
+                            title="持久化运行环境（手动运行与定时触发统一遵循此配置）"
                             onChange={(e) => handleQuickChangeExecMode(task, e.target.value, e)}
                             options={[
                               { value: 'local', label: '本机运行' },
@@ -221,51 +349,6 @@ export default function AutoTasksOverview({
                             ]}
                           />
                         </div>
-
-                        <label
-                          className="at-switch"
-                          title={task.enabled ? `定时已激活（触发时将按「${modeMeta.label}」执行，点击暂停）` : '定时未启用（点击激活）'}
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={Boolean(task.enabled)}
-                            onChange={(e) => handleQuickToggleEnabled(task, e)}
-                          />
-                          <span className="at-switch-slider" />
-                        </label>
-
-                        {exec ? (
-                          <button type="button" className="btn tiny danger" onClick={(e) => handleStopTaskById(task, e)}>
-                            <Square size={11} /> 停止
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className={`btn tiny ${plan.effectiveMode === 'child_session' ? 'accent' : 'primary'}`}
-                            disabled={stepCount === 0}
-                            title={stepCount === 0
-                              ? '队列为空，请先点击编辑添加步骤'
-                              : `按当前配置立即运行：${modeMeta.label}${plan.usesChild && !childOnline && childAutoConnect ? '（未连接时自动连接子会话）' : ''}`}
-                            onClick={(e) => handleRunTaskById(task, e)}
-                          >
-                            <Play size={11} /> 运行
-                          </button>
-                        )}
-
-                        <button type="button" className="btn tiny" onClick={() => openEditorFor(task.id)}>
-                          <Pencil size={11} /> 编辑
-                        </button>
-
-                        <button type="button" className="icon-btn tiny" onClick={(e) => handleDuplicateTask(task, e)} title="复制">
-                          <Copy size={12} />
-                        </button>
-                        <button type="button" className="icon-btn tiny" onClick={(e) => handleExportTask(task, e)} title="导出 .meoauto.json">
-                          <Download size={12} />
-                        </button>
-                        <button type="button" className="icon-btn tiny danger" onClick={(e) => handleDeleteTask(task, e)} title="删除">
-                          <Trash2 size={12} />
-                        </button>
                       </div>
                     </div>
                   );
@@ -460,6 +543,12 @@ export default function AutoTasksOverview({
                 <div className="at-recent-feed">
                   {recentGlobalRuns.map((r) => {
                     const st = statusBadgeMeta(r.status);
+                    const isFailed = r.status === 'failed' || r.status === 'error';
+                    const failedStep = Array.isArray(r.step_results)
+                      ? (r.step_results.find((sr) => sr.status === 'failed' || sr.status === 'error') || r.step_results[r.step_results.length - 1])
+                      : null;
+                    const taskObj = taskMap.get(r.task_id);
+                    const fallbackFlowId = failedStep?.flow_id || taskObj?.steps?.find((s) => s.type === 'flow' && s.flow_id)?.flow_id || '';
                     return (
                       <div
                         key={r.exec_id}
@@ -469,7 +558,29 @@ export default function AutoTasksOverview({
                       >
                         <span className={`at-meta-chip status-${st.cls}`}>{st.label}</span>
                         <span className="at-recent-name">{r.task_name}</span>
-                        <span className="muted-sm">{r.succeeded_steps}/{r.total_steps}步</span>
+                        {isFailed && onSendToReview && fallbackFlowId ? (
+                          <button
+                            type="button"
+                            className="btn tiny ghost"
+                            style={{ padding: '1px 6px', fontSize: 11 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSendToReview({
+                                tab: 'reviews',
+                                flowId: fallbackFlowId,
+                                runId: failedStep?.run_id || '',
+                                projectId: taskObj?.project || '',
+                                reason: `自动任务「${r.task_name}」执行失败复盘${failedStep?.error ? `：${failedStep.error}` : ''}`,
+                                autoTrigger: true,
+                              });
+                            }}
+                            title="一键将本次失败步骤送交 AI 审查"
+                          >
+                            <ShieldAlert size={11} /> 审查
+                          </button>
+                        ) : (
+                          <span className="muted-sm">{r.succeeded_steps}/{r.total_steps}步</span>
+                        )}
                         <span className="at-recent-time">
                           {new Date(r.started_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}
                         </span>

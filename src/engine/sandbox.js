@@ -19,6 +19,7 @@ const {
 } = require('./ocr');
 const {
   toPhysicalPoint,
+  toLogicalPoint,
   toPhysicalRegion,
   toPhysicalPointsSpec,
   scaleAreaThreshold,
@@ -28,6 +29,7 @@ const {
 const { createMapTracker } = require('./map-tracker');
 const { findEmptyRegion } = require('./vision-utils');
 const { findIconVerified, findRingVerifiedBlob } = require('./vision-verify');
+const { readKeyHint } = require('./vision-key-hint');
 const { countSlots } = require('./slot-bar');
 const { panAndFind } = require('./ui-canvas');
 const { runStateMachine, clickUntilChanged, reachState } = require('./ui-state-machine');
@@ -36,7 +38,10 @@ const { scanPaginatedList } = require('./ui-paginated-list');
 const { selectNearestMapPin } = require('./ui-map-pin');
 const { inspectSelectableCards } = require('./ui-card-shelf');
 const { sweepGridShop } = require('./ui-grid-sweeper');
+const { selectDropdown } = require('./ui-dropdown');
 const { navigateTo } = require('./ui-navigator');
+const { evaluateGraphFrame } = require('./ui-graph-runtime');
+const { createTickFrame } = require('./ui-state-machine');
 const { beamSearch, anneal, optimizePolyomino, rankCandidates } = require('./solver');
 const { createCheckpoint } = require('./checkpoint');
 const { runPipeline, runUntilQuota } = require('./pipeline');
@@ -53,7 +58,9 @@ const {
   planTerrainPath,
   pickCheapestAnchor,
 } = require('./nav/coverage-planner');
+const { createElevationSampler } = require('./nav/terrain-grid');
 const { teleportToCoord } = require('./nav/map-teleport');
+const { focusMapCoord } = require('./nav/map-focus');
 const { createTargetTracker } = require('./nav/visual-tracker');
 const { createOutlierFilter, extractMinimapHeading, scanOpenCorridor, followBeacon } = require('./nav/beacon-navigator');
 const { analyzeGuideGrid, analyzeOdometryShift, resetGuideOdometry, traceGuidePath } = require('./nav/guide-path-tracer');
@@ -63,6 +70,7 @@ const { planMinimapPath, buildOccupancyRules, occupancyFromResults, planFromOccu
 const { ensureYawCalibration, loadYawProfile, saveYawProfile, probeYawProfile } = require('./nav/yaw-calibrator');
 const { createRealtimeController } = require('./realtime-controller');
 const { createSlotTracker } = require('./realtime-slot-tracker');
+const { runOnDemand } = require('./realtime-standby');
 const { Box, createBox, computeAssetScaleForFrame } = require('./box');
 const { createDeviceBackend, probeAvailableBackends } = require('./device-backends');
 const {
@@ -343,14 +351,18 @@ function createMeoSdk(ctx, nodeId = null) {
         recordMetric('input', t0);
         return { ok: true, dryRun: true };
       }
+      const isFast = Boolean(o.fast);
       const res = await ctx.dispatchClick(num(x, 0), num(y, 0), {
         button: text(o.button, 'left'),
         double: Boolean(o.double),
-        hold: num(o.hold, 0.03),
+        hold: o.hold !== undefined ? num(o.hold, 0.03) : (isFast ? 0.015 : 0.03),
         mode: text(o.mode, 'inherit'),
         jitterPx: o.jitterPx !== undefined ? num(o.jitterPx, -1) : -1,
         occlusionPolicy: text(o.occlusionPolicy, ''),
         restoreBackground: Boolean(o.restoreBackground),
+        fast: isFast,
+        settleMs: o.settleMs !== undefined ? num(o.settleMs, -1) : -1,
+        doubleGapMs: o.doubleGapMs !== undefined ? num(o.doubleGapMs, 0) : 0,
       });
       recordMetric('input', t0);
       const afterSec = num(o.after, 0);
@@ -597,7 +609,7 @@ function createMeoSdk(ctx, nodeId = null) {
           const res = await ctx.host.scan({
             hwnd: win?.hwnd || 0,
             mode,
-            ephemeral: Boolean(opts.ephemeral),
+            ephemeral: opts.ephemeral !== false,
             region: toPhysicalRegion(text(opts.region, ''), sc),
             checks: nativeChecks,
           });
@@ -1399,13 +1411,21 @@ function createMeoSdk(ctx, nodeId = null) {
       const t0 = Date.now();
       const o = (opts && typeof opts === 'object') ? opts : {};
       const throwOnFail = o.throwOnFail !== false;
-      const res = await ctx.runSubflow(String(flowId || ''), optionOverrides, opts);
+      let res;
+      try {
+        res = await ctx.runSubflow(String(flowId || ''), optionOverrides, opts);
+      } catch (err) {
+        recordMetric('subflow', t0);
+        if (err instanceof StopRun || throwOnFail) throw err;
+        return { ok: false, status: 'failed', error: String(err?.message || err), result: null, vars: ctx.vars };
+      }
       recordMetric('subflow', t0);
       const st = String(res?.status || '');
       const ok = st === 'success' || st === 'completed' || st === 'ok';
       const out = {
         ...(res && typeof res === 'object' ? res : {}),
         ok,
+        result: (res && Object.prototype.hasOwnProperty.call(res, 'result')) ? res.result : null,
         vars: ctx.vars,
       };
       if (!ok && throwOnFail) {
@@ -1578,6 +1598,10 @@ function createMeoSdk(ctx, nodeId = null) {
   sdk.vision = {
     createMapTracker: (cfg = {}) => createMapTracker(sdk, cfg),
     findEmptyRegion: (opts = {}) => findEmptyRegion(sdk, opts),
+    readKeyHint: (labelPattern, opts = {}) => {
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      return readKeyHint(sdk, labelPattern, (ctx.dryRun === true) ? { ...o, dryRun: true } : o);
+    },
     forwardProbe: async (opts = {}) => {
       await guard();
       const o = (opts && typeof opts === 'object') ? opts : {};
@@ -1706,8 +1730,31 @@ function createMeoSdk(ctx, nodeId = null) {
       for (const k of ['baseW', 'baseH', 'xMinBase', 'xMaxBase', 'ySearchMinRatio', 'ySearchMaxRatio']) {
         if (o[k] !== undefined) payload[k] = Number(o[k]);
       }
+      const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+      const useCoord = Boolean(sc && sc.active && (o.baseW === undefined || Math.abs(Number(o.baseW) - sc.refW) <= 2));
+      if (useCoord && cap.width > 0 && cap.height > 0) {
+        payload.baseW = cap.width;
+        payload.baseH = cap.height;
+        const ox = Number(sc.ox || 0);
+        const oy = Number(sc.oy || 0);
+        if (o.xMinBase !== undefined) payload.xMinBase = Math.max(0, Math.round(ox + Number(o.xMinBase) * sc.sx));
+        if (o.xMaxBase !== undefined) payload.xMaxBase = Math.min(cap.width, Math.round(ox + Number(o.xMaxBase) * sc.sx));
+        if (o.ySearchMinRatio !== undefined) {
+          payload.ySearchMinRatio = Math.max(0, Math.min(1, (oy + Number(o.ySearchMinRatio) * sc.refH * sc.sy) / cap.height));
+        }
+        if (o.ySearchMaxRatio !== undefined) {
+          payload.ySearchMaxRatio = Math.max(0, Math.min(1, (oy + Number(o.ySearchMaxRatio) * sc.refH * sc.sy) / cap.height));
+        }
+      }
       const res = await ctx.host.detectCardStrip(payload);
-      return Array.isArray(res?.cards) ? res.cards : [];
+      const cards = Array.isArray(res?.cards) ? res.cards : [];
+      if (useCoord && cards.length > 0) {
+        return cards.map((c) => {
+          const lp = toLogicalPoint(c.cx ?? c.cxBase ?? 0, c.cy ?? c.cyBase ?? 0, sc);
+          return { ...c, cx: lp.x, cy: lp.y, cxBase: lp.x, cyBase: lp.y };
+        });
+      }
+      return cards;
     },
     detectSlotOccupancy: async (opts = {}) => {
       await guard();
@@ -1722,6 +1769,19 @@ function createMeoSdk(ctx, nodeId = null) {
       const payload = { captureId: cap.captureId };
       for (const k of ['rows', 'cols', 'originX', 'originY', 'stepX', 'stepY', 'boxSize', 'baseW', 'baseH', 'darkSumMax', 'darkRatioMin', 'satDiffMin', 'satRatioMin']) {
         if (o[k] !== undefined) payload[k] = Number(o[k]);
+      }
+      const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+      const useCoord = Boolean(sc && sc.active && (o.baseW === undefined || Math.abs(Number(o.baseW) - sc.refW) <= 2));
+      if (useCoord && cap.width > 0 && cap.height > 0) {
+        const ox = Number(sc.ox || 0);
+        const oy = Number(sc.oy || 0);
+        payload.baseW = cap.width;
+        payload.baseH = cap.height;
+        if (payload.originX !== undefined) payload.originX = ox + payload.originX * sc.sx;
+        if (payload.originY !== undefined) payload.originY = oy + payload.originY * sc.sy;
+        if (payload.stepX !== undefined) payload.stepX = payload.stepX * sc.sx;
+        if (payload.stepY !== undefined) payload.stepY = payload.stepY * sc.sy;
+        if (payload.boxSize !== undefined) payload.boxSize = Math.max(8, payload.boxSize * ((sc.sx + sc.sy) / 2));
       }
       return ctx.host.detectSlotOccupancy(payload);
     },
@@ -1842,6 +1902,16 @@ function createMeoSdk(ctx, nodeId = null) {
     }),
     createTargetTracker: (opts = {}) => createTargetTracker(opts),
     createSlotTracker: (opts = {}) => createSlotTracker(opts),
+    runOnDemand: (opts = {}) => {
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      return runOnDemand(sdk, (ctx.dryRun === true) ? { ...o, dryRun: true } : o, {
+        onHeartbeat: (hb) => {
+          if (typeof ctx.emit === 'function') {
+            ctx.emit({ type: 'heartbeat', source: 'realtime_standby', ...hb });
+          }
+        },
+      });
+    },
   };
   sdk.ui = {
     panAndFind: (opts = {}) => panAndFind(sdk, opts),
@@ -1856,11 +1926,72 @@ function createMeoSdk(ctx, nodeId = null) {
       const o = (opts && typeof opts === 'object') ? opts : {};
       return sweepGridShop(sdk, (ctx.dryRun === true) ? { ...o, dryRun: true } : o);
     },
+    selectDropdown: (opts = {}) => {
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      return selectDropdown(sdk, (ctx.dryRun === true) ? { ...o, dryRun: true } : o);
+    },
     navigateTo: (opts = {}) => {
       const o = (opts && typeof opts === 'object') ? opts : {};
       return navigateTo(sdk, (ctx.dryRun === true) ? { ...o, dryRun: true } : o);
     },
+    detectScreen: async (opts = {}) => {
+      await guard();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      let graphObj = o.graph || 'default';
+      if (typeof graphObj === 'string') {
+        if (typeof sdk._loadUiGraph !== 'function') {
+          throw new Error(`meo.ui.detectScreen({ graph: "${graphObj}" }) 需要运行宿主提供项目 UI 路由图加载能力`);
+        }
+        graphObj = await sdk._loadUiGraph(graphObj, o.project || '');
+        if (!graphObj) {
+          throw new Error(`未找到项目的界面路由图「${o.graph || 'default'}」`);
+        }
+      }
+      const prevCoordRef = sdk._snapshotCoordRef();
+      const appliedCoordRef = Boolean(graphObj.reference_width > 0 && graphObj.reference_height > 0 && o.applyCoordRef !== false);
+      if (appliedCoordRef) {
+        const fitArg = graphObj.coord_fit === 'contain' ? { fit: 'contain' } : { fit: 'stretch' };
+        sdk.window.setCoordReference(graphObj.reference_width, graphObj.reference_height, fitArg);
+      }
+      try {
+        const frame = createTickFrame(sdk, { scanMode: o.scanMode || 'fast_screen' });
+        return await evaluateGraphFrame(graphObj, frame, sdk, {
+          scanMode: o.scanMode || 'fast_screen',
+          evalAll: Boolean(o.evalAll),
+        });
+      } finally {
+        if (appliedCoordRef) sdk._restoreCoordRef(prevCoordRef);
+      }
+    },
   };
+  Object.defineProperty(sdk, '_snapshotCoordRef', {
+    value: () => (ctx.coordRef ? { ...ctx.coordRef, ...(ctx.coordRef.inset ? { inset: { ...ctx.coordRef.inset } } : {}) } : null),
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(sdk, '_restoreCoordRef', {
+    value: (snap) => {
+      ctx.coordRef = snap ? { ...snap, ...(snap.inset ? { inset: { ...snap.inset } } : {}) } : null;
+    },
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(sdk, '_loadUiGraph', {
+    value: async (graphId = 'default', project = '') => {
+      if (typeof ctx.host?.loadUiGraph !== 'function') return null;
+      return ctx.host.loadUiGraph(graphId, project || ctx.flow?.project || 'global');
+    },
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(sdk, '_recordUiGraphEdgeOutcome', {
+    value: async (project, graphId, edgeId, outcome) => {
+      if (typeof ctx.host?.recordUiGraphEdgeOutcome !== 'function') return null;
+      return ctx.host.recordUiGraphEdgeOutcome(project, graphId, edgeId, outcome);
+    },
+    enumerable: false,
+    configurable: true,
+  });
   sdk.pipeline = {
     run: (opts = {}) => runPipeline(sdk, opts),
     runUntilQuota: (opts = {}) => runUntilQuota(sdk, opts),
@@ -1930,8 +2061,19 @@ function createMeoSdk(ctx, nodeId = null) {
       const vp = await sdk.window.getGameViewport({ fresh: Boolean(o.fresh) });
       const rx = Number.isFinite(Number(o.rx)) ? Number(o.rx) : 0.5;
       const ry = Number.isFinite(Number(o.ry)) ? Number(o.ry) : 0.52;
-      const clickX = o.x !== undefined ? Math.round(Number(o.x)) : Math.round(vp.gameX + vp.gameW * rx);
-      const clickY = o.y !== undefined ? Math.round(Number(o.y)) : Math.round(vp.gameY + vp.gameH * ry);
+      let clickX;
+      let clickY;
+      if (o.x !== undefined || o.y !== undefined) {
+        clickX = Math.round(Number(o.x ?? (vp.gameX + vp.gameW * rx)));
+        clickY = Math.round(Number(o.y ?? (vp.gameY + vp.gameH * ry)));
+      } else {
+        const physX = Math.round(vp.gameX + vp.gameW * rx);
+        const physY = Math.round(vp.gameY + vp.gameH * ry);
+        const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale({ width: vp.width, height: vp.height }) : null;
+        const lp = (sc && sc.active) ? toLogicalPoint(physX, physY, sc) : { x: physX, y: physY };
+        clickX = lp.x;
+        clickY = lp.y;
+      }
       if (!ctx.dryRun) {
         await sdk.click(clickX, clickY, { button: text(o.button, 'left'), hold: num(o.hold, 0.04) });
         await sdk.sleep(Math.max(0.05, num(o.settleSec, 0.25)));
@@ -1949,8 +2091,8 @@ function createMeoSdk(ctx, nodeId = null) {
       if (ctx.dryRun || typeof ctx.host.setKeepAwake !== 'function') return { ok: true };
       return ctx.host.setKeepAwake(Boolean(enabled));
     },
-    setCoordReference: (refW, refH) => (
-      typeof ctx.setCoordReference === 'function' ? ctx.setCoordReference(refW, refH) : null
+    setCoordReference: (refW, refH, opts = null) => (
+      typeof ctx.setCoordReference === 'function' ? ctx.setCoordReference(refW, refH, opts || 0, 'script') : null
     ),
     getCoordSpace: () => (
       typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(ctx.captureCache || ctx.window) : { active: false, sx: 1, sy: 1 }
@@ -1969,17 +2111,27 @@ function createMeoSdk(ctx, nodeId = null) {
     createNoGoField,
     optimizeRoute: (points, avoidZones = [], opts = {}) => optimizeRouteWithAvoidZones(points, avoidZones, opts),
     buildTerrainGrid: (opts = {}) => buildTerrainGrid(opts),
+    createElevationSampler: (source, opts = {}) => createElevationSampler(source, opts),
     planFlatCoverageRoute: (opts = {}) => planFlatCoverageRoute(opts),
     evaluateRouteTerrain: (route, terrainGrid, opts = {}) => evaluateRouteTerrain(route, terrainGrid, opts),
     planTerrainPath: (opts = {}) => planTerrainPath(opts),
     pickCheapestAnchor: (opts = {}) => pickCheapestAnchor(opts),
+    focusMapCoord: async (opts = {}) => {
+      await guard();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      return focusMapCoord(sdk, { dryRun: Boolean(ctx.dryRun), ...o });
+    },
     teleportToCoord: async (opts = {}) => {
       await guard();
       const o = (opts && typeof opts === 'object') ? opts : {};
       return teleportToCoord(sdk, { dryRun: Boolean(ctx.dryRun), ...o });
     },
     createActuator: (spec = {}) => createActuator(sdk, spec),
-    followRoute: (points, opts = {}) => followRoute(sdk, points, opts),
+    followRoute: (points, opts = {}) => {
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const autoKey = o.calibrationKey || ctx.flow?.project || ctx.window?.title || 'default';
+      return followRoute(sdk, points, { calibrationKey: autoKey, ...o });
+    },
     calibrateTurnSensitivity: (opts = {}) => calibrateTurnSensitivity(sdk, opts),
     createOutlierFilter: (opts = {}) => createOutlierFilter(opts),
     extractMinimapHeading: (blobs = [], center = { x: 0, y: 0 }, opts = {}) => extractMinimapHeading(blobs, center, opts),

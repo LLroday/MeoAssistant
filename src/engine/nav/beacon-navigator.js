@@ -167,29 +167,47 @@ async function followBeacon(sdk, opts = {}) {
     throw new Error('meo.nav.followBeacon 需要 findBeacon(ctx) 回调函数');
   }
 
+  const steeringPolicy = String(opts.steeringPolicy || 'default').trim().toLowerCase();
+  if (!['default', 'align_first'].includes(steeringPolicy)) {
+    throw new Error(`meo.nav.followBeacon 的 steeringPolicy 无效（收到 "${opts.steeringPolicy}"），仅支持 "default" 或 "align_first"`);
+  }
+  const isAlignFirst = steeringPolicy === 'align_first';
+  const autoCalibrateScreenGain = opts.autoCalibrateScreenGain !== undefined
+    ? Boolean(opts.autoCalibrateScreenGain)
+    : isAlignFirst;
+
   const centerX = Number(opts.centerX ?? opts.screenCenterX ?? 800);
   const deadzonePx = Math.max(5, Number(opts.deadzonePx ?? 45));
-  const yawGain = Number(opts.yawGain ?? 0.45);
-  const kdYaw = Number(opts.kdYaw ?? 0.12);
+  const yawGain = Number(opts.yawGain ?? (isAlignFirst ? 0.72 : 0.45));
+  const kdYaw = Number(opts.kdYaw ?? (isAlignFirst ? 0.08 : 0.12));
   const pxPerDeg = Math.max(1, Number(opts.pxPerDeg ?? 6.5));
-  const maxStepDx = Math.max(20, Number(opts.maxStepDx ?? 240));
-  const walkMaxErrPx = Math.max(deadzonePx + 20, Number(opts.walkMaxErrPx ?? 380));
+  const maxStepDx = Math.max(20, Number(opts.maxStepDx ?? (isAlignFirst ? 420 : 240)));
+  const walkMaxErrPx = Math.max(deadzonePx + 20, Number(opts.walkMaxErrPx ?? (isAlignFirst ? 135 : 380)));
   const forwardKey = String(opts.forwardKey ?? 'w');
   const backKey = String(opts.backKey ?? 's');
   const strafeLeftKey = String(opts.strafeLeftKey ?? 'a');
   const strafeRightKey = String(opts.strafeRightKey ?? 'd');
-  const jumpKey = opts.jumpKey !== undefined ? String(opts.jumpKey) : 'space';
+  const jumpKey = opts.jumpKey !== undefined ? String(opts.jumpKey) : (isAlignFirst ? '' : 'space');
   const dropClimbKey = opts.dropClimbKey ? String(opts.dropClimbKey) : '';
   const sprintKey = opts.sprintKey ? String(opts.sprintKey) : '';
-  const sprintMaxErrPx = Math.max(deadzonePx, Number(opts.sprintMaxErrPx ?? 120));
+  const sprintMaxErrPx = Math.max(deadzonePx, Number(opts.sprintMaxErrPx ?? (isAlignFirst ? 95 : 120)));
+  // GAP-116/117: Universal Aerial Overflight Assist (vertical clearance + beacon-Y pitch climb + overhead-drop glide)
+  const ascendKey = opts.ascendKey ? String(opts.ascendKey).trim() : '';
+  const initialAscendMs = ascendKey ? Math.max(0, Math.min(15000, Math.round(Number(opts.initialAscendMs ?? 0)))) : 0;
+  const climbAboveBeaconY = Number(opts.climbAboveBeaconY ?? 390);
+  const maxCruiseBeaconY = Number(opts.maxCruiseBeaconY ?? 680);
+  const cruiseAscendIntervalSec = ascendKey ? Math.max(0, Number(opts.cruiseAscendIntervalSec ?? 0)) : 0;
+  const ascendPulseMs = Math.max(80, Math.min(2000, Math.round(Number(opts.ascendPulseMs ?? 320))));
+  const dropBelowY = ascendKey ? Number(opts.dropBelowY ?? 780) : Infinity;
+  const overheadGlideSec = ascendKey ? Math.max(0, Math.min(15, Number(opts.overheadGlideSec ?? 0))) : 0;
   const maxDurationSec = Math.max(5, Number(opts.maxDurationSec ?? 180));
   const closeGraceSec = Math.max(0, Number(opts.closeGraceSec ?? 35));
   const closeDistThreshold = Math.max(1, Number(opts.closeDistThreshold ?? 22));
   const arriveDistance = Math.max(0, Number(opts.arriveDistance ?? opts.arriveDist ?? 4));
-  const sweepStepDx = Math.max(80, Number(opts.sweepStepDx ?? 380));
+  const sweepStepDx = Math.max(80, Number(opts.sweepStepDx ?? (isAlignFirst ? 480 : 380)));
   const tickSec = opts.tickMs !== undefined
     ? Math.max(0.005, Number(opts.tickMs) / 1000)
-    : Math.max(0.03, Number(opts.tickSec ?? 0.1));
+    : Math.max(0.02, Number(opts.tickSec ?? (isAlignFirst ? 0.05 : 0.1)));
   const distanceIntervalMs = Math.max(300, Number(opts.distanceIntervalMs ?? 1500));
   const climbCheckIntervalMs = Math.max(300, Number(opts.climbCheckIntervalMs ?? 1500));
   const guideIntervalMs = opts.guideIntervalMs !== undefined ? Math.max(0, Number(opts.guideIntervalMs)) : 100;
@@ -198,10 +216,11 @@ async function followBeacon(sdk, opts = {}) {
   const alignPulseMs = Math.max(40, Math.min(350, Number(opts.alignPulseMs ?? 175)));
   const alignSettleMs = Math.max(0, Math.min(250, Number(opts.alignSettleMs ?? 80)));
   const stuckThreshold = Math.max(1, Number(opts.stuckThreshold ?? 2));
-  const maxDetours = Math.max(0, Number(opts.maxDetours ?? 12));
-  const useForwardProbe = opts.useForwardProbe !== false && Boolean(sdk.vision && typeof sdk.vision.forwardProbe === 'function');
+  const maxDetours = Math.max(0, Number(opts.maxDetours ?? (isAlignFirst ? 0 : 12)));
+  const useForwardProbe = (opts.useForwardProbe !== undefined ? Boolean(opts.useForwardProbe) : !isAlignFirst)
+    && Boolean(sdk.vision && typeof sdk.vision.forwardProbe === 'function');
   const probeSlot = String(opts.probeSlot || 'nav_beacon_fp');
-  const allowVault = opts.allowVault !== false && Boolean(jumpKey);
+  const allowVault = (opts.allowVault !== undefined ? Boolean(opts.allowVault) : !isAlignFirst) && Boolean(jumpKey);
   // Single jump by default: rapid double-SPACE in 3D ARPGs often deploys gliders / aerial hover transformations!
   const vaultDoubleTap = Boolean(opts.vaultDoubleTap);
   const fixedFullTurnPx = opts.fullTurnPx !== undefined ? Math.max(600, Number(opts.fullTurnPx)) : null;
@@ -339,6 +358,19 @@ async function followBeacon(sdk, opts = {}) {
   let lastTickAt = Date.now();
   let bestDist = Infinity;
   let prevErrX = 0;
+  // IBVS (Image-Based Visual Servoing) online screen-Jacobian estimator:
+  // measures real `mouseDx / (prevBeaconX - curBeaconX)` during stationary turns so 3D screen-beacon
+  // alignment adapts automatically to ANY mouse sensitivity / DPI / FOV without manual pxPerDeg tuning!
+  let screenGainPxPerScreenPx = null;
+  let screenGainSamples = 0;
+  let lastStationaryBeaconTurn = null;
+  const effectiveSweepStepDx = () => {
+    if (screenGainPxPerScreenPx !== null) {
+      const impliedPpd = Math.max(2, Math.min(40, screenGainPxPerScreenPx * (Math.max(200, centerX) / 39)));
+      return Math.max(120, Math.min(900, Math.round(impliedPpd * 42)));
+    }
+    return sweepStepDx;
+  };
   let lastOpenness = { left: 0.5, center: 0.5, right: 0.5, top: 0.5 };
   let wallContourSign = 1; // +1 right-hand wall follow, -1 left-hand wall follow
   let wallContourSeeded = false;
@@ -347,9 +379,19 @@ async function followBeacon(sdk, opts = {}) {
   let ticks = 0;
   let reason = 'timeout';
   let interruptPayload = null;
+  let ascendDown = false;
+  let ascendTicks = 0;
+  let overheadGlideTicks = 0;
+  let overheadGlideStartAt = 0;
+  let lastCruiseAscendAt = 0;
+  let lastBeacon = null;
   const startMs = Date.now();
 
   const releaseAll = async () => {
+    if (ascendDown && ascendKey) {
+      await sdk.key(ascendKey, { mode: 'up' }).catch(() => {});
+      ascendDown = false;
+    }
     if (sprintDown && sprintKey) {
       await sdk.key(sprintKey, { mode: 'up' }).catch(() => {});
       sprintDown = false;
@@ -474,6 +516,15 @@ async function followBeacon(sdk, opts = {}) {
   }
 
   try {
+    if (ascendKey && initialAscendMs > 0) {
+      await sdk.key(ascendKey, { mode: 'down' });
+      ascendDown = true;
+      await sdk.sleep(initialAscendMs / 1000);
+      await sdk.key(ascendKey, { mode: 'up' });
+      ascendDown = false;
+      ascendTicks += 1;
+      lastCruiseAscendAt = Date.now();
+    }
     for (;;) {
       if (typeof sdk.checkStop === 'function') sdk.checkStop();
       const curDist = distFilter.value;
@@ -491,7 +542,7 @@ async function followBeacon(sdk, opts = {}) {
       lastTickAt = nowMs;
 
       if (checkInterrupt) {
-        const intr = await checkInterrupt({ tick: ticks, elapsedSec, distance: curDist, wDown });
+        const intr = await checkInterrupt({ tick: ticks, elapsedSec, distance: curDist, wDown, beacon: lastBeacon });
         if (intr && intr.stop) {
           reason = String(intr.reason || 'interrupted');
           interruptPayload = intr;
@@ -1102,13 +1153,46 @@ async function followBeacon(sdk, opts = {}) {
       }
 
       if (!hasBeacon) {
+        lastStationaryBeaconTurn = null;
+        // GAP-117: Aerial Overhead-Drop Glide — when cruising high above a forward target and its 3D beacon
+        // drops below the lower viewport edge (`dropBelowY`), hold straight forward (without stopping/360-sweeping)
+        // for up to `overheadGlideSec` so `checkInterrupt` (e.g. minimap overlap) triggers smoothly overhead!
+        const forwardCorridorHalfW = Math.max(walkMaxErrPx * 2.2, 320);
+        const canOverheadGlide = Boolean(
+          ascendKey
+          && overheadGlideSec > 0
+          && lastBeacon
+          && lastBeacon.y !== null
+          && lastBeacon.y >= dropBelowY
+          && Math.abs(lastBeacon.x - centerX) <= forwardCorridorHalfW
+        );
+        if (canOverheadGlide) {
+          if (!overheadGlideStartAt) overheadGlideStartAt = Date.now();
+          if ((Date.now() - overheadGlideStartAt) < overheadGlideSec * 1000) {
+            if (ascendDown) {
+              await sdk.key(ascendKey, { mode: 'up' }).catch(() => {});
+              ascendDown = false;
+            }
+            if (sprintDown && sprintKey) {
+              await sdk.key(sprintKey, { mode: 'up' }).catch(() => {});
+              sprintDown = false;
+            }
+            await pressForward();
+            overheadGlideTicks += 1;
+            await sdk.sleep(tickSec);
+            continue;
+          }
+          // Glide window elapsed without interrupt -> clear lastBeacon.y so we fall back to search sweep
+          overheadGlideStartAt = 0;
+          lastBeacon = { ...lastBeacon, y: null };
+        }
         missCount += 1;
         noWalkTicks += 1;
         if (noWalkTicks >= 32) {
           stuckCount += 1;
           noWalkTicks = 0;
         }
-        if (missCount < 5 && wDown) {
+        if (missCount < (isAlignFirst ? 2 : 5) && wDown) {
           await sdk.sleep(tickSec);
           continue;
         }
@@ -1119,43 +1203,116 @@ async function followBeacon(sdk, opts = {}) {
           missCount = 0;
         } else {
           // GAP-84: Sweep toward the side where the 3D beacon was LAST seen (`lastBeaconSign`), NEVER blindly +right!
-          await turnCam(lastBeaconSign * sweepStepDx, { duration: 0.11, steps: 5 });
+          await turnCam(lastBeaconSign * effectiveSweepStepDx(), { duration: 0.10, steps: 4 });
         }
         await sdk.sleep(tickSec);
         continue;
       }
       missCount = 0;
+      overheadGlideStartAt = 0;
+
+      // Online IBVS screen-Jacobian update from the immediately preceding stationary turn
+      const curBeaconX = Number(beacon.x);
+      const curBeaconY = Number.isFinite(Number(beacon.y)) ? Number(beacon.y) : null;
+      lastBeacon = { found: true, x: curBeaconX, y: curBeaconY, dist: beacon.dist ?? curDist };
+      if (
+        autoCalibrateScreenGain
+        && lastStationaryBeaconTurn
+        && (ticks - lastStationaryBeaconTurn.tick) === 1
+        && !wDown
+        && Math.abs(lastStationaryBeaconTurn.dx) >= 25
+      ) {
+        const observedShift = lastStationaryBeaconTurn.prevX - curBeaconX;
+        if (Math.sign(observedShift) === Math.sign(lastStationaryBeaconTurn.dx) && Math.abs(observedShift) >= 10) {
+          const sampleK = Math.max(0.12, Math.min(8.0, lastStationaryBeaconTurn.dx / observedShift));
+          screenGainPxPerScreenPx = screenGainPxPerScreenPx === null
+            ? sampleK
+            : (screenGainPxPerScreenPx * 0.55 + sampleK * 0.45);
+          screenGainSamples += 1;
+        }
+      }
+      lastStationaryBeaconTurn = null;
 
       // PD horizontal steering toward 3D beacon (scale-normalized so screen-pixel error maps cleanly to camera angle!)
-      const errX = Number(beacon.x) - centerX;
+      const errX = curBeaconX - centerX;
       if (Math.abs(errX) > 12) lastBeaconSign = errX >= 0 ? 1 : -1;
       const dErr = errX - prevErrX;
       prevErrX = errX;
-      const isEdgePinned = Number(beacon.x) <= edgePinMarginPx || Number(beacon.x) >= (centerX * 2 - edgePinMarginPx);
+      const isEdgePinned = curBeaconX <= edgePinMarginPx || curBeaconX >= (centerX * 2 - edgePinMarginPx);
       const opennessBias = (fp && fp.centerOccluded && Math.abs(Number(fp.steerHintDeg || 0)) > 8)
         ? Math.round(Number(fp.steerHintDeg) * ppd() * 0.22)
         : 0;
       if (isEdgePinned) {
-        // Off-screen waypoint arrow pinned to screen edge -> smooth 42-deg turn (NEVER 62-deg violent snap!)
-        const snapDx = Math.sign(errX || 1) * Math.min(480, Math.max(maxStepDx, Math.round(ppd() * 42)));
+        // Off-screen waypoint arrow pinned to screen edge -> smooth turn scaled by IBVS gain or pxPerDeg
+        const edgePpd = screenGainPxPerScreenPx !== null
+          ? Math.max(2, Math.min(40, screenGainPxPerScreenPx * (Math.max(200, centerX) / 39)))
+          : ppd();
+        const snapDx = Math.sign(errX || 1) * Math.min(Math.max(480, maxStepDx), Math.max(maxStepDx, Math.round(edgePpd * 42)));
         await releaseAll();
-        await turnCam(snapDx, { duration: 0.11, steps: 5 });
-        await sdk.sleep(0.08);
+        await turnCam(snapDx, { duration: 0.10, steps: 4 });
+        lastStationaryBeaconTurn = { prevX: curBeaconX, dx: snapDx, tick: ticks };
+        await sdk.sleep(0.06);
         continue;
       }
+
+      const willWalk = Math.abs(errX) <= walkMaxErrPx;
+      if (!willWalk) {
+        // Strict stop-before-turn: release forward movement BEFORE rotating when misaligned!
+        await releaseAll();
+      }
+      let sentDx = 0;
       if (Math.abs(errX) > deadzonePx || Math.abs(opennessBias) >= 18) {
-        // Approx 3D FOV ~78 deg across 2*centerX screen width => errDeg ≈ errX * 39 / centerX
-        const errDeg = (errX / Math.max(200, centerX)) * 39;
-        const dErrDeg = (dErr / Math.max(200, centerX)) * 39;
-        const rawDx = Math.round((errDeg * Math.min(0.68, yawGain * 1.1) + dErrDeg * kdYaw) * ppd()) + opennessBias;
-        const stepCap = Math.min(maxStepDx, Math.round(ppd() * 18));
-        const dx = Math.max(-stepCap, Math.min(stepCap, rawDx));
-        await turnCam(dx, { duration: 0.06, steps: 3 });
+        if (autoCalibrateScreenGain && screenGainPxPerScreenPx !== null) {
+          // IBVS direct proportional-derivative control using empirically measured screen Jacobian
+          const ibvsGain = Math.min(0.85, Math.max(0.55, yawGain));
+          const rawDx = Math.round((errX * ibvsGain + dErr * kdYaw) * screenGainPxPerScreenPx) + opennessBias;
+          sentDx = Math.max(-maxStepDx, Math.min(maxStepDx, rawDx));
+        } else {
+          // Approx 3D FOV ~78 deg across 2*centerX screen width => errDeg ≈ errX * 39 / centerX
+          const errDeg = (errX / Math.max(200, centerX)) * 39;
+          const dErrDeg = (dErr / Math.max(200, centerX)) * 39;
+          const gainCap = isAlignFirst ? 0.85 : 0.68;
+          const rawDx = Math.round((errDeg * Math.min(gainCap, yawGain * 1.1) + dErrDeg * kdYaw) * ppd()) + opennessBias;
+          const stepCap = isAlignFirst ? maxStepDx : Math.min(maxStepDx, Math.round(ppd() * 18));
+          sentDx = Math.max(-stepCap, Math.min(stepCap, rawDx));
+        }
+        if (Math.abs(sentDx) >= 2) {
+          await turnCam(sentDx, { duration: 0.05, steps: 3 });
+          if (!willWalk && !wDown) {
+            lastStationaryBeaconTurn = { prevX: curBeaconX, dx: sentDx, tick: ticks };
+          }
+        }
       }
 
-      if (Math.abs(errX) <= walkMaxErrPx) {
+      if (willWalk) {
         noWalkTicks = 0;
         await pressForward();
+        if (ascendKey) {
+          const needPitchClimb = curBeaconY !== null && curBeaconY < climbAboveBeaconY;
+          const releasePitchClimb = curBeaconY === null || curBeaconY >= (climbAboveBeaconY + 60);
+          if (needPitchClimb && !ascendDown) {
+            await sdk.key(ascendKey, { mode: 'down' });
+            ascendDown = true;
+            ascendTicks += 1;
+          } else if (ascendDown && releasePitchClimb) {
+            await sdk.key(ascendKey, { mode: 'up' });
+            ascendDown = false;
+          } else if (
+            !ascendDown
+            && cruiseAscendIntervalSec > 0
+            && (Date.now() - lastCruiseAscendAt) >= cruiseAscendIntervalSec * 1000
+            && (curBeaconY === null || curBeaconY <= maxCruiseBeaconY)
+            && (distFilter.value === null || distFilter.value > closeDistThreshold)
+          ) {
+            lastCruiseAscendAt = Date.now();
+            await sdk.key(ascendKey, { mode: 'down' });
+            ascendDown = true;
+            await sdk.sleep(ascendPulseMs / 1000);
+            await sdk.key(ascendKey, { mode: 'up' });
+            ascendDown = false;
+            ascendTicks += 1;
+          }
+        }
         if (sprintKey) {
           const shouldSprint = Math.abs(errX) <= sprintMaxErrPx
             && (distFilter.value === null || distFilter.value > closeDistThreshold)
@@ -1205,7 +1362,7 @@ async function followBeacon(sdk, opts = {}) {
   }
 
   return {
-    ok: reason === 'arrived_distance' || reason === 'arrived' || reason === 'interrupted',
+    ok: reason === 'arrived_distance' || reason === 'arrived' || reason === 'interrupted' || Boolean(interruptPayload),
     arrived: reason === 'arrived_distance' || reason === 'arrived',
     reason,
     ticks,
@@ -1215,8 +1372,15 @@ async function followBeacon(sdk, opts = {}) {
     vaultCount,
     wallFollowCount,
     solidRoadTicks,
+    ascendTicks,
+    overheadGlideTicks,
     planSteerTicksLast: arbiter.getState().planSteerTicks,
     heading: est.stats(),
+    screenGain: {
+      pxPerScreenPx: screenGainPxPerScreenPx !== null ? Math.round(screenGainPxPerScreenPx * 1000) / 1000 : null,
+      samples: screenGainSamples,
+      steeringPolicy,
+    },
     calibration: resolvedCalProfile,
     interrupt: interruptPayload,
   };

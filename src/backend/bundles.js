@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { nowIso, newId } = require('../shared/util');
 const { normalizeFlow } = require('../shared/flow');
+const { createUiGraphStore } = require('./ui-graphs');
 
 const BUNDLE_FORMAT = 'meo-flow-bundle';
 const BUNDLE_SCHEMA_VERSION = 1;
@@ -37,6 +38,7 @@ function maxSemver(a, b) {
 const FEATURE_MIN_VERSIONS = [
   { version: '0.2.0', scriptRe: /\b(meo\s*\.\s*withOcrProfile|meo\s*\.\s*vision\s*\.\s*(?:countSlots|readText))\b/ },
   { version: '0.2.0', scriptRe: /\b(fuzzyExpected|fallbackRegions|ocrProfile|strictProfile)\s*:/ },
+  { version: '0.3.0', scriptRe: /\b(meo\s*\.\s*ui\s*\.\s*(?:navigateGraph|navigateTo|sweepGridShop|selectDropdown)|meo\s*\.\s*nav\s*\.\s*(?:planCoverageRoute|farmTargets|buildTerrainGrid|createElevationSampler|focusMapRegion)|meo\s*\.\s*vision\s*\.\s*readKeyHint)\b/ },
 ];
 
 function inferFlowMinEngineVersion(flow) {
@@ -60,6 +62,9 @@ function inferFlowMinEngineVersion(flow) {
   }
   for (const e of (Array.isArray(flow?.edges) ? flow.edges : [])) {
     if (e?.sourceHandle === 'consecutiveCount') req = maxSemver(req, '0.2.0');
+  }
+  for (const opt of (Array.isArray(flow?.options) ? flow.options : [])) {
+    if (opt?.type === 'plan_list') req = maxSemver(req, '0.3.0');
   }
   const combinedScript = scripts.join('\n');
   if (combinedScript) {
@@ -134,6 +139,177 @@ const BLOCKED_DATA_FILES = new Set([
   'sidecars.json',
 ]);
 const BLOCKED_DATA_PREFIXES = ['flows/', 'history/', 'reviews/', 'handoffs/', 'collections/', 'custom-nodes/', 'captures/', 'runs/'];
+
+function isRuntimeTransientDataPath(relPath) {
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+  if (!norm) return false;
+  if (/^(?:user-data\/)?(?:pipeline|nav_calibration)\//.test(norm)) return true;
+  if (/(?:^|\/)[^/]*checkpoint[^/]*\.json$/.test(norm)) return true;
+  if (/(?:^|\/)[^/]*_report_latest(?:\.[^/]+)?$/.test(norm)) return true;
+  if (/(?:^|\/)exports\/latest\.[^/]+$/.test(norm)) return true;
+  if (/(?:^|\/)exports\/[^/]*\d{4}-\d{2}-\d{2}[^/]*\.[^/]+$/.test(norm)) return true;
+  return false;
+}
+
+const LOCAL_ABS_PATH_RE = /(?:^|["'\s(])(?:[A-Za-z]:[\\/][^"'\r\n]{2,}|\\\\[^\\\s"']+[\\/][^"'\r\n]{1,}|\/(?:Users|home)\/[^"'\s\r\n]{2,})/;
+const USER_HOME_SEG_RE = /([A-Za-z]:[\\/]+Users[\\/]+)([^\\/"'\s]+)/gi;
+const POSIX_HOME_SEG_RE = /(\/(?:Users|home)\/)([^/"'\s]+)/g;
+
+function containsLocalAbsolutePath(val) {
+  if (typeof val !== 'string') return false;
+  const s = val.trim();
+  if (!s || /^https?:\/\//i.test(s)) return false;
+  return LOCAL_ABS_PATH_RE.test(s);
+}
+
+function redactPathForReport(val) {
+  return String(val || '')
+    .replace(USER_HOME_SEG_RE, '$1***')
+    .replace(POSIX_HOME_SEG_RE, '$1***')
+    .trim()
+    .slice(0, 120);
+}
+
+function sanitizeFlowForExport(rawFlow, { stripLocalPaths = true } = {}) {
+  const flow = JSON.parse(JSON.stringify(rawFlow));
+  const stripped = [];
+  const warnings = [];
+  if (!stripLocalPaths) return { flow, stripped, warnings };
+
+  const optDefs = new Map((Array.isArray(flow.options) ? flow.options : []).map((o) => [o?.key, o]));
+  const paramDefs = new Map((Array.isArray(flow.params) ? flow.params : []).map((p) => [p?.key, p]));
+
+  // 1. Strip local absolute paths in option defaults & option_values
+  for (const opt of (Array.isArray(flow.options) ? flow.options : [])) {
+    if (!opt || typeof opt !== 'object') continue;
+    if (containsLocalAbsolutePath(opt.default)) {
+      stripped.push({
+        scope: 'flow_option_default',
+        flow_id: flow.id,
+        flow_name: flow.name || flow.id,
+        key: opt.key || '',
+        label: opt.label || opt.key || '',
+        redacted_path: redactPathForReport(opt.default),
+      });
+      opt.default = '';
+    }
+    if (typeof opt.help === 'string' && (USER_HOME_SEG_RE.test(opt.help) || POSIX_HOME_SEG_RE.test(opt.help))) {
+      USER_HOME_SEG_RE.lastIndex = 0;
+      POSIX_HOME_SEG_RE.lastIndex = 0;
+      opt.help = redactPathForReport(opt.help);
+    }
+  }
+  if (flow.option_values && typeof flow.option_values === 'object') {
+    for (const [k, v] of Object.entries(flow.option_values)) {
+      if (containsLocalAbsolutePath(v)) {
+        const def = optDefs.get(k);
+        stripped.push({
+          scope: 'flow_option_value',
+          flow_id: flow.id,
+          flow_name: flow.name || flow.id,
+          key: k,
+          label: def?.label || k,
+          redacted_path: redactPathForReport(v),
+        });
+        flow.option_values[k] = '';
+      }
+    }
+  }
+
+  // 2. Strip local absolute paths in param defaults & param_values
+  for (const param of (Array.isArray(flow.params) ? flow.params : [])) {
+    if (!param || typeof param !== 'object') continue;
+    if (containsLocalAbsolutePath(param.default)) {
+      stripped.push({
+        scope: 'flow_param_default',
+        flow_id: flow.id,
+        flow_name: flow.name || flow.id,
+        key: param.key || '',
+        label: param.label || param.key || '',
+        redacted_path: redactPathForReport(param.default),
+      });
+      param.default = '';
+    }
+  }
+  if (flow.param_values && typeof flow.param_values === 'object') {
+    for (const [k, v] of Object.entries(flow.param_values)) {
+      if (containsLocalAbsolutePath(v)) {
+        const def = paramDefs.get(k);
+        stripped.push({
+          scope: 'flow_param_value',
+          flow_id: flow.id,
+          flow_name: flow.name || flow.id,
+          key: k,
+          label: def?.label || k,
+          redacted_path: redactPathForReport(v),
+        });
+        flow.param_values[k] = '';
+      }
+    }
+  }
+
+  // 3. Redact personal home usernames in flow description & spec text
+  if (typeof flow.description === 'string') flow.description = redactPathForReport(flow.description);
+  if (flow.spec && typeof flow.spec === 'object') {
+    if (Array.isArray(flow.spec.constraints)) {
+      flow.spec.constraints = flow.spec.constraints.map((c) => (
+        typeof c === 'string' && containsLocalAbsolutePath(c) ? redactPathForReport(c) : c
+      ));
+    }
+  }
+
+  // 4. Warn (without mutating executable JS) if script body still embeds a drive path literal
+  const scriptTexts = [String(flow.script || '')];
+  for (const n of (Array.isArray(flow.nodes) ? flow.nodes : [])) {
+    if (typeof n?.values?.code === 'string') scriptTexts.push(n.values.code);
+  }
+  const driveLitRe = /['"]([A-Za-z]:(?:\\|\/)[^"'\r\n]{3,80})['"]/g;
+  const seenWarn = new Set();
+  for (const txt of scriptTexts) {
+    let m;
+    while ((m = driveLitRe.exec(txt)) !== null) {
+      const red = redactPathForReport(m[1]);
+      if (!seenWarn.has(red)) {
+        seenWarn.add(red);
+        warnings.push({
+          flow_id: flow.id,
+          flow_name: flow.name || flow.id,
+          redacted_path: red,
+        });
+      }
+    }
+  }
+
+  return { flow, stripped, warnings };
+}
+
+function sanitizeAutoTaskForExport(rawTask, { stripLocalPaths = true } = {}) {
+  const task = JSON.parse(JSON.stringify(rawTask));
+  delete task.state;
+  delete task.history;
+  delete task.checkpoint;
+  const stripped = [];
+  if (stripLocalPaths && Array.isArray(task.steps)) {
+    for (const s of task.steps) {
+      if (!s || !s.options || typeof s.options !== 'object') continue;
+      for (const [k, v] of Object.entries(s.options)) {
+        if (containsLocalAbsolutePath(v)) {
+          stripped.push({
+            scope: 'auto_task_step_option',
+            task_id: task.id,
+            task_name: task.name || task.id,
+            flow_id: s.flow_id || '',
+            key: k,
+            label: `${task.name || task.id} · ${k}`,
+            redacted_path: redactPathForReport(v),
+          });
+          s.options[k] = '';
+        }
+      }
+    }
+  }
+  return { task, stripped };
+}
 
 function normalizeRelDataPath(raw) {
   const cleaned = String(raw || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
@@ -240,7 +416,7 @@ function expandDataPattern(DATA_DIR, rawPattern) {
   return [...matched];
 }
 
-function collectFlowReferences(flow, assetNameSet, userDataRelSet = null) {
+function collectFlowReferences(flow, assetNameSet, userDataRelSet = null, allFlowIdSet = null) {
   const subflowIds = new Set();
   const customNodeTypes = new Set();
   const assetNames = new Set();
@@ -259,6 +435,13 @@ function collectFlowReferences(flow, assetNameSet, userDataRelSet = null) {
     let m;
     const subRe = /runSubflow\s*\(\s*['"]([^'"]+)['"]/g;
     while ((m = subRe.exec(code)) !== null) subflowIds.add(m[1]);
+    // Also discover subflow IDs stored in constants/tables (e.g. const SUB = 'flow_xxx'; meo.runSubflow(SUB))
+    if (allFlowIdSet && allFlowIdSet.size) {
+      const flowLitRe = /['"](flow_[A-Za-z0-9_-]{3,})['"]/g;
+      while ((m = flowLitRe.exec(code)) !== null) {
+        if (m[1] !== flow.id && allFlowIdSet.has(m[1])) subflowIds.add(m[1]);
+      }
+    }
     const dataRe = /(?:readDataFile|writeDataFile|appendDataFile|detectOnnx)\s*\(\s*['"]([^'"]+)['"]/g;
     while ((m = dataRe.exec(code)) !== null) {
       const p = normalizeRelDataPath(m[1]);
@@ -337,10 +520,17 @@ async function exportBundle({
   customNodeStore,
   sidecarStore,
   projectStore,
+  uiGraphStore = null,
+  autoTaskManager = null,
   dataDir,
 }, {
   flowIds = [],
   projectId = '',
+  autoTaskIds = [],
+  includeAutoTasks = true,
+  includeKnowledge = true,
+  sanitize = true,
+  stripLocalPaths = true,
   includeDataFiles = [],
   includeSidecars = true,
   maxFileBytes = DEFAULT_MAX_FILE_BYTES,
@@ -350,18 +540,37 @@ async function exportBundle({
   minEngineVersion = '',
 } = {}) {
   const DATA_DIR = path.resolve(dataDir || storage.DATA_DIR);
-  const allAssets = await storage.listAssets();
+  const [allAssets, allFlowSummaries] = await Promise.all([
+    storage.listAssets(),
+    storage.listFlows(),
+  ]);
+  const allFlowIdSet = new Set(allFlowSummaries.map((f) => f.id).filter(Boolean));
+  const assetMetaByName = new Map(allAssets.map((a) => [a.name, a]));
   const assetNameSet = new Set(allAssets.map((a) => a.name));
   const userDataDir = path.join(DATA_DIR, 'user-data');
   const userDataRelSet = new Set(walkFilesRel(userDataDir));
 
   const queue = [];
   const visitedFlows = new Map();
+  const requestedAutoTaskIds = (Array.isArray(autoTaskIds) ? autoTaskIds : (autoTaskIds ? [autoTaskIds] : []))
+    .map((x) => String(x || '').trim())
+    .filter(Boolean);
+
+  // If exporting from AutoTask(s), expand the full parent/child tree and seed all referenced flow_ids!
+  let collectedAutoTasks = [];
+  if (autoTaskManager && requestedAutoTaskIds.length > 0 && typeof autoTaskManager.collectTaskTree === 'function') {
+    collectedAutoTasks = autoTaskManager.collectTaskTree(requestedAutoTaskIds, { includeAncestors: false });
+    for (const t of collectedAutoTasks) {
+      for (const s of (t.steps || [])) {
+        if (s.type === 'flow' && s.flow_id) queue.push(String(s.flow_id));
+      }
+    }
+  }
+
   if (Array.isArray(flowIds) && flowIds.length) {
     for (const id of flowIds) if (id) queue.push(String(id));
   } else if (projectId) {
-    const list = await storage.listFlows();
-    for (const f of list) {
+    for (const f of allFlowSummaries) {
       if ((f.project || 'global') === projectId) queue.push(f.id);
     }
   }
@@ -377,33 +586,86 @@ async function exportBundle({
     if (clean) allBundlePatterns.add(clean);
   }
 
-  while (queue.length > 0) {
-    const fid = queue.shift();
-    if (!fid || visitedFlows.has(fid)) continue;
-    const flow = await storage.loadFlow(fid);
-    if (!flow) continue;
-    visitedFlows.set(fid, flow);
+  const drainFlowQueue = async () => {
+    while (queue.length > 0) {
+      const fid = queue.shift();
+      if (!fid || visitedFlows.has(fid)) continue;
+      const flow = await storage.loadFlow(fid);
+      if (!flow) continue;
+      visitedFlows.set(fid, flow);
 
-    const refs = collectFlowReferences(flow, assetNameSet, userDataRelSet);
-    for (const sid of refs.subflowIds) {
-      if (!visitedFlows.has(sid)) queue.push(sid);
+      const refs = collectFlowReferences(flow, assetNameSet, userDataRelSet, allFlowIdSet);
+      for (const sid of refs.subflowIds) {
+        if (!visitedFlows.has(sid)) queue.push(sid);
+      }
+      for (const ct of refs.customNodeTypes) allCustomTypes.add(ct);
+      for (const an of refs.assetNames) allAssetNames.add(an);
+      for (const df of refs.dataFiles) allDataFiles.add(df);
+      for (const bp of refs.bundlePatterns) allBundlePatterns.add(bp);
+      for (const sc of refs.sidecarIds) allSidecarIds.add(sc);
     }
-    for (const ct of refs.customNodeTypes) allCustomTypes.add(ct);
-    for (const an of refs.assetNames) allAssetNames.add(an);
-    for (const df of refs.dataFiles) allDataFiles.add(df);
-    for (const bp of refs.bundlePatterns) allBundlePatterns.add(bp);
-    for (const sc of refs.sidecarIds) allSidecarIds.add(sc);
+  };
+
+  await drainFlowQueue();
+
+  // On project export (when autoTaskIds not explicitly given), auto-discover all auto-tasks belonging to this project
+  const isProjectExport = Boolean(projectId && !(Array.isArray(flowIds) && flowIds.length) && !requestedAutoTaskIds.length);
+  if (autoTaskManager && includeAutoTasks && !collectedAutoTasks.length && (isProjectExport || visitedFlows.size > 0)) {
+    const allTasks = typeof autoTaskManager.list === 'function' ? autoTaskManager.list() : [];
+    const matchedIds = [];
+    for (const t of allTasks) {
+      const stepFlows = (t.steps || []).filter((s) => s.type === 'flow' && s.flow_id).map((s) => s.flow_id);
+      const hitsFlow = stepFlows.some((fid) => visitedFlows.has(fid));
+      const hitsProj = isProjectExport && (
+        t.project_id === projectId
+        || (Array.isArray(t.project_ids) && t.project_ids.includes(projectId))
+      );
+      if (isProjectExport ? (hitsProj || hitsFlow) : (hitsFlow && requestedAutoTaskIds.length > 0)) {
+        matchedIds.push(t.id);
+      }
+    }
+    if (matchedIds.length > 0 && typeof autoTaskManager.collectTaskTree === 'function') {
+      collectedAutoTasks = autoTaskManager.collectTaskTree(matchedIds, { includeAncestors: true });
+      for (const t of collectedAutoTasks) {
+        for (const s of (t.steps || [])) {
+          if (s.type === 'flow' && s.flow_id && !visitedFlows.has(s.flow_id)) {
+            queue.push(String(s.flow_id));
+          }
+        }
+      }
+      await drainFlowQueue();
+    }
   }
 
-  const flows = [...visitedFlows.values()];
-  if (!flows.length) {
-    const err = new Error('没有找到可导出的任务流');
+  const rawFlows = [...visitedFlows.values()];
+  if (!rawFlows.length && !collectedAutoTasks.length) {
+    const err = new Error('没有找到可导出的任务流或自动任务');
     err.status = 400;
     throw err;
   }
 
-  const resolvedProjectId = projectId || flows[0].project || 'global';
+  const resolvedProjectId = projectId || rawFlows[0]?.project || collectedAutoTasks[0]?.project_id || 'global';
   const project = projectStore?.get(resolvedProjectId) || null;
+
+  // Sanitize flows & auto-tasks (strip local absolute paths & runtime states when enabled)
+  const strippedLocalPaths = [];
+  const pathWarnings = [];
+  const flows = [];
+  for (const rf of rawFlows) {
+    const res = sanitizeFlowForExport(rf, { stripLocalPaths: Boolean(sanitize && stripLocalPaths) });
+    flows.push(res.flow);
+    strippedLocalPaths.push(...res.stripped);
+    pathWarnings.push(...res.warnings);
+  }
+
+  const autoTasks = [];
+  if (includeAutoTasks && collectedAutoTasks.length > 0) {
+    for (const rt of collectedAutoTasks) {
+      const res = sanitizeAutoTaskForExport(rt, { stripLocalPaths: Boolean(sanitize && stripLocalPaths) });
+      autoTasks.push(res.task);
+      strippedLocalPaths.push(...res.stripped);
+    }
+  }
 
   // Custom nodes (also scan custom node code for asset/data/sidecar refs)
   const customNodes = [];
@@ -428,7 +690,6 @@ async function exportBundle({
 
   // Auto-discover scoped routes & their linked map pyramids (so routes + maps travel seamlessly with Flow Bundles!)
   const exportedFlowIdSet = new Set(flows.map((f) => f.id));
-  const isProjectExport = Boolean(projectId && !(Array.isArray(flowIds) && flowIds.length));
   const mapMetaPath = path.join(userDataDir, 'maps', 'maps.meta.json');
   let rawMapMeta = {};
   if (fs.existsSync(mapMetaPath)) {
@@ -444,7 +705,8 @@ async function exportBundle({
     allDataFiles.add(clean.startsWith('user-data/') ? clean : `user-data/${clean}`);
   };
 
-  // 1) Scan user-data route files matching exported flowIds (or project on project export)
+  // 1) Scan user-data route files matching exported flowIds (or project on project export / auto-task export)
+  const includeProjectRoutes = isProjectExport || requestedAutoTaskIds.length > 0;
   for (const rel of userDataRelSet) {
     if (!/\.[a-z0-9_-]*route\.json$/i.test(rel)) continue;
     const full = path.join(userDataDir, rel);
@@ -455,7 +717,7 @@ async function exportBundle({
       const rProj = String(sc.project || parsed?.project || '').trim();
       const alreadyIncluded = allDataFiles.has(rel) || allDataFiles.has(`user-data/${rel}`);
       const matchesScope = (rFlowId && exportedFlowIdSet.has(rFlowId))
-        || (isProjectExport && rProj && rProj === resolvedProjectId);
+        || (includeProjectRoutes && rProj && rProj === resolvedProjectId);
       if (matchesScope || alreadyIncluded) {
         allDataFiles.add(`user-data/${rel}`);
         if (parsed?.map?.coarseDataPath) addMapAssetPath(parsed.map.coarseDataPath);
@@ -472,7 +734,7 @@ async function exportBundle({
     const coarseFull = m.coarseDataPath ? `user-data/${normalizeRelDataPath(m.coarseDataPath)}` : '';
     const isReferenced = Boolean(coarseFull && (allDataFiles.has(coarseFull) || allDataFiles.has(normalizeRelDataPath(m.coarseDataPath))));
     const matchesScope = (mFlow && exportedFlowIdSet.has(mFlow))
-      || (isProjectExport && mProj && mProj === resolvedProjectId);
+      || (includeProjectRoutes && mProj && mProj === resolvedProjectId);
     if (matchesScope || isReferenced) {
       bundledMapMeta[mid] = m;
       if (m.coarseDataPath) addMapAssetPath(m.coarseDataPath);
@@ -480,21 +742,28 @@ async function exportBundle({
     }
   }
 
-  // Assets
+  // Assets (carry project + note metadata alongside base64)
   const assets = [];
   for (const an of allAssetNames) {
     const asset = await storage.readAsset(an);
     if (asset && asset.base64) {
-      assets.push({ name: asset.name, base64: asset.base64 });
+      const meta = assetMetaByName.get(asset.name) || {};
+      assets.push({
+        name: asset.name,
+        base64: asset.base64,
+        ...(meta.project ? { project: meta.project } : {}),
+        ...(meta.note ? { note: meta.note } : {}),
+      });
     }
   }
 
-  // Data files (check both DATA_DIR/<p> and DATA_DIR/user-data/<p>)
+  // Data files (check both DATA_DIR/<p> and DATA_DIR/user-data/<p>; sanitize transient runtime files!)
   const effectiveMaxBytes = includeLargeFiles
     ? Number.POSITIVE_INFINITY
     : Math.max(1024, Number(maxFileBytes) || DEFAULT_MAX_FILE_BYTES);
   const dataFiles = [];
   const externalFiles = [];
+  const excludedRuntimeFiles = [];
   const seenResolved = new Set();
   for (const rel of allDataFiles) {
     let full = path.resolve(DATA_DIR, rel);
@@ -512,6 +781,11 @@ async function exportBundle({
     const dedupeKey = storedRel.toLowerCase();
     if (seenResolved.has(dedupeKey)) continue;
     seenResolved.add(dedupeKey);
+
+    if (sanitize && isRuntimeTransientDataPath(storedRel)) {
+      excludedRuntimeFiles.push(storedRel);
+      continue;
+    }
 
     const stat = fs.statSync(full);
     if (stat.size > effectiveMaxBytes) {
@@ -558,7 +832,34 @@ async function exportBundle({
     }
   }
 
+  // UI Routing Graphs
+  const effectiveUiGraphStore = uiGraphStore || createUiGraphStore(DATA_DIR);
+  const referencesUiGraph = flows.some((f) => /\bmeo\s*\.\s*ui\s*\.\s*(navigateTo|detectScreen)\b/.test(String(f?.script || ''))
+    || (Array.isArray(f?.nodes) && f.nodes.some((n) => /\bmeo\s*\.\s*ui\s*\.\s*(navigateTo|detectScreen)\b/.test(String(n?.values?.code || '')))));
+  const uiGraphs = (isProjectExport || requestedAutoTaskIds.length > 0 || referencesUiGraph)
+    ? effectiveUiGraphStore.exportProjectGraphs(resolvedProjectId, { includeRefs: true })
+    : [];
+
+  // Project Knowledge (optional, enabled by default for project/auto-task sharing)
+  let knowledge = [];
+  if (includeKnowledge && projectStore && typeof projectStore.listKnowledge === 'function' && resolvedProjectId && resolvedProjectId !== 'global') {
+    try {
+      const rawKn = projectStore.listKnowledge(resolvedProjectId) || [];
+      knowledge = rawKn.map((k) => {
+        const copy = JSON.parse(JSON.stringify(k));
+        if (sanitize && stripLocalPaths) {
+          if (typeof copy.detail === 'string') copy.detail = redactPathForReport(copy.detail);
+          if (typeof copy.evidence === 'string') copy.evidence = redactPathForReport(copy.evidence);
+        }
+        return copy;
+      });
+    } catch { /* ignore */ }
+  }
+
   const minEngineVer = inferBundleMinEngineVersion(flows, minEngineVersion);
+  const defaultTitle = requestedAutoTaskIds.length === 1 && autoTasks[0]?.name
+    ? `${autoTasks[0].name} 完整资源包`
+    : (projectId && project ? `${project.name} 资源包` : `${flows[0]?.name || flows[0]?.id || '任务流'} 资源包`);
 
   return {
     format: BUNDLE_FORMAT,
@@ -566,7 +867,7 @@ async function exportBundle({
     engine_version: ENGINE_VERSION,
     min_engine_version: minEngineVer,
     exported_at: nowIso(),
-    name: String(name || (projectId && project ? `${project.name} 资源包` : `${flows[0].name || flows[0].id} 资源包`)),
+    name: String(name || defaultTitle),
     description: String(description || ''),
     project: project ? {
       id: project.id,
@@ -580,20 +881,33 @@ async function exportBundle({
     } : null,
     summary: {
       flows: flows.length,
+      auto_tasks: autoTasks.length,
       custom_nodes: customNodes.length,
       assets: assets.length,
       data_files: dataFiles.length,
       external_files: externalFiles.length,
       map_meta: Object.keys(bundledMapMeta).length,
       sidecars: sidecars.length,
+      ui_graphs: uiGraphs.length,
+      knowledge: knowledge.length,
+    },
+    sanitized: {
+      enabled: Boolean(sanitize),
+      strip_local_paths: Boolean(sanitize && stripLocalPaths),
+      excluded_runtime_files: excludedRuntimeFiles,
+      stripped_local_paths: strippedLocalPaths,
+      path_warnings: pathWarnings,
     },
     flows,
+    auto_tasks: autoTasks,
     custom_nodes: customNodes,
     assets,
     data_files: dataFiles,
     external_files: externalFiles,
     map_meta: bundledMapMeta,
     sidecars,
+    ui_graphs: uiGraphs,
+    knowledge,
   };
 }
 
@@ -626,11 +940,14 @@ async function importBundle({
   customNodeStore,
   sidecarStore,
   projectStore,
+  uiGraphStore = null,
+  autoTaskManager = null,
   dataDir,
 }, bundle, {
   targetProject = '',
   conflict = 'overwrite', // 'overwrite' | 'upgrade_preserve_user' | 'upgrade' | 'skip' | 'rename'
   currentEngineVersion = ENGINE_VERSION,
+  disableAutoTaskTriggers = true,
 } = {}) {
   if (!bundle || typeof bundle !== 'object' || bundle.format !== BUNDLE_FORMAT) {
     const err = new Error('无效的任务流资源包格式（缺少 format: meo-flow-bundle）');
@@ -641,10 +958,11 @@ async function importBundle({
   const warnings = [];
   const dependencyWarnings = [];
   const preserveUser = conflict === 'upgrade_preserve_user' || conflict === 'upgrade';
-  const imported = { flows: [], custom_nodes: [], assets: [], data_files: [], sidecars: [] };
-  const skipped = { flows: [], custom_nodes: [], assets: [], data_files: [], sidecars: [] };
+  const imported = { flows: [], auto_tasks: [], custom_nodes: [], assets: [], data_files: [], sidecars: [], ui_graphs: [], knowledge: [] };
+  const skipped = { flows: [], auto_tasks: [], custom_nodes: [], assets: [], data_files: [], sidecars: [], ui_graphs: [], knowledge: [] };
   const upgradedFlows = [];
   let preservedUserConfigs = 0;
+  let disabledAutoTaskTriggers = 0;
 
   const curVer = String(currentEngineVersion || ENGINE_VERSION);
   const reqMinVer = String(bundle.min_engine_version || '').trim();
@@ -700,7 +1018,10 @@ async function importBundle({
       continue;
     }
     try {
-      const saved = await storage.saveAssetBase64(asset.name, asset.base64);
+      const saved = await storage.saveAssetBase64(asset.name, asset.base64, {
+        project: projectId || asset.project || '',
+        note: asset.note || '',
+      });
       imported.assets.push(saved.name);
     } catch (e) {
       warnings.push(`素材 ${asset.name} 导入失败：${e.message}`);
@@ -790,6 +1111,25 @@ async function importBundle({
     }
   }
 
+  // 4b. Project UI Routing Graphs (GAP-108)
+  if (Array.isArray(bundle.ui_graphs) && bundle.ui_graphs.length > 0) {
+    const effectiveUiGraphStore = uiGraphStore || createUiGraphStore(DATA_DIR);
+    const targetProj = projectId || 'global';
+    for (const entry of bundle.ui_graphs) {
+      const gid = String(entry?.graph?.id || entry?.id || 'default').trim() || 'default';
+      if (conflict === 'skip' && effectiveUiGraphStore.get(targetProj, gid)) {
+        skipped.ui_graphs.push(gid);
+        continue;
+      }
+      try {
+        const res = effectiveUiGraphStore.importProjectGraphs(targetProj, [entry], { overwrite: conflict !== 'skip' });
+        imported.ui_graphs.push(...res);
+      } catch (e) {
+        warnings.push(`界面路由图 ${gid} 导入失败：${e.message}`);
+      }
+    }
+  }
+
   // 5. Flows (compute ID remapping first if conflict === 'rename')
   const rawFlows = Array.isArray(bundle.flows) ? bundle.flows : [];
   const idMap = new Map();
@@ -833,6 +1173,43 @@ async function importBundle({
     savedFlows.push(flow);
   }
 
+  // 5b. Auto-tasks tree (parents before children, remapped flow_ids & parent/child links)
+  if (Array.isArray(bundle.auto_tasks) && bundle.auto_tasks.length > 0 && autoTaskManager && typeof autoTaskManager.importBatch === 'function') {
+    try {
+      const atRes = autoTaskManager.importBatch(bundle.auto_tasks, {
+        conflict,
+        flowIdMap: idMap,
+        disableTriggers: Boolean(disableAutoTaskTriggers),
+      });
+      imported.auto_tasks.push(...(atRes.imported || []));
+      skipped.auto_tasks.push(...(atRes.skipped || []));
+      disabledAutoTaskTriggers = Number(atRes.disabled_triggers || 0);
+    } catch (e) {
+      warnings.push(`自动任务队列导入失败：${e.message}`);
+    }
+  }
+
+  // 5c. Project Knowledge (respect locked user entries and conflict=skip)
+  if (Array.isArray(bundle.knowledge) && bundle.knowledge.length > 0 && projectStore && typeof projectStore.upsertKnowledge === 'function') {
+    const knProj = projectId || 'global';
+    const existingKnList = typeof projectStore.listKnowledge === 'function' ? (projectStore.listKnowledge(knProj) || []) : [];
+    const existingKnMap = new Map(existingKnList.map((k) => [k.id, k]));
+    for (const kn of bundle.knowledge) {
+      if (!kn || typeof kn !== 'object' || !kn.title) continue;
+      const cur = kn.id ? existingKnMap.get(kn.id) : null;
+      if (cur && (conflict === 'skip' || cur.locked)) {
+        skipped.knowledge.push(cur.id);
+        continue;
+      }
+      try {
+        const res = projectStore.upsertKnowledge(knProj, kn, { actor: 'user' });
+        if (res?.item?.id) imported.knowledge.push(res.item.id);
+      } catch (e) {
+        warnings.push(`知识条目「${kn.title}」导入失败：${e.message}`);
+      }
+    }
+  }
+
   // 6. Post-import dependency integrity check (missing subflows / custom nodes)
   const finalFlowIdSet = new Set((await storage.listFlows()).map((f) => f.id));
   const finalAssetNameSet = new Set((await storage.listAssets()).map((a) => a.name));
@@ -860,6 +1237,7 @@ async function importBundle({
 
   return {
     ok: true,
+    bundle_name: bundle.name || '',
     project_id: projectId,
     conflict,
     engine_version: curVer,
@@ -869,6 +1247,8 @@ async function importBundle({
     skipped,
     upgraded_flows: upgradedFlows,
     preserved_user_configs: preservedUserConfigs,
+    disabled_auto_task_triggers: disabledAutoTaskTriggers,
+    sanitized_source: bundle.sanitized || null,
     missing_external_files: missingExternalFiles,
     dependency_warnings: dependencyWarnings,
     warnings,
@@ -886,6 +1266,9 @@ module.exports = {
   mergeUserConfigOnUpgrade,
   normalizeRelDataPath,
   expandDataPattern,
+  isRuntimeTransientDataPath,
+  containsLocalAbsolutePath,
+  redactPathForReport,
   exportBundle,
   importBundle,
 };

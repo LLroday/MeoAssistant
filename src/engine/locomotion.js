@@ -40,11 +40,39 @@ function createActuator(sdk, spec = {}) {
   const turnMsPerDeg = Math.max(0.5, Number(cfg.turnMsPerDeg ?? 4.5)); // for keyboard_turn preset
   const glidePitchPx = Math.max(30, Number(cfg.glidePitchPx ?? 110)); // for pitch_glide preset
 
+  // GAP-104: Universal metric vertical kinematics profile (converts game-agnostic `deltaZ` meters
+  // into each game's native actuation: continuous flight hold, discrete multi-jump, skill combo, or pitch glide).
+  const vpRaw = (cfg.verticalProfile && typeof cfg.verticalProfile === 'object') ? cfg.verticalProfile : {};
+  const defaultVertMode = preset === 'pitch_glide'
+    ? 'pitch_glide'
+    : ((preset === 'flight_3d' || cfg.flightMode) ? 'hold' : 'multi_jump');
+  const verticalProfile = {
+    mode: String(vpRaw.mode || defaultVertMode).trim().toLowerCase(),
+    upRateMps: Math.max(0.5, Number(vpRaw.upRateMps ?? cfg.upRateMps ?? 8.0)),
+    downRateMps: Math.max(0.5, Number(vpRaw.downRateMps ?? cfg.downRateMps ?? 8.0)),
+    forwardClimbGain: Math.max(0.5, Math.min(3.0, Number(vpRaw.forwardClimbGain ?? cfg.forwardClimbGain ?? 1.5))),
+    descentLagMs: Math.max(0, Math.min(3000, Math.round(Number(vpRaw.descentLagMs ?? cfg.descentLagMs ?? 0)))),
+    minHoldMs: Math.max(40, Math.min(1000, Math.round(Number(vpRaw.minHoldMs ?? 120)))),
+    maxHoldMs: Math.max(200, Math.min(6000, Math.round(Number(vpRaw.maxHoldMs ?? 4000)))),
+    // multi_jump params
+    jumpHeightM: Math.max(0.5, Number(vpRaw.jumpHeightM ?? 3.5)),
+    maxJumps: Math.max(1, Math.min(8, Math.round(Number(vpRaw.maxJumps ?? 3)))),
+    jumpTapMs: Math.max(20, Math.min(400, Math.round(Number(vpRaw.jumpTapMs ?? jumpHoldMs)))),
+    jumpIntervalMs: Math.max(80, Math.min(1200, Math.round(Number(vpRaw.jumpIntervalMs ?? 260)))),
+    descendMode: String(vpRaw.descendMode || 'none').trim().toLowerCase(),
+    // skill_combo params
+    heightPerCycleM: Math.max(0.5, Number(vpRaw.heightPerCycleM ?? 10.0)),
+    maxCycles: Math.max(1, Math.min(8, Math.round(Number(vpRaw.maxCycles ?? 4)))),
+    climbSteps: Array.isArray(vpRaw.climbSteps) ? vpRaw.climbSteps : [],
+    descendSteps: Array.isArray(vpRaw.descendSteps) ? vpRaw.descendSteps : [],
+  };
+
   let moving = false;
   let sprinting = false;
 
   const base = {
     preset,
+    verticalProfile,
     isMoving: () => moving,
     isSprinting: () => sprinting,
 
@@ -214,6 +242,69 @@ function createActuator(sdk, spec = {}) {
       return { ok: Boolean(jumpKey), durationMs: ms, key: jumpKey };
     },
 
+    /**
+     * GAP-104: Execute a game-agnostic physical vertical displacement (`deltaMeters`: +climb / -descend)
+     * according to this actuator's declarative `verticalProfile` (`hold` | `multi_jump` | `skill_combo` | `pitch_glide`).
+     */
+    async changeAltitude(deltaMeters, opts = {}) {
+      const dz = Number(deltaMeters);
+      if (!Number.isFinite(dz) || Math.abs(dz) < 0.25) {
+        return { ok: true, mode: verticalProfile.mode, deltaMeters: 0, skipped: true };
+      }
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const isMovingNow = o.moving !== undefined ? Boolean(o.moving) : moving;
+      const mode = verticalProfile.mode;
+
+      if (mode === 'multi_jump') {
+        if (dz > 0) {
+          const jumps = Math.max(1, Math.min(verticalProfile.maxJumps, Math.ceil(dz / verticalProfile.jumpHeightM)));
+          for (let i = 0; i < jumps; i += 1) {
+            await actuator.jump({ durationMs: verticalProfile.jumpTapMs });
+            if (i + 1 < jumps) await sdk.sleep(verticalProfile.jumpIntervalMs / 1000);
+          }
+          return { ok: true, mode: 'multi_jump', deltaMeters: dz, jumps };
+        }
+        if (verticalProfile.descendMode === 'descend_key' && descendKey) {
+          const ms = Math.max(verticalProfile.minHoldMs, Math.min(verticalProfile.maxHoldMs, Math.round((Math.abs(dz) / verticalProfile.downRateMps) * 1000)));
+          await actuator.descend({ durationMs: ms, reason: o.reason || 'delta_z' });
+          return { ok: true, mode: 'multi_jump', deltaMeters: dz, durationMs: ms };
+        }
+        return { ok: true, mode: 'multi_jump', deltaMeters: dz, skipped: true };
+      }
+
+      if (mode === 'skill_combo') {
+        const steps = dz > 0 ? verticalProfile.climbSteps : verticalProfile.descendSteps;
+        if (!steps.length) {
+          return { ok: false, mode: 'skill_combo', deltaMeters: dz, reason: 'no_steps_configured' };
+        }
+        const cycles = Math.max(1, Math.min(verticalProfile.maxCycles, Math.ceil(Math.abs(dz) / verticalProfile.heightPerCycleM)));
+        for (let c = 0; c < cycles; c += 1) {
+          for (const st of steps) {
+            if (!st || typeof st !== 'object') continue;
+            if (st.key) {
+              await sdk.key(String(st.key), 'press', Math.max(20, Math.round(Number(st.holdMs ?? 55))));
+            }
+            if (Number(st.waitMs) > 0) {
+              await sdk.sleep(Number(st.waitMs) / 1000);
+            }
+          }
+        }
+        return { ok: true, mode: 'skill_combo', deltaMeters: dz, cycles };
+      }
+
+      // Default: 'hold' or 'pitch_glide' continuous vertical kinematics
+      if (dz > 0) {
+        const effRate = verticalProfile.upRateMps * (isMovingNow ? verticalProfile.forwardClimbGain : 1.0);
+        const ms = Math.max(verticalProfile.minHoldMs, Math.min(verticalProfile.maxHoldMs, Math.round((dz / effRate) * 1000)));
+        await actuator.ascend({ durationMs: ms, reason: o.reason || 'delta_z' });
+        return { ok: true, mode, deltaMeters: dz, durationMs: ms };
+      }
+      const rawMs = Math.round((Math.abs(dz) / verticalProfile.downRateMps) * 1000) + verticalProfile.descentLagMs;
+      const ms = Math.max(verticalProfile.minHoldMs, Math.min(verticalProfile.maxHoldMs, rawMs));
+      await actuator.descend({ durationMs: ms, reason: o.reason || 'delta_z' });
+      return { ok: true, mode, deltaMeters: dz, durationMs: ms };
+    },
+
     async recenterCamera() {
       if (!recenterCameraKey) return false;
       if (recenterCameraKey === 'middle' || recenterCameraKey === 'mouse_middle') {
@@ -236,7 +327,7 @@ function createActuator(sdk, spec = {}) {
   // while inheriting the rest of the preset cleanly!
   const methods = [
     'setForward', 'stopAndHover', 'readSpeed', 'steerYaw', 'adjustPitch', 'ascend', 'descend',
-    'reverse', 'strafe', 'jump', 'recenterCamera', 'releaseAll',
+    'changeAltitude', 'reverse', 'strafe', 'jump', 'recenterCamera', 'releaseAll',
   ];
   const actuator = { ...base };
   for (const m of methods) {

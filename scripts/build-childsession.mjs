@@ -31,6 +31,9 @@ const csFiles = fs.readdirSync(csDir)
   .sort()
   .map((f) => path.join('tools', 'childsession', f));
 
+const iconPath = path.join(root, 'assets', 'meo-assistant.ico');
+const iconArgs = fs.existsSync(iconPath) ? [`-win32icon:${iconPath}`] : [];
+
 const res = spawnSync(
   csc,
   [
@@ -38,6 +41,7 @@ const res = spawnSync(
     '-target:exe',
     '-platform:x64',
     '-optimize+',
+    ...iconArgs,
     `-out:${tmpExe}`,
     '-r:System.Drawing.dll',
     '-r:System.Windows.Forms.dll',

@@ -82,7 +82,7 @@ function normalizeStages(stagesIn) {
     throw new Error('meo.pipeline.run 需要非空的 stages 数组（每项 { id?, name?, run, enabled?, retries?, timeoutSec?, onError?, verifyDone? }）');
   }
   const seen = new Set();
-  return stagesIn.map((raw, i) => {
+  const normalized = stagesIn.map((raw, i) => {
     if (!raw || typeof raw !== 'object') {
       throw new Error(`meo.pipeline.run 的 stages[${i}] 必须是对象（含 run 函数）`);
     }
@@ -101,6 +101,11 @@ function normalizeStages(stagesIn) {
     if (onError && !['continue', 'abort'].includes(onError)) {
       throw new Error(`meo.pipeline.run 的 stage「${id}」onError 非法（收到 "${raw.onError}"），只能是 "continue" 或 "abort"`);
     }
+    let dependsOn = [];
+    if (raw.dependsOn !== undefined && raw.dependsOn !== null) {
+      const list = Array.isArray(raw.dependsOn) ? raw.dependsOn : [raw.dependsOn];
+      dependsOn = [...new Set(list.map((d) => String(d || '').trim()).filter(Boolean))];
+    }
     return {
       id,
       name: String(raw.name || id),
@@ -108,11 +113,23 @@ function normalizeStages(stagesIn) {
       retries: Math.max(0, Math.min(5, Math.round(finiteOr(raw.retries, 0)))),
       timeoutSec: Math.max(0, finiteOr(raw.timeoutSec, 0)),
       onError,
+      dependsOn,
       run: raw.run,
       verifyDone: raw.verifyDone || null,
       data: raw.data ?? null,
     };
   });
+  for (const st of normalized) {
+    for (const dep of st.dependsOn) {
+      if (dep === st.id) {
+        throw new Error(`meo.pipeline.run 的 stage「${st.id}」的 dependsOn 不能依赖自身`);
+      }
+      if (!seen.has(dep)) {
+        throw new Error(`meo.pipeline.run 的 stage「${st.id}」的 dependsOn 引用了未声明阶段「${dep}」`);
+      }
+    }
+  }
+  return normalized;
 }
 
 async function runPipeline(sdk, opts = {}) {
@@ -122,6 +139,7 @@ async function runPipeline(sdk, opts = {}) {
   const resetHour = finiteOr(options.resetHour, 4);
   const resume = options.resume !== false;
   const stopOnError = options.stopOnError !== false;
+  const throwOnFailure = Boolean(options.throwOnFailure);
   const now = finiteOr(options.now, Date.now());
   const cycleKey = String(options.cycleKey || cycleKeyFor(now, resetHour));
   const checkpointPath = String(
@@ -167,6 +185,7 @@ async function runPipeline(sdk, opts = {}) {
   const completed = [];
   const skipped = [];
   const failed = [];
+  const failedOrDepBlocked = new Set();
   const results = {};
   let aborted = false;
   let stageIndex = 0;
@@ -193,6 +212,16 @@ async function runPipeline(sdk, opts = {}) {
       skipped.push(stage.id);
       state.stages[stage.id] = { ...(prev || {}), status: 'skipped', reason: 'disabled' };
       persist();
+      if (onStageEnd) await onStageEnd(rec, { cycleKey, state });
+      continue;
+    }
+    const brokenDep = stage.dependsOn.find((dep) => failedOrDepBlocked.has(dep));
+    if (brokenDep) {
+      rec.status = 'skipped';
+      rec.reason = `dependency_failed:${brokenDep}`;
+      skipped.push(stage.id);
+      failedOrDepBlocked.add(stage.id);
+      log(`stage「${stage.id}」前置依赖「${brokenDep}」未成功，跳过执行且不写入完成断点`, 'warn');
       if (onStageEnd) await onStageEnd(rec, { cycleKey, state });
       continue;
     }
@@ -280,6 +309,7 @@ async function runPipeline(sdk, opts = {}) {
       rec.status = 'failed';
       rec.error = stageError;
       failed.push(stage.id);
+      failedOrDepBlocked.add(stage.id);
       state.stages[stage.id] = {
         status: 'failed',
         attempts: rec.attempts,
@@ -321,7 +351,7 @@ async function runPipeline(sdk, opts = {}) {
     }
   }
 
-  return {
+  const report = {
     ok: failed.length === 0 && !aborted,
     name,
     cycleKey,
@@ -335,6 +365,14 @@ async function runPipeline(sdk, opts = {}) {
     checkpointPath: persistEnabled ? checkpointPath : '',
     checkpointError,
   };
+  if (throwOnFailure && !report.ok) {
+    const failedSummary = records
+      .filter((r) => r.status === 'failed')
+      .map((r) => `${r.id}(${r.error || 'failed'})`)
+      .join('; ');
+    throw new Error(`Pipeline「${name}」存在失败阶段：${failedSummary || 'aborted'}`);
+  }
+  return report;
 }
 
 /**

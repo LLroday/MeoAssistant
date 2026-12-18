@@ -1,7 +1,7 @@
 {
   "name": "meo-assistant",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "AGPL-3.0-only",
   "author": "MeoAssistant Contributors",
   "description": "妙妙助手（Meo Assistant）— Windows 游戏自动化桌面工作台",
@@ -28,16 +28,18 @@
     "build:childsession": "node scripts/build-childsession.mjs",
     "build:visionpro": "node scripts/build-visionpro.mjs",
     "build:all": "npm run build:helper && npm run build:childsession && npm run build:visionpro && npm run build:mcp && npm run build:ui",
-    "dist:verify": "node scripts/verify-package.mjs",
-    "dist:dir": "npm run build:ui && npm run build:mcp && node scripts/verify-package.mjs && npx electron-builder --dir",
-    "dist:win": "npm run build:ui && npm run build:mcp && node scripts/verify-package.mjs && npx electron-builder --win nsis portable --publish never",
-    "dist:release": "npm run build:all && node scripts/verify-package.mjs && npx electron-builder --win nsis portable --publish always",
+    "fetch:ocr-models": "node scripts/ensure-ocr-models.mjs",
+    "dist:verify": "node scripts/verify-package.mjs --strict-ocr",
+    "dist:dir": "npm run fetch:ocr-models && npm run build:ui && npm run build:mcp && node scripts/verify-package.mjs --strict-ocr && npx electron-builder --dir",
+    "dist:win": "npm run fetch:ocr-models && npm run build:ui && npm run build:mcp && node scripts/verify-package.mjs --strict-ocr && npx electron-builder --win nsis portable --publish never",
+    "dist:release": "npm run build:all && npm run fetch:ocr-models && node scripts/verify-package.mjs --strict-ocr && npx electron-builder --win nsis portable --publish always",
     "backend": "node src/backend/server.js",
     "mcp": "node bin/mcp-server.js",
     "cli": "node bin/meo-cli.js",
     "test": "node --test --test-timeout=60000 tests/*.test.mjs"
   },
   "dependencies": {
+    "acorn": "^8.19.2",
     "electron-updater": "^6.8.11",
     "ws": "^8.18.0"
   },

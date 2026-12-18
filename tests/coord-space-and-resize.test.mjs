@@ -261,3 +261,84 @@ test('GAP-29 flow target.reference_width/height activates virtual coordinate spa
   assert.equal(clicks[0].cx, 1123);
   assert.equal(clicks[0].cy, 630);
 });
+
+test('GAP-29 fit=contain & inset: handles ultrawide 21:9, 16:10, and browser-chrome inset windows with exact round-trip', () => {
+  // 1) Ultrawide 2560x1080 with 1920x1080 reference (fit: contain -> pillarbox ox=320, oy=0, s=1)
+  const scUltra = computeCoordScale({ refW: 1920, refH: 1080, fit: 'contain' }, { width: 2560, height: 1080 });
+  assert.equal(scUltra.active, true);
+  assert.equal(scUltra.sx, 1);
+  assert.equal(scUltra.sy, 1);
+  assert.equal(scUltra.ox, 320);
+  assert.equal(scUltra.oy, 0);
+  assert.deepEqual(toPhysicalPoint(960, 540, scUltra), { x: 1280, y: 540 });
+  assert.deepEqual(toLogicalPoint(1280, 540, scUltra), { x: 960, y: 540 });
+  assert.equal(toPhysicalRegion('100,200,300,150', scUltra), '420,200,300,150');
+
+  // 2) 16:10 (1920x1200) with 1920x1080 reference (fit: contain -> letterbox ox=0, oy=60, s=1)
+  const sc1610 = computeCoordScale({ refW: 1920, refH: 1080, fit: 'contain' }, { width: 1920, height: 1200 });
+  assert.equal(sc1610.active, true);
+  assert.equal(sc1610.ox, 0);
+  assert.equal(sc1610.oy, 60);
+  assert.deepEqual(toPhysicalPoint(0, 0, sc1610), { x: 0, y: 60 });
+  assert.deepEqual(toLogicalOcrLines([{ text: 'OK', x: 960, y: 600, left: 920, top: 580, width: 80, height: 40 }], sc1610)[0], {
+    text: 'OK', x: 960, y: 540, left: 920, top: 520, width: 80, height: 40,
+  });
+
+  // 3) Browser/cloud window 1922x1082 with 38px top chrome bar + fit: contain -> exact pillarbox + top offset
+  const scChrome = computeCoordScale({ refW: 1920, refH: 1080, fit: 'contain', inset: { top: 38 } }, { width: 1922, height: 1082 });
+  assert.equal(scChrome.active, true);
+  assert.ok(Math.abs(scChrome.sx - (1044 / 1080)) < 1e-6);
+  assert.ok(Math.abs(scChrome.sy - (1044 / 1080)) < 1e-6);
+  assert.ok(Math.abs(scChrome.ox - 33) < 0.5);
+  assert.equal(scChrome.oy, 38);
+  const phys = toPhysicalPoint(314, 203, scChrome);
+  const back = toLogicalPoint(phys.x, phys.y, scChrome);
+  assert.ok(Math.abs(back.x - 314) <= 1);
+  assert.ok(Math.abs(back.y - 203) <= 1);
+  const boxBack = toLogicalBoxResult({ found: true, x: phys.x - 20, y: phys.y - 10, centerX: phys.x, centerY: phys.y, width: 40, height: 20 }, scChrome);
+  assert.ok(Math.abs(boxBack.centerX - 314) <= 1);
+  assert.ok(Math.abs(boxBack.centerY - 203) <= 1);
+});
+
+test('GAP-29 sandbox detectSlotOccupancy & detectCardStrip honor coordRef fit=contain + inset', async () => {
+  const seen = { slotPayload: null, stripPayload: null };
+  const flow = newFlow({ name: 'Script Coord Vision', window_title: 'Game' });
+  flow.mode = 'script';
+  flow.script = `
+    meo.window.setCoordReference(1920, 1080, { fit: 'contain', inset: { top: 40 } });
+    const st = await meo.vision.detectSlotOccupancy({ rows: 2, cols: 6, originX: 569, originY: 460, stepX: 156, stepY: 160, boxSize: 84 });
+    const cards = await meo.vision.detectCardStrip([{ name: 'A', orderIndex: 0, asset: 'a.png' }], { xMinBase: 280, xMaxBase: 1585 });
+    meo.setVar('slot_empty', st.empty);
+    meo.setVar('card_cx', cards[0] ? cards[0].cx : -1);
+    meo.setVar('card_cy', cards[0] ? cards[0].cy : -1);
+  `;
+  const win = { hwnd: 77, title: 'Game', client_x: 0, client_y: 0, client_width: 1920, client_height: 1120, width: 1920, height: 1120 };
+  const host = {
+    emit() {},
+    async findWindow() { return win; },
+    async windowInfo() { return win; },
+    async captureClient() { return { captureId: 1, width: 1920, height: 1120 }; },
+    async readAsset() { return { name: 'a.png', base64: 'AA==' }; },
+    async detectSlotOccupancy(payload) {
+      seen.slotPayload = payload;
+      return { ok: true, total: 12, occupied: 0, empty: 12, slots: [] };
+    },
+    async detectCardStrip(payload) {
+      seen.stripPayload = payload;
+      // Physical card at (358, 952 + 40 = 992) -> logical should map back to (358, 952)
+      return { cards: [{ name: 'A', orderIndex: 0, cx: 358, cy: 992, cxBase: 358, cyBase: 992, score: 0.95 }] };
+    },
+  };
+  const runtime = new RunRuntime({ runId: 'test_coord_vis', flow, settings: { humanize: { mode: 'off' } }, dryRun: false, host });
+  const outcome = await new Executor(runtime, host).runTop(flow);
+  assert.equal(outcome.status, 'success');
+  assert.equal(seen.slotPayload.baseW, 1920);
+  assert.equal(seen.slotPayload.baseH, 1120);
+  assert.equal(Math.round(seen.slotPayload.originX), 569);
+  assert.equal(Math.round(seen.slotPayload.originY), 500); // 460 + 40 inset!
+  assert.equal(seen.stripPayload.baseW, 1920);
+  assert.equal(seen.stripPayload.baseH, 1120);
+  assert.equal(runtime.variables.slot_empty, 12);
+  assert.equal(runtime.variables.card_cx, 358);
+  assert.equal(runtime.variables.card_cy, 952);
+});

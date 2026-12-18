@@ -13,12 +13,17 @@ const { safeValue, renderTemplate } = require('../shared/util');
 const { isExpr, exprSource, evaluate } = require('../shared/expr');
 const { effectiveOptions, effectiveParams, splitOverrides } = require('../shared/options');
 const { createMockCaptureBackend } = require('../engine/mock-capture');
+const { computeCoordScale, toPhysicalPoint, toLogicalPoint, toPhysicalRegion, toLogicalOcrLines } = require('../engine/coord-space');
+const { buildScanChecks, scaleScanResults } = require('../engine/scan-utils');
+const { createGridBoard } = require('../engine/ui-grid-board');
+const { runScriptBody } = require('../engine/sandbox');
+const { StopRun } = require('../engine/primitives');
 const { resolveProbeWindow } = require('./probe-window');
 
 const IMMEDIATE_EVENT_TYPES = new Set(['run_started', 'run_finished', 'paused', 'resumed', 'queued']);
 const COALESCE_EVENT_TYPES = new Set(['node_enter', 'node_exit', 'edge']);
 
-function createRunner({ storage, configStore, llm, broadcast, sidecarStore = null, notificationService = null, childSessionManager = null }) {
+function createRunner({ storage, configStore, llm, broadcast, sidecarStore = null, notificationService = null, childSessionManager = null, uiGraphStore = null }) {
   const runs = new Map();
   let activeRunId = null;
   let runCounter = 0;
@@ -28,14 +33,118 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
   let sidecarRef = sidecarStore || null;
   let notificationsRef = notificationService || null;
   let childSessionRef = childSessionManager || null;
+  let uiGraphRef = uiGraphStore || null;
   let customHotkeyHandler = null;
   let shuttingDown = false;
   let keepAwakeActive = false;
+  let idleTrimTimer = null;
+  // Keep up to 10 recent captures during an active run (strictly under winhelper's MaxCaptureCount=12 / 128MB cap)
+  // so scripts holding a beforeCap across multi-slot OCR probes before regionDiff never hit premature eviction,
+  // while releaseRunCaptures() still releases 100% of captures as soon as the run finishes.
+  const MAX_RUN_RECENT_CAPTURES = 10;
+  // Remember original window client dimensions for downscaled cap_*.jpg files (bounded LRU <= 128)
+  const captureOriginalSizes = new Map();
+  function rememberCaptureOriginalSize(name, origW, origH, encW = 0, encH = 0) {
+    const base = path.basename(String(name || ''));
+    const ow = Math.round(Number(origW) || 0);
+    const oh = Math.round(Number(origH) || 0);
+    if (!base || !(ow > 0) || !(oh > 0)) return;
+    if (captureOriginalSizes.size >= 128) {
+      const oldest = captureOriginalSizes.keys().next().value;
+      if (oldest) captureOriginalSizes.delete(oldest);
+    }
+    captureOriginalSizes.set(base, {
+      width: ow,
+      height: oh,
+      encodedWidth: Math.round(Number(encW) || 0) || ow,
+      encodedHeight: Math.round(Number(encH) || 0) || oh,
+    });
+  }
 
   // Template & source image cache tracking per winhelper process lifecycle
   let sentTemplateKeys = new Set();
   let sentSourceKeys = new Set();
   let lastHelperRestart = winhelper.restartCount();
+
+  function trackRunCapture(run, capId) {
+    const id = Number(capId || 0);
+    if (!run || id <= 0) return;
+    run.lastCaptureId = id;
+    if (run.mockCapture || !Array.isArray(run.recentCaptureIds)) return;
+    if (run.recentCaptureIds[run.recentCaptureIds.length - 1] !== id) {
+      run.recentCaptureIds.push(id);
+    }
+    while (run.recentCaptureIds.length > MAX_RUN_RECENT_CAPTURES) {
+      const oldId = run.recentCaptureIds.shift();
+      if (oldId > 0 && oldId !== run.lastCaptureId) {
+        void winhelper.call('release_capture', { captureId: oldId }, 2000).catch(() => {});
+      }
+    }
+  }
+
+  function releaseRunCaptures(run) {
+    if (!run) return;
+    const ids = new Set();
+    if (Array.isArray(run.recentCaptureIds)) {
+      for (const cid of run.recentCaptureIds) {
+        if (Number(cid) > 0) ids.add(Number(cid));
+      }
+      run.recentCaptureIds.length = 0;
+    }
+    if (Number(run.lastCaptureId) > 0) ids.add(Number(run.lastCaptureId));
+    run.lastCaptureId = 0;
+    if (run.mockCapture || shuttingDown) return;
+    for (const cid of ids) {
+      void winhelper.call('release_capture', { captureId: cid }, 2000).catch(() => {});
+    }
+  }
+
+  function cancelIdleMemoryTrim() {
+    if (idleTrimTimer) {
+      clearTimeout(idleTrimTimer);
+      idleTrimTimer = null;
+    }
+  }
+
+  async function trimMemory(opts = {}) {
+    if (shuttingDown) return { ok: false, skipped: true };
+    const clearCaches = Boolean(opts.clearCaches);
+    const keepCaptures = Math.max(0, Number(opts.keepCaptures || 0));
+    const releaseCaptureDevices = opts.releaseCaptureDevices !== false;
+    const helperRes = await winhelper.call('trim_memory', {
+      keepCaptures,
+      clearCaches,
+      clearFftCache: opts.clearFftCache !== false,
+      releaseCaptureDevices,
+      compactLoh: opts.compactLoh !== false,
+      trimWorkingSet: opts.trimWorkingSet !== false,
+    }, 8000).catch((e) => ({ ok: false, error: e?.message || String(e) }));
+    if (clearCaches) {
+      sentTemplateKeys = new Set();
+      sentSourceKeys = new Set();
+    }
+    const proRes = visionBackend.isProRunning()
+      ? await visionBackend.trimProMemory({
+        clearCaches,
+        unloadModels: Boolean(opts.unloadModels),
+        compactLoh: opts.compactLoh !== false,
+        trimWorkingSet: opts.trimWorkingSet !== false,
+      }).catch((e) => ({ ok: false, error: e?.message || String(e) }))
+      : { ok: true, skipped: true, running: false };
+    return { ok: true, winhelper: helperRes, visionpro: proRes };
+  }
+
+  function scheduleIdleMemoryTrim(delayMs = 2500) {
+    cancelIdleMemoryTrim();
+    if (shuttingDown) return;
+    idleTrimTimer = setTimeout(() => {
+      idleTrimTimer = null;
+      if (shuttingDown) return;
+      if (activeRunObjects().length > 0) return;
+      void trimMemory({ keepCaptures: 0, clearCaches: false, clearFftCache: true, releaseCaptureDevices: true });
+    }, Math.max(200, Number(delayMs) || 2500));
+    idleTrimTimer.unref?.();
+  }
 
   function syncTemplateCache() {
     const cur = winhelper.restartCount();
@@ -642,7 +751,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
             : await winhelper.call('capture_client', params, 30000);
           recordCaptureTiming(run, Date.now() - t0);
           if (res && res.title) run.stats.last_window_title = res.title;
-          if (res && res.captureId) run.lastCaptureId = res.captureId;
+          if (res && res.captureId) trackRunCapture(run, res.captureId);
           return res;
         } catch {
           return null;
@@ -664,10 +773,12 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         syncTemplateCache();
         const t0 = Date.now();
         let scanParams = params;
+        let ephemeralCsCapId = 0;
         if (cs && !params.captureId) {
           const cap = await this.captureClient(params.hwnd || 0, params.mode || 'auto');
           if (!cap || !cap.captureId) throw new Error('子会话截屏失败，无法执行画面检测');
           scanParams = { ...params, captureId: cap.captureId, hwnd: 0 };
+          if (params.ephemeral !== false) ephemeralCsCapId = cap.captureId;
         }
         const origChecks = Array.isArray(scanParams.checks) ? scanParams.checks : [];
         const strippedChecks = origChecks.map((c) => {
@@ -702,6 +813,10 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
             return res;
           }
           throw e;
+        } finally {
+          if (ephemeralCsCapId > 0) {
+            void winhelper.call('release_capture', { captureId: ephemeralCsCapId }, 2000).catch(() => {});
+          }
         }
       },
       async encodeCapture(captureId, region, maxWidth, format, quality) {
@@ -845,6 +960,9 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         if (meta && meta.moveDuration) params.moveDuration = meta.moveDuration;
         if (meta && meta.curve) params.curve = true;
         if (meta && meta.hoverSteps) params.hoverSteps = meta.hoverSteps;
+        if (meta && meta.fast) params.fast = true;
+        if (meta && meta.settleMs !== undefined && meta.settleMs >= 0) params.settleMs = meta.settleMs;
+        if (meta && meta.doubleGapMs > 0) params.doubleGapMs = meta.doubleGapMs;
         const res = cs ? await cs.click(x, y, params) : await winhelper.call('click', params);
         if (res && res.penetrated) {
           run.stats.occluded_penetrations = (run.stats.occluded_penetrations || 0) + 1;
@@ -929,6 +1047,9 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       async bgClick(hwnd, x, y, button, double, hold, opts = null) {
         const params = { hwnd, x, y, button, double, hold, activate: true };
         if (opts && opts.hoverSteps) params.hoverSteps = opts.hoverSteps;
+        if (opts && opts.fast) params.fast = true;
+        if (opts && opts.settleMs !== undefined && opts.settleMs >= 0) params.settleMs = opts.settleMs;
+        if (opts && opts.doubleGapMs > 0) params.doubleGapMs = opts.doubleGapMs;
         if (cs) return cs.bgClick(hwnd, x, y, button, double, hold, opts || {});
         return winhelper.call('bg_click', params);
       },
@@ -973,6 +1094,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         }
         const shot = await sess.captureScreenshot();
         const imp = await winhelper.call('import_capture', { data: shot.data }, 30000);
+        if (imp?.captureId) trackRunCapture(run, imp.captureId);
         recordCaptureTiming(run, Date.now() - t0);
         return {
           captureId: imp.captureId,
@@ -986,7 +1108,13 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       },
       async cdpScan(cfg, scanParams = {}) {
         const cap = await this.cdpCapture(cfg);
-        return this.scan({ ...scanParams, captureId: cap.captureId, hwnd: 0 });
+        try {
+          return await this.scan({ ...scanParams, captureId: cap.captureId, hwnd: 0 });
+        } finally {
+          if (cap?.captureId && scanParams.ephemeral !== false) {
+            void winhelper.call('release_capture', { captureId: cap.captureId }, 2000).catch(() => {});
+          }
+        }
       },
       async cdpClick(cfg, x, y, button, double, hold, opts = null) {
         const sess = await cdp.getSession(cfg.endpoint, cfg.target, run.cdpTarget || null);
@@ -1439,6 +1567,16 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         stop: (id) => (sidecarRef ? sidecarRef.stop(id) : Promise.resolve({ ok: false, error: 'Sidecar 管理器未启用' })),
         logs: (id, limit = 100) => (sidecarRef ? sidecarRef.logs(id, limit) : []),
       },
+      loadUiGraph(graphId = 'default', project = '') {
+        if (!uiGraphRef) return null;
+        return uiGraphRef.resolveGraph
+          ? uiGraphRef.resolveGraph(graphId || 'default', project || run.record.project || 'global')
+          : uiGraphRef.get(project || run.record.project || 'global', graphId || 'default');
+      },
+      recordUiGraphEdgeOutcome(project, graphId, edgeId, outcome) {
+        if (!uiGraphRef) return null;
+        return uiGraphRef.recordEdgeOutcome(project || run.record.project || 'global', graphId || 'default', edgeId, outcome);
+      },
       loadApCatalog() {
         const baseDir = storage.DATA_DIR || path.resolve(storage.FLOWS_DIR, '..');
         const customPath = configStore.getSettings?.()?.ap_products_catalog_path || '';
@@ -1485,6 +1623,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     }
 
     persistRunReport(run);
+    releaseRunCaptures(run);
     if (run.childHeartbeatTimer) {
       clearInterval(run.childHeartbeatTimer);
       run.childHeartbeatTimer = null;
@@ -1513,6 +1652,9 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     if (!shuttingDown && keepAwakeActive && !stillActive && !record.dry_run) {
       keepAwakeActive = false;
       void winhelper.call('set_keep_awake', { enabled: false }, 3000).catch(() => {});
+    }
+    if (!shuttingDown && !stillActive && !record.dry_run) {
+      scheduleIdleMemoryTrim();
     }
 
     if (notificationsRef && !record.dry_run) {
@@ -1732,6 +1874,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       waiters: [],
       statsTimer: null,
       lastCaptureId: 0,
+      recentCaptureIds: [],
       usedOverlay: false,
       mockCapture: replayImages ? createMockCaptureBackend(replayImages) : null,
     };
@@ -1751,6 +1894,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     run.runtime = runtime;
     runs.set(runId, run);
     activeRunId = runId;
+    cancelIdleMemoryTrim();
     if (!dryRun && !shuttingDown) {
       keepAwakeActive = true;
       void winhelper.call('set_keep_awake', { enabled: true }, 3000).catch(() => {});
@@ -1949,19 +2093,27 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       gridOverlay,
       gridStep,
     }, 30000);
-    if (!cap || !cap.png) return { ok: false, error: '截取窗口失败' };
+    if (!cap || !cap.png) {
+      if (cap?.captureId > 0) void winhelper.call('release_capture', { captureId: cap.captureId }, 2000).catch(() => {});
+      return { ok: false, error: '截取窗口失败' };
+    }
     let cleanB64 = '';
-    if (gridOverlay && ex.needCleanForOcr && cap.captureId > 0) {
-      const cleanEnc = await winhelper.call('encode', {
-        captureId: cap.captureId,
-        maxWidth: 1200,
-        format: 'jpeg',
-        quality: 80,
-        gridOverlay: false,
-      }, 10000).catch(() => null);
-      if (cleanEnc?.png) cleanB64 = cleanEnc.png;
+    try {
+      if (gridOverlay && ex.needCleanForOcr && cap.captureId > 0) {
+        const cleanEnc = await winhelper.call('encode', {
+          captureId: cap.captureId,
+          maxWidth: 1200,
+          format: 'jpeg',
+          quality: 80,
+          gridOverlay: false,
+        }, 10000).catch(() => null);
+        if (cleanEnc?.png) cleanB64 = cleanEnc.png;
+      }
+    } finally {
+      if (cap.captureId > 0) void winhelper.call('release_capture', { captureId: cap.captureId }, 2000).catch(() => {});
     }
     const saved = await storage.saveCaptureBase64(cap.png, '');
+    rememberCaptureOriginalSize(saved.name, cap.width, cap.height, cap.encodedWidth || cap.width, cap.encodedHeight || cap.height);
     const out = {
       ok: true,
       window: {
@@ -2143,6 +2295,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
                 if (cleanEnc?.png) cleanB64 = cleanEnc.png;
               }
               const saved = await storage.saveCaptureBase64(enc.png, '');
+              rememberCaptureOriginalSize(saved.name, cap.width, cap.height, enc.encodedWidth || cap.width, enc.encodedHeight || cap.height);
               const out = {
                 ok: true,
                 execution_mode: 'child_session',
@@ -2202,6 +2355,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         gridOverlay: useGrid,
         gridStep: effGridStep,
       }, 15000);
+      if (scr?.captureId > 0) void winhelper.call('release_capture', { captureId: scr.captureId }, 2000).catch(() => {});
       if (scr && scr.png) {
         const saved = await storage.saveCaptureBase64(scr.png, '');
         const out = {
@@ -2286,7 +2440,46 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     executionMode = 'local',
     allowScreen = false,
     imageBase64 = '',
+    captureName = '',
+    filePath = '',
   } = {}) {
+    const cleanFilePath = String(filePath || '').trim();
+    if (cleanFilePath) {
+      if (!fs.existsSync(cleanFilePath)) {
+        throw new Error(`指定的离线截图文件不存在: ${cleanFilePath}`);
+      }
+      const imp = await winhelper.call('import_capture', { filePath: cleanFilePath }, 15000);
+      if (!imp || !imp.captureId) throw new Error(`导入离线截图文件失败: ${cleanFilePath}`);
+      return {
+        mode: 'offline',
+        bridge: null,
+        win: { title: path.basename(cleanFilePath), hwnd: 0, client_x: 0, client_y: 0, client_width: imp.width, client_height: imp.height },
+        captureId: Number(imp.captureId),
+        width: Number(imp.width || 0),
+        height: Number(imp.height || 0),
+        source: 'file_path',
+      };
+    }
+    const cleanCapName = String(captureName || '').trim();
+    if (cleanCapName) {
+      const base = path.basename(cleanCapName);
+      const capDir = storage?.CAPTURES_DIR || '';
+      const capPath = capDir ? path.join(capDir, base) : '';
+      if (!capPath || !fs.existsSync(capPath)) {
+        throw new Error(`未找到已保存截图: ${base}（位于 data/captures/）`);
+      }
+      const imp = await winhelper.call('import_capture', { filePath: capPath }, 15000);
+      if (!imp || !imp.captureId) throw new Error(`导入截图帧失败: ${base}`);
+      return {
+        mode: 'offline',
+        bridge: null,
+        win: { title: base, hwnd: 0, client_x: 0, client_y: 0, client_width: imp.width, client_height: imp.height },
+        captureId: Number(imp.captureId),
+        width: Number(imp.width || 0),
+        height: Number(imp.height || 0),
+        source: 'capture_name',
+      };
+    }
     const rawImg = String(imageBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
     if (rawImg) {
       const imp = await winhelper.call('import_capture', { data: rawImg }, 15000);
@@ -2298,6 +2491,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         captureId: Number(imp.captureId),
         width: Number(imp.width || 0),
         height: Number(imp.height || 0),
+        source: 'image_base64',
       };
     }
     const mode = String(executionMode || 'local').trim().toLowerCase() === 'child_session' ? 'child_session' : 'local';
@@ -2523,22 +2717,33 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
               const rw = Math.max(1, Math.min(cw - rx, half * 2));
               const rh = Math.max(1, Math.min(ch - ry, half * 2));
               const localRegion = `${rx},${ry},${rw},${rh}`;
-              const [locDiff, globDiff] = await Promise.all([
-                winhelper.call('region_diff', { captureId1: beforeClickCapId, captureId2: afterCapId, region: localRegion }, 5000).catch(() => null),
-                winhelper.call('region_diff', { captureId1: beforeClickCapId, captureId2: afterCapId, region: '' }, 5000).catch(() => null),
-              ]);
-              const localMeanDiff = Math.round(Number(locDiff?.meanDiff || 0) * 100) / 100;
-              const globalMeanDiff = Math.round(Number(globDiff?.meanDiff || 0) * 100) / 100;
-              const changed = localMeanDiff >= 2.0 || globalMeanDiff >= 1.2;
-              clickEffect = {
-                local_mean_diff: localMeanDiff,
-                global_mean_diff: globalMeanDiff,
-                changed,
-                local_region: localRegion,
-                ...(changed ? {} : {
-                  hint: '点击前后局部与全屏画面均几乎无变化（可能坐标偏移、按钮被遮挡/禁用或需要更长 after_ms），建议传 grid_overlay=true 复核像素坐标',
-                }),
-              };
+              try {
+                const [locDiff, globDiff] = await Promise.all([
+                  winhelper.call('region_diff', { captureId: beforeClickCapId, otherCaptureId: afterCapId, region: localRegion }, 5000),
+                  winhelper.call('region_diff', { captureId: beforeClickCapId, otherCaptureId: afterCapId, region: '' }, 5000),
+                ]);
+                const localMeanDiff = Math.round(Number(locDiff?.meanDiff || 0) * 100) / 100;
+                const globalMeanDiff = Math.round(Number(globDiff?.meanDiff || 0) * 100) / 100;
+                const changed = localMeanDiff >= 2.0 || globalMeanDiff >= 1.2;
+                clickEffect = {
+                  ok: true,
+                  local_mean_diff: localMeanDiff,
+                  global_mean_diff: globalMeanDiff,
+                  changed,
+                  local_region: localRegion,
+                  ...(changed ? {} : {
+                    hint: '点击前后局部与全屏画面均几乎无变化（可能坐标偏移、按钮被遮挡/禁用或需要更长 after_ms），建议传 grid_overlay=true 复核像素坐标',
+                  }),
+                };
+              } catch (diffErr) {
+                clickEffect = {
+                  ok: false,
+                  changed: null,
+                  error: diffErr?.message || String(diffErr),
+                  local_region: localRegion,
+                  hint: 'click_effect 差分计算失败（已显式暴露错误，不再静默归零）',
+                };
+              }
             }
           } finally {
             if (beforeClickCapId > 0) void winhelper.call('release_capture', { captureId: beforeClickCapId }, 2000).catch(() => {});
@@ -2593,19 +2798,54 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         executionMode: mode,
         allowScreen: Boolean(opts.allow_screen),
         imageBase64: opts.image_base64 || opts.image || '',
+        captureName: opts.capture_name || opts.captureName || '',
+        filePath: opts.file_path || opts.filePath || '',
       });
     } catch (e) {
       return { ok: false, execution_mode: mode, error: e.message || String(e) };
     }
 
     try {
+      const capNameBase = path.basename(String(opts.capture_name || opts.captureName || ''));
+      const rememberedOrig = capNameBase ? (captureOriginalSizes.get(capNameBase) || null) : null;
+      const explicitRefW = Number(opts.reference_width || opts.referenceWidth || 0);
+      const explicitRefH = Number(opts.reference_height || opts.referenceHeight || 0);
+      let refW = explicitRefW > 0 ? explicitRefW : capInfo.width;
+      let refH = explicitRefH > 0 ? explicitRefH : capInfo.height;
+      let coordAutoScaled = false;
+
+      // If inspecting a downscaled cap_*.jpg without explicit reference_width/height, and the caller passed
+      // coordinates exceeding the downscaled image bounds but within the original window client bounds,
+      // auto-adopt the original window resolution instead of silently clamping x/y to image edges!
+      if (!(explicitRefW > 0 && explicitRefH > 0) && rememberedOrig
+        && (rememberedOrig.width > capInfo.width || rememberedOrig.height > capInfo.height)) {
+        const ptExceeds = hasPoint && (Number(opts.x) >= capInfo.width || Number(opts.y) >= capInfo.height);
+        const regExceeds = Boolean(reg) && (reg.x + reg.w > capInfo.width + 2 || reg.y + reg.h > capInfo.height + 2);
+        const withinOrig = (!hasPoint || (Number(opts.x) <= rememberedOrig.width && Number(opts.y) <= rememberedOrig.height))
+          && (!reg || (reg.x < rememberedOrig.width && reg.y < rememberedOrig.height));
+        if ((ptExceeds || regExceeds) && withinOrig) {
+          refW = rememberedOrig.width;
+          refH = rememberedOrig.height;
+          coordAutoScaled = true;
+        }
+      }
+
+      const sc = computeCoordScale(
+        { refW, refH, fit: opts.coord_fit || opts.coordFit || 'stretch' },
+        { width: capInfo.width, height: capInfo.height },
+      );
+      const physRegStr = reg ? (sc?.active ? toPhysicalRegion(reg.str, sc) : reg.str) : '';
+      const physReg = physRegStr ? parseExploreRegion(physRegStr) : null;
+
       const readPt = async (px, py) => {
-        const cx = Math.max(0, Math.min(Math.round(px), Math.max(0, capInfo.width - 1)));
-        const cy = Math.max(0, Math.min(Math.round(py), Math.max(0, capInfo.height - 1)));
+        const mapped = sc?.active ? toPhysicalPoint(px, py, sc) : { x: Number(px), y: Number(py) };
+        const cx = Math.max(0, Math.min(Math.round(mapped.x), Math.max(0, capInfo.width - 1)));
+        const cy = Math.max(0, Math.min(Math.round(mapped.y), Math.max(0, capInfo.height - 1)));
         const pr = await winhelper.call('read_pixel', { captureId: capInfo.captureId, x: cx, y: cy }, 5000);
+        const logPt = sc?.active ? toLogicalPoint(cx, cy, sc) : { x: cx, y: cy };
         return {
-          x: cx,
-          y: cy,
+          x: Math.round(logPt.x),
+          y: Math.round(logPt.y),
           r: pr.r,
           g: pr.g,
           b: pr.b,
@@ -2637,21 +2877,21 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           captureId: capInfo.captureId,
           color,
           tolerance,
-          region: reg ? reg.str : '',
+          region: physReg ? physReg.str : '',
           minRatio: 0,
           minCount: 1,
         }, 8000).catch(() => null);
       }
 
       let ocrResult = null;
-      if (includeOcr && (reg || String(opts.ocr_profile || opts.ocrProfile || '').trim())) {
+      if (includeOcr && (physReg || String(opts.ocr_profile || opts.ocrProfile || '').trim())) {
         const reqProfile = String(opts.ocr_profile || opts.ocrProfile || 'auto').trim();
         const vlmPrompt = String(opts.vlm_prompt || opts.vlmPrompt || '').trim();
         const strictProfile = Boolean(opts.strict_profile || opts.strictProfile);
         const cropRes = await winhelper.call('save_ocr_crop', {
           captureId: capInfo.captureId,
-          region: reg ? reg.str : '',
-          scale: reg ? Number(opts.scale || 2) : 1,
+          region: physReg ? physReg.str : '',
+          scale: physReg ? Number(opts.scale || 2) : 1,
         }, 15000).catch(() => null);
         if (cropRes && cropRes.path) {
           const ocr = await ocrFile(cropRes.path, {
@@ -2670,9 +2910,11 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
             strictProfile,
           }).catch((e) => ({ ok: false, error: e?.message || String(e) }));
           if (ocr && ocr.ok) {
+            const rawLines = (ocr.lines || []).slice(0, 50);
+            const scaledLines = sc?.active ? toLogicalOcrLines(rawLines, sc) : rawLines;
             ocrResult = {
-              text: (ocr.lines || []).map((l) => l.text).join('\n'),
-              lines: (ocr.lines || []).slice(0, 50),
+              text: scaledLines.map((l) => l.text).join('\n'),
+              lines: scaledLines,
               backend: ocr.backend || '',
               requested_profile: ocr.requested_profile || reqProfile,
               actual_profile: ocr.actual_profile || ocr.backend || '',
@@ -2690,6 +2932,12 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         }
       }
 
+      const colorCenter = colorRatioRes && sc?.active
+        ? toLogicalPoint(Number(colorRatioRes.centerX || 0), Number(colorRatioRes.centerY || 0), sc)
+        : (colorRatioRes ? { x: Number(colorRatioRes.centerX || 0), y: Number(colorRatioRes.centerY || 0) } : null);
+      const downscaledUnscaled = Boolean(rememberedOrig && !sc?.active
+        && (rememberedOrig.width > capInfo.width || rememberedOrig.height > capInfo.height));
+
       return {
         ok: true,
         execution_mode: mode,
@@ -2699,8 +2947,15 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           client_width: capInfo.width,
           client_height: capInfo.height,
         },
-        reference_width: capInfo.width,
-        reference_height: capInfo.height,
+        image_size: { width: capInfo.width, height: capInfo.height },
+        reference_width: refW,
+        reference_height: refH,
+        scaled: Boolean(sc?.active),
+        ...(coordAutoScaled ? { coord_auto_scaled: true } : {}),
+        ...(downscaledUnscaled ? {
+          original_size: { width: rememberedOrig.width, height: rememberedOrig.height },
+          coord_hint: `该已保存截图已从 ${rememberedOrig.width}x${rememberedOrig.height} 缩放为 ${capInfo.width}x${capInfo.height}；若传入原窗口基准坐标，请同时传 reference_width=${rememberedOrig.width}, reference_height=${rememberedOrig.height}`,
+        } : {}),
         region: reg ? reg.str : '',
         pixel_samples: pixelSamples,
         ...(colorRatioRes ? {
@@ -2709,13 +2964,551 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
             tolerance,
             ratio: Number(colorRatioRes.ratio || 0),
             count: Number(colorRatioRes.count || 0),
-            center_x: Number(colorRatioRes.centerX || 0),
-            center_y: Number(colorRatioRes.centerY || 0),
+            center_x: Math.round(colorCenter.x),
+            center_y: Math.round(colorCenter.y),
           },
         } : {}),
         ...(ocrResult ? { ocr: ocrResult } : {}),
       };
     } finally {
+      if (capInfo?.captureId > 0) {
+        void winhelper.call('release_capture', { captureId: capInfo.captureId }, 3000).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * GAP-125: Offline batch `meo.scan` & declarative grid-matrix evaluator on a saved capture, local image,
+   * UI graph reference, or live window frame. Reuses the exact native `winhelper.scan` + `buildScanChecks` +
+   * `createGridBoard.cellSubRegion` kernels so offline calibration matches runtime `meo.scan` bit-for-bit.
+   */
+  async function evaluateScanOnCapture(opts = {}) {
+    const mode = String(opts.execution_mode || opts.executionMode || 'local').trim().toLowerCase() === 'child_session'
+      ? 'child_session'
+      : 'local';
+    const rawChecks = Array.isArray(opts.checks) ? opts.checks : [];
+    const gridCfg = (opts.grid && typeof opts.grid === 'object') ? opts.grid : null;
+    if (rawChecks.length === 0 && !gridCfg) {
+      return { ok: false, error: '至少需要提供 checks 数组或 grid 网格矩阵配置之一' };
+    }
+
+    let capInfo;
+    try {
+      capInfo = await acquireExploreCapture({
+        windowTitle: String(opts.window_title || opts.windowTitle || '').trim(),
+        className: opts.class_name || opts.className || '',
+        processName: opts.process_name || opts.processName || '',
+        hwnd: opts.hwnd || 0,
+        exactTitle: Boolean(opts.exact_title || opts.exactTitle),
+        allowIdeWindows: Boolean(opts.allow_ide_windows || opts.allowIdeWindows),
+        executionMode: mode,
+        allowScreen: Boolean(opts.allow_screen),
+        imageBase64: opts.image_base64 || opts.image || '',
+        captureName: opts.capture_name || opts.captureName || '',
+        filePath: opts.file_path || opts.filePath || '',
+      });
+    } catch (e) {
+      return { ok: false, execution_mode: mode, error: e.message || String(e) };
+    }
+
+    try {
+      const refW = Number(opts.reference_width || opts.referenceWidth || 0) || capInfo.width;
+      const refH = Number(opts.reference_height || opts.referenceHeight || 0) || capInfo.height;
+      const sc = computeCoordScale(
+        { refW, refH, fit: opts.coord_fit || 'stretch' },
+        { width: capInfo.width, height: capInfo.height },
+      );
+
+      const allChecks = [...rawChecks];
+      let gridMeta = null;
+      const gridCellCheckIds = new Set();
+
+      if (gridCfg) {
+        const preds = (gridCfg.predicates && typeof gridCfg.predicates === 'object')
+          ? Object.entries(gridCfg.predicates)
+          : [];
+        if (preds.length === 0) {
+          return { ok: false, error: 'grid.predicates 不能为空（请至少声明一个网格采样谓词，如 intact / target）' };
+        }
+        const board = createGridBoard(null, gridCfg);
+        const defaultSz = Math.max(6, Math.round(Number(gridCfg.cellSampleSize ?? gridCfg.sampleSize ?? 28)));
+        const GEOM_KEYS = new Set(['subRect', 'anchorX', 'anchorY', 'sampleSize', 'offsetX', 'offsetY', 'dx', 'dy', 'w', 'h', 'width', 'height']);
+        const cellList = Array.isArray(gridCfg.cells)
+          ? gridCfg.cells
+          : (() => {
+            const arr = [];
+            for (let r = 0; r < board.rows; r += 1) {
+              for (let c = 0; c < board.cols; c += 1) arr.push([r, c]);
+            }
+            return arr;
+          })();
+
+        for (const [r, c] of cellList) {
+          for (const [tag, spec] of preds) {
+            const id = `__grid_${tag}_${r}_${c}`;
+            const reg = board.cellSubRegion(r, c, spec, defaultSz);
+            const cleanSpec = {};
+            for (const [k, v] of Object.entries(spec || {})) {
+              if (!GEOM_KEYS.has(k)) cleanSpec[k] = v;
+            }
+            allChecks.push({
+              id,
+              kind: spec?.kind || 'hsv_ratio',
+              region: reg,
+              minRatio: Number(spec?.minRatio ?? spec?.threshold ?? 0.12),
+              ...cleanSpec,
+            });
+            gridCellCheckIds.add(id);
+          }
+        }
+        gridMeta = { rows: board.rows, cols: board.cols, preds, cellList };
+      }
+
+      const evalCtx = {
+        window: { client_width: capInfo.width, client_height: capInfo.height },
+        getCoordScale: () => sc,
+        asset: async (name) => (typeof storage?.getAsset === 'function' ? storage.getAsset(name) : null),
+      };
+      const { nativeChecks } = await buildScanChecks(evalCtx, allChecks);
+      if (nativeChecks.length === 0) {
+        return { ok: false, error: '没有可执行的原生视觉规则（请检查 checks/grid 的 kind 与参数）' };
+      }
+
+      const t0 = Date.now();
+      const rawRes = await winhelper.call('scan', {
+        captureId: capInfo.captureId,
+        checks: nativeChecks,
+      }, 20000);
+      const evalMs = Date.now() - t0;
+      const scaledResults = scaleScanResults(rawRes?.results || {}, sc);
+
+      let gridSummary = null;
+      if (gridMeta) {
+        gridSummary = {};
+        const topK = Math.max(1, Math.min(20, Math.round(Number(opts.top_k ?? 5))));
+        for (const [tag, spec] of gridMeta.preds) {
+          const minR = Number(spec?.minRatio ?? spec?.threshold ?? 0.12);
+          const matrix = Array.from({ length: gridMeta.rows }, () => Array(gridMeta.cols).fill(null));
+          const entries = [];
+          let matchedCount = 0;
+          let sum = 0;
+          for (const [r, c] of gridMeta.cellList) {
+            const item = scaledResults[`__grid_${tag}_${r}_${c}`] || {};
+            const hasNum = item.ratio !== undefined && item.ratio !== null && Number.isFinite(Number(item.ratio));
+            const ratio = hasNum ? Math.round(Number(item.ratio) * 10000) / 10000 : (item.matched ? 1 : 0);
+            const matched = hasNum ? ratio >= minR : Boolean(item.matched ?? item.found);
+            if (matched) matchedCount += 1;
+            matrix[r][c] = Math.round(ratio * 1000) / 1000;
+            sum += ratio;
+            entries.push({ r, c, ratio, matched });
+          }
+          const sorted = [...entries].sort((a, b) => b.ratio - a.ratio);
+          const asc = [...sorted].reverse();
+          const mid = Math.floor(asc.length / 2);
+          const p50 = asc.length === 0 ? 0 : (asc.length % 2 === 1 ? asc[mid].ratio : Math.round(((asc[mid - 1].ratio + asc[mid].ratio) / 2) * 10000) / 10000);
+          gridSummary[tag] = {
+            rows: gridMeta.rows,
+            cols: gridMeta.cols,
+            total_cells: entries.length,
+            matched_count: matchedCount,
+            threshold: minR,
+            min: asc.length ? asc[0].ratio : 0,
+            max: sorted.length ? sorted[0].ratio : 0,
+            p50,
+            mean: entries.length ? Math.round((sum / entries.length) * 10000) / 10000 : 0,
+            top: sorted.slice(0, topK),
+            bottom: asc.slice(0, topK),
+            matrix,
+          };
+        }
+      }
+
+      const includeCellResults = Boolean(opts.include_cell_results);
+      const outResults = {};
+      for (const [k, v] of Object.entries(scaledResults)) {
+        if (!includeCellResults && gridCellCheckIds.has(k)) continue;
+        outResults[k] = v;
+      }
+
+      return {
+        ok: true,
+        source: capInfo.source || mode,
+        image_size: { width: capInfo.width, height: capInfo.height },
+        reference_size: { width: refW, height: refH },
+        scaled: Boolean(sc?.active),
+        checks_evaluated: nativeChecks.length,
+        eval_ms: evalMs,
+        ...(Object.keys(outResults).length > 0 ? { results: outResults } : {}),
+        ...(gridSummary ? { grid_summary: gridSummary } : {}),
+      };
+    } finally {
+      if (capInfo?.captureId > 0) {
+        void winhelper.call('release_capture', { captureId: capInfo.captureId }, 3000).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * P1 Offline Batch Vision & OCR Regression Lab:
+   * Evaluates native template/HSV/color/grid checks and/or OCR ROIs across up to 16 offline
+   * positive & negative screenshots in a single call, reporting pass_rate, FP/FN counts & timings.
+   */
+  async function testVisionOffline(opts = {}) {
+    const rawSamples = Array.isArray(opts.samples) ? opts.samples : [];
+    if (rawSamples.length === 0) {
+      return { ok: false, error: 'samples 不能为空，请提供至少 1 张离线截屏/图片样本（支持正负样本混测）' };
+    }
+    if (rawSamples.length > 16) {
+      return { ok: false, error: `单次离线批测最多 16 张样本，当前 ${rawSamples.length} 张` };
+    }
+    const checks = Array.isArray(opts.checks) ? opts.checks : [];
+    const grid = (opts.grid && typeof opts.grid === 'object') ? opts.grid : null;
+    const ocrRegions = Array.isArray(opts.ocr_regions) ? opts.ocr_regions : [];
+    if (checks.length === 0 && !grid && ocrRegions.length === 0) {
+      return { ok: false, error: '至少需要提供 checks、grid 或 ocr_regions 中的一种评测规则' };
+    }
+
+    const cfgSettings = configStore.getSettings?.() || {};
+    const sampleResults = [];
+    let passedSamples = 0;
+    let failedSamples = 0;
+    let falsePositives = 0;
+    let falseNegatives = 0;
+    let totalMs = 0;
+
+    for (let i = 0; i < rawSamples.length; i += 1) {
+      const s = rawSamples[i] || {};
+      const label = String(s.label || s.capture_name || (s.file_path ? path.basename(s.file_path) : `sample_${i + 1}`));
+      if (!s.capture_name && !s.file_path && !s.image_base64) {
+        sampleResults.push({ index: i, label, ok: false, error: '样本缺少 capture_name / file_path / image_base64' });
+        failedSamples += 1;
+        continue;
+      }
+
+      const t0 = Date.now();
+      let scanRes = null;
+      if (checks.length > 0 || grid) {
+        scanRes = await evaluateScanOnCapture({
+          capture_name: s.capture_name || '',
+          file_path: s.file_path || '',
+          image_base64: s.image_base64 || '',
+          reference_width: s.reference_width || opts.reference_width || 0,
+          reference_height: s.reference_height || opts.reference_height || 0,
+          coord_fit: opts.coord_fit || 'stretch',
+          checks,
+          grid,
+          top_k: opts.top_k,
+        });
+      }
+
+      const ocrOut = [];
+      let ocrAllMatched = true;
+      if (ocrRegions.length > 0) {
+        let capInfo = null;
+        try {
+          capInfo = await acquireExploreCapture({
+            captureName: s.capture_name || '',
+            filePath: s.file_path || '',
+            imageBase64: s.image_base64 || '',
+          });
+          const refW = Number(s.reference_width || opts.reference_width || 0) || capInfo.width;
+          const refH = Number(s.reference_height || opts.reference_height || 0) || capInfo.height;
+          const sc = computeCoordScale({ refW, refH, fit: opts.coord_fit || 'stretch' }, { width: capInfo.width, height: capInfo.height });
+
+          for (let rIdx = 0; rIdx < ocrRegions.length; rIdx += 1) {
+            const rSpec = ocrRegions[rIdx] || {};
+            const rid = String(rSpec.id || `ocr_${rIdx + 1}`);
+            const parsedReg = parseExploreRegion(rSpec.region);
+            let physReg = '';
+            if (parsedReg) {
+              const rx = sc?.active ? Math.round(parsedReg.x * sc.sx + (sc.ox || 0)) : parsedReg.x;
+              const ry = sc?.active ? Math.round(parsedReg.y * sc.sy + (sc.oy || 0)) : parsedReg.y;
+              const rw = sc?.active ? Math.max(1, Math.round(parsedReg.w * sc.sx)) : parsedReg.w;
+              const rh = sc?.active ? Math.max(1, Math.round(parsedReg.h * sc.sy)) : parsedReg.h;
+              physReg = `${rx},${ry},${rw},${rh}`;
+            }
+            const cropRes = await winhelper.call('save_ocr_crop', {
+              captureId: capInfo.captureId,
+              region: physReg,
+              scale: Number(rSpec.scale || (physReg ? 2 : 1)),
+            }, 15000).catch(() => null);
+
+            if (!cropRes?.path) {
+              ocrAllMatched = false;
+              ocrOut.push({ id: rid, ok: false, matched: false, error: 'OCR 区域裁剪失败' });
+              continue;
+            }
+            const ocr = await ocrFile(cropRes.path, {
+              offsetX: cropRes.offsetX,
+              offsetY: cropRes.offsetY,
+              scale: cropRes.scale,
+              pad: cropRes.pad,
+              keepFile: false,
+              backend: cfgSettings.ocr_backend || 'auto',
+              modelDir: cfgSettings.ocr_model_dir || '',
+              accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
+              visionProPath: cfgSettings.vision_pro_path || '',
+              vlm: cfgSettings.ocr_vlm || null,
+              profile: String(rSpec.profile || 'auto'),
+            }).catch((e) => ({ ok: false, error: e?.message || String(e) }));
+
+            const textJoined = ocr?.ok ? (ocr.lines || []).map((l) => l.text).join(' ').trim() : '';
+            let matched = Boolean(ocr?.ok && textJoined.length > 0);
+            if (matched && rSpec.expect_contains) {
+              matched = textJoined.toLowerCase().includes(String(rSpec.expect_contains).toLowerCase());
+            }
+            if (matched && rSpec.expect_regex) {
+              try {
+                matched = new RegExp(String(rSpec.expect_regex), 'i').test(textJoined);
+              } catch {
+                matched = false;
+              }
+            }
+            if (!matched) ocrAllMatched = false;
+            ocrOut.push({
+              id: rid,
+              ok: Boolean(ocr?.ok),
+              matched,
+              text: textJoined,
+              lines: (ocr?.lines || []).slice(0, 15).map((l) => ({ text: l.text, score: l.score })),
+              ...(ocr?.error ? { error: ocr.error } : {}),
+            });
+          }
+        } catch (e) {
+          ocrAllMatched = false;
+          ocrOut.push({ id: 'capture', ok: false, matched: false, error: e.message || String(e) });
+        } finally {
+          if (capInfo?.captureId > 0) {
+            void winhelper.call('release_capture', { captureId: capInfo.captureId }, 3000).catch(() => {});
+          }
+        }
+      }
+
+      const elapsedMs = Date.now() - t0;
+      totalMs += elapsedMs;
+
+      const scanMatchedList = scanRes?.ok && scanRes.results
+        ? Object.values(scanRes.results).map((v) => Boolean(v?.matched ?? v?.found))
+        : [];
+      const scanAllMatched = scanRes ? (Boolean(scanRes.ok) && (scanMatchedList.length === 0 || scanMatchedList.every(Boolean))) : true;
+      const overallMatched = scanAllMatched && ocrAllMatched;
+
+      let passed = Boolean((!scanRes || scanRes.ok) && overallMatched);
+      if (s.expected_match === true || s.expected_match === false) {
+        passed = overallMatched === s.expected_match;
+        if (s.expected_match === false && overallMatched === true) falsePositives += 1;
+        if (s.expected_match === true && overallMatched === false) falseNegatives += 1;
+      }
+      if (passed) passedSamples += 1;
+      else failedSamples += 1;
+
+      sampleResults.push({
+        index: i,
+        label,
+        ok: !scanRes || Boolean(scanRes.ok),
+        matched: overallMatched,
+        ...(s.expected_match !== undefined ? { expected_match: Boolean(s.expected_match) } : {}),
+        passed,
+        elapsed_ms: elapsedMs,
+        ...(scanRes ? { scan: scanRes.results || scanRes.grid_summary || null, image_size: scanRes.image_size, ...(scanRes.error ? { scan_error: scanRes.error } : {}) } : {}),
+        ...(ocrRegions.length > 0 ? { ocr: ocrOut } : {}),
+      });
+    }
+
+    return {
+      ok: true,
+      summary: {
+        total_samples: rawSamples.length,
+        passed_samples: passedSamples,
+        failed_samples: failedSamples,
+        false_positives: falsePositives,
+        false_negatives: falseNegatives,
+        pass_rate: rawSamples.length ? Math.round((passedSamples / rawSamples.length) * 1000) / 10 : 0,
+        avg_ms: rawSamples.length ? Math.round(totalMs / rawSamples.length) : 0,
+      },
+      samples: sampleResults,
+    };
+  }
+
+  /**
+   * P1 Read-Only Offline Script Snippet Sandbox:
+   * Runs a short MeoScript snippet inside sandbox.js's isolated vm.Context with dryRun=true
+   * and an optional static offline capture bound to meo.ocr / meo.scan / meo.findImage / meo.getColor.
+   * Zero real desktop input, zero filesystem writes, zero child_process execution, strict timeout.
+   */
+  async function evalFlowSnippet(opts = {}) {
+    const code = String(opts.script || '').trim();
+    if (!code) return { ok: false, error: '缺少 script 脚本代码片段' };
+    const timeoutMs = Math.max(500, Math.min(15000, Math.trunc(Number(opts.timeout_ms || 8000))));
+    const cfgSettings = configStore.getSettings?.() || {};
+
+    let flow = null;
+    if (opts.flow_id && storage?.loadFlow) {
+      try { flow = await storage.loadFlow(opts.flow_id); } catch { flow = null; }
+    }
+
+    let capInfo = null;
+    const hasStaticImage = Boolean(opts.capture_name || opts.file_path || opts.image_base64);
+    if (hasStaticImage) {
+      try {
+        capInfo = await acquireExploreCapture({
+          captureName: opts.capture_name || '',
+          filePath: opts.file_path || '',
+          imageBase64: opts.image_base64 || '',
+        });
+      } catch (e) {
+        return { ok: false, error: `加载离线截图失败：${e.message || e}` };
+      }
+    }
+
+    const logs = [];
+    const vars = {};
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; }, timeoutMs);
+    if (timer.unref) timer.unref();
+
+    const refW = Number(opts.reference_width || flow?.reference_width || capInfo?.width || 1920);
+    const refH = Number(opts.reference_height || flow?.reference_height || capInfo?.height || 1080);
+    const sc = capInfo
+      ? computeCoordScale({ refW, refH, fit: opts.coord_fit || 'stretch' }, { width: capInfo.width, height: capInfo.height })
+      : null;
+
+    const staticCapObj = capInfo ? {
+      captureId: capInfo.captureId,
+      width: capInfo.width,
+      height: capInfo.height,
+      client_width: capInfo.width,
+      client_height: capInfo.height,
+    } : null;
+
+    const denyActuator = () => {
+      throw new Error('[只读沙盒] eval_flow_snippet 仅允许只读视觉、OCR 与逻辑计算，禁止实机键鼠操控或外部命令');
+    };
+
+    const readonlyHost = {
+      scan: async (params = {}) => {
+        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图（请传 capture_name / file_path / ui_graph_ref）');
+        return winhelper.call('scan', { captureId: capInfo.captureId, checks: params.checks || [] }, timeoutMs);
+      },
+      checkPixels: async (captureId, points, mode) => {
+        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
+        return winhelper.call('check_pixels', { captureId: captureId || capInfo.captureId, points, mode }, timeoutMs);
+      },
+      getColor: async (captureId, x, y) => {
+        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
+        return winhelper.call('get_color', { captureId: captureId || capInfo.captureId, x, y }, timeoutMs);
+      },
+      colorRatio: async (captureId, optsIn = {}) => {
+        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
+        return winhelper.call('color_ratio', { captureId: captureId || capInfo.captureId, ...optsIn }, timeoutMs);
+      },
+      hsvColorRatio: async (captureId, optsIn = {}) => {
+        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
+        return winhelper.call('hsv_ratio', { captureId: captureId || capInfo.captureId, ...optsIn }, timeoutMs);
+      },
+      matchTemplate: async (captureId, asset, threshold, region, extra = {}) => {
+        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
+        const assetPath = typeof asset === 'string' ? asset : (asset?.path || '');
+        if (!assetPath) return { found: false, score: 0, error: '素材不存在' };
+        return winhelper.call('match_template', {
+          captureId: captureId || capInfo.captureId,
+          templatePath: assetPath,
+          threshold: Number(threshold ?? 0.8),
+          region: region || '',
+          ...extra,
+        }, timeoutMs);
+      },
+      ocr: async (captureId, region = '', lang = '', extra = {}) => {
+        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
+        const cropRes = await winhelper.call('save_ocr_crop', {
+          captureId: captureId || capInfo.captureId,
+          region: region || '',
+          scale: Number(extra?.scale || (region ? 2 : 1)),
+        }, timeoutMs);
+        if (!cropRes?.path) return { ok: false, text: '', lines: [] };
+        const ocr = await ocrFile(cropRes.path, {
+          offsetX: cropRes.offsetX,
+          offsetY: cropRes.offsetY,
+          scale: cropRes.scale,
+          pad: cropRes.pad,
+          keepFile: false,
+          backend: cfgSettings.ocr_backend || 'auto',
+          modelDir: cfgSettings.ocr_model_dir || '',
+          accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
+          visionProPath: cfgSettings.vision_pro_path || '',
+          vlm: cfgSettings.ocr_vlm || null,
+          profile: String(extra?.profile || 'auto'),
+        });
+        return {
+          ok: Boolean(ocr?.ok),
+          text: (ocr?.lines || []).map((l) => l.text).join('\n'),
+          lines: ocr?.lines || [],
+        };
+      },
+      runProgram: denyActuator,
+      exec: denyActuator,
+      focusWindow: denyActuator,
+      key: denyActuator,
+      click: denyActuator,
+    };
+
+    const readonlyCtx = {
+      dryRun: true,
+      executionMode: 'local',
+      isChildSession: false,
+      flow: flow || { id: 'snippet', project: opts.project || 'global', settings: {} },
+      settings: cfgSettings,
+      opts: flow ? effectiveOptions(flow) : {},
+      params: flow ? effectiveParams(flow) : {},
+      vars,
+      window: staticCapObj ? { title: 'offline-capture', hwnd: 0, client_width: capInfo.width, client_height: capInfo.height } : null,
+      runtime: { runId: 'eval_snippet' },
+      host: readonlyHost,
+      checkStop: () => { if (timedOut) throw new StopRun(`沙盒执行超时 (${timeoutMs}ms)`); },
+      gate: async () => { if (timedOut) throw new StopRun(`沙盒执行超时 (${timeoutMs}ms)`); },
+      getVar: (k, def = null) => (Object.prototype.hasOwnProperty.call(vars, k) ? vars[k] : def),
+      setVar: (k, v) => { vars[k] = v; },
+      log: (msg, level = 'info') => {
+        if (logs.length < 100) logs.push({ level: String(level || 'info'), message: String(msg ?? '').slice(0, 600) });
+      },
+      capture: async () => staticCapObj,
+      resolveWindow: async () => readonlyCtx.window,
+      getCoordScale: () => sc,
+      effectiveInputMode: () => 'foreground',
+      isBgFallbackEnabled: () => false,
+      asset: async (name) => (typeof storage?.getAsset === 'function' ? storage.getAsset(name) : null),
+      evalScope: (extra = {}) => ({ vars, opt: readonlyCtx.opts, param: readonlyCtx.params, ...extra }),
+      dispatchClick: denyActuator,
+      dispatchKey: denyActuator,
+      dispatchCombo: denyActuator,
+      dispatchText: denyActuator,
+      dispatchScroll: denyActuator,
+      dispatchMouseButton: denyActuator,
+    };
+
+    const t0 = Date.now();
+    try {
+      const out = await runScriptBody(readonlyCtx, code, {
+        inputs: (opts.inputs && typeof opts.inputs === 'object') ? opts.inputs : {},
+      });
+      return {
+        ok: true,
+        result: safeValue(out?.outputs?.result ?? null),
+        data: safeValue(out?.outputs?.data ?? null),
+        vars: safeValue(vars),
+        logs,
+        elapsed_ms: Date.now() - t0,
+        ...(capInfo ? { image_size: { width: capInfo.width, height: capInfo.height } } : {}),
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: e?.message || String(e),
+        logs,
+        elapsed_ms: Date.now() - t0,
+      };
+    } finally {
+      clearTimeout(timer);
       if (capInfo?.captureId > 0) {
         void winhelper.call('release_capture', { captureId: capInfo.captureId }, 3000).catch(() => {});
       }
@@ -2745,6 +3538,8 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         executionMode: mode,
         allowScreen: Boolean(opts.allow_screen),
         imageBase64: opts.image_base64 || opts.image || '',
+        captureName: opts.capture_name || opts.captureName || '',
+        filePath: opts.file_path || opts.filePath || '',
       });
     } catch (e) {
       return { ok: false, execution_mode: mode, error: e.message || String(e) };
@@ -2762,7 +3557,10 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         format: 'png',
       }, 10000);
       if (!cropped || !cropped.image) return { ok: false, error: '裁剪素材失败' };
-      const saved = await storage.saveAssetBase64(assetName, cropped.image);
+      const saved = await storage.saveAssetBase64(assetName, cropped.image, {
+        project: String(opts.project || '').trim(),
+        note: String(opts.note || '').trim(),
+      });
       broadcast({ type: 'assets_updated', name: saved.name });
       return {
         ok: true,
@@ -3505,6 +4303,8 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     const vision = {
       mode: cfgSettings.vision_backend || 'auto',
       pro_available: proAvail,
+      pro_running: Boolean(visSt?.tier1?.running),
+      pro_idle_released: Boolean(visSt?.tier1?.idle_released),
       effective_backend: visSt?.effective_backend || (proAvail ? 'pro' : 'builtin'),
       match_backend: (cfgSettings.vision_backend !== 'builtin' && proAvail) ? 'pro' : 'builtin',
       onnx_directml_compiled: Boolean(proInfo?.onnx_directml_compiled),
@@ -3567,6 +4367,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
   async function shutdown() {
     shuttingDown = true;
     keepAwakeActive = false;
+    cancelIdleMemoryTrim();
     try { offHotkey?.(); } catch { /* ignore */ }
     if (flushTimer) {
       clearTimeout(flushTimer);
@@ -3592,6 +4393,168 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     return new Promise((resolve) => {
       run.waiters.push(() => resolve(publicRun(run.record)));
     });
+  }
+
+  async function validateUiGraph({ project = 'global', graphId = 'default', runOfflineEval = true } = {}) {
+    if (!uiGraphRef) throw new Error('UI 路由图存储未启用');
+    const graph = uiGraphRef.resolveGraph ? uiGraphRef.resolveGraph(graphId, project) : uiGraphRef.get(project, graphId);
+    if (!graph) throw new Error(`未找到界面路由图: ${project}/${graphId}`);
+    const { evaluateGraphOffline } = require('../engine/ui-graph-runtime');
+    const cfgSettings = configStore.getSettings?.() || {};
+    const ocrCaptureFn = async (captureId, region = '', ocrOpts = {}) => {
+      const ocrBackend = String(cfgSettings.ocr_backend || 'auto').toLowerCase();
+      const proPath = cfgSettings.vision_pro_path || '';
+      if (ocrBackend !== 'winrt' && visionBackend.isProAvailable(proPath)) {
+        try {
+          const shm = await winhelper.call('export_capture_shm', { captureId, region: region || '', slot: 'uigraph_ocr' }, 8000);
+          if (shm?.ok && shm.shmName) {
+            const res = await ocrShm(shm.shmName, {
+              backend: ocrBackend,
+              modelDir: cfgSettings.ocr_model_dir || '',
+              accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
+              visionProPath: proPath,
+              scale: ocrOpts.scale || 2,
+              preprocess: ocrOpts.preprocess || '',
+              profile: ocrOpts.profile || 'auto',
+            });
+            if (res?.ok) return Array.isArray(res.lines) ? res.lines : [];
+          }
+        } catch { /* fallback below */ }
+      }
+      const crop = await winhelper.call('save_ocr_crop', { captureId, region: region || '', scale: ocrOpts.scale || 2, preprocess: ocrOpts.preprocess || '' }, 10000);
+      if (!crop?.path) return [];
+      try {
+        const res = await ocrFile(crop.path, {
+          backend: ocrBackend,
+          modelDir: cfgSettings.ocr_model_dir || '',
+          accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
+          visionProPath: proPath,
+          profile: ocrOpts.profile || 'auto',
+        });
+        return Array.isArray(res?.lines) ? res.lines : [];
+      } finally {
+        try { fs.unlinkSync(crop.path); } catch { /* ignore */ }
+      }
+    };
+    const findTemplateOnCaptureFn = async (captureId, assetName, imgOpts = {}) => {
+      const b64 = await storage.readAssetBase64(assetName).catch(() => '');
+      if (!b64) return { found: false };
+      return visionBackend.matchTemplate({
+        captureId,
+        image: b64,
+        templateKey: `asset:${assetName}`,
+        region: imgOpts.region || '',
+        threshold: imgOpts.threshold ?? 0.82,
+        grayscale: Boolean(imgOpts.grayscale),
+      }, { mode: cfgSettings.vision_backend || 'auto', customPath: cfgSettings.vision_pro_path || '' });
+    };
+    return evaluateGraphOffline(graph, {
+      resolveRefPath: runOfflineEval ? ((file) => uiGraphRef.getRefFilePath(graph.project, graph.id, file)) : null,
+      winhelper: runOfflineEval ? winhelper : null,
+      ocrCaptureFn,
+      findTemplateOnCaptureFn,
+    });
+  }
+
+  async function testUiRoute({
+    project = 'global',
+    graphId = 'default',
+    target = '',
+    windowTitle = '',
+    executionMode = 'local',
+    dryRun = false,
+    startScreen = '',
+    maxSteps = 12,
+    keyMap = null,
+    includeContextual = false,
+  } = {}) {
+    if (!uiGraphRef) throw new Error('UI 路由图存储未启用');
+    const graph = uiGraphRef.resolveGraph ? uiGraphRef.resolveGraph(graphId, project) : uiGraphRef.get(project, graphId);
+    if (!graph) throw new Error(`未找到界面路由图: ${project}/${graphId}`);
+    const logs = [];
+    const ephemeralRun = {
+      record: {
+        run_id: `ui_route_test_${Date.now()}`,
+        flow_id: '__ui_route_test__',
+        flow_name: `界面路由测试: ${graph.name}`,
+        project,
+        status: 'running',
+        dry_run: Boolean(dryRun),
+        execution_mode: executionMode === 'child_session' ? 'child_session' : 'local',
+        input_mode: 'foreground',
+        options: {},
+        params: {},
+        variables: {},
+      },
+      childBridge: null,
+      stats: initStats(Date.now()),
+      artifacts: [],
+      runtime: null,
+      history: [],
+      logRing: [],
+      keyLogRing: [],
+      waiters: [],
+      statsTimer: null,
+      lastCaptureId: 0,
+      recentCaptureIds: [],
+      usedOverlay: false,
+      mockCapture: null,
+    };
+    const host = makeHost(ephemeralRun);
+    const { RunRuntime: LiveRunRuntime, Executor: LiveExecutor, ExecContext: LiveExecContext } = require('../engine/executor');
+    const { createMeoSdk } = require('../engine/sandbox');
+    const { navigateTo } = require('../engine/ui-navigator');
+    const settings = { ...configStore.getSettings() };
+    const syntheticFlow = {
+      id: '__ui_route_test__',
+      name: `界面路由测试: ${graph.name}`,
+      project,
+      mode: 'script',
+      target: {
+        window_title: String(windowTitle || '').trim(),
+        reference_width: graph.reference_width || 1920,
+        reference_height: graph.reference_height || 1080,
+      },
+      settings: { input_mode: 'foreground', execution_mode: ephemeralRun.record.execution_mode },
+      nodes: [],
+      edges: [],
+    };
+    const runtime = new LiveRunRuntime({
+      runId: ephemeralRun.record.run_id,
+      flow: syntheticFlow,
+      settings,
+      dryRun: Boolean(dryRun),
+      host,
+      inputMode: 'foreground',
+      executionMode: ephemeralRun.record.execution_mode,
+    });
+    ephemeralRun.runtime = runtime;
+    const executor = new LiveExecutor(runtime, host);
+    const ctx = new LiveExecContext(executor, syntheticFlow);
+    const origLog = typeof ctx.log === 'function' ? ctx.log.bind(ctx) : null;
+    ctx.log = (msg, level = 'info', nodeId = null, extra = null) => {
+      logs.push({ ts: Date.now(), level, message: String(msg || '') });
+      if (origLog) return origLog(msg, level, nodeId, extra);
+    };
+    const { sdk, cleanup } = createMeoSdk(ctx, '__ui_route_test__');
+    try {
+      if (syntheticFlow.target.window_title && !dryRun) {
+        await sdk.findWindow({ title: syntheticFlow.target.window_title }).catch(() => null);
+      }
+      const res = await navigateTo(sdk, {
+        graph,
+        target,
+        dryRun: Boolean(dryRun),
+        startScreen: String(startScreen || '').trim(),
+        maxSteps: Number(maxSteps || 12),
+        keyMap: keyMap && typeof keyMap === 'object' ? keyMap : null,
+        includeContextual: Boolean(includeContextual),
+      });
+      return { ...res, logs };
+    } finally {
+      await cleanup().catch(() => {});
+      releaseRunCaptures(ephemeralRun);
+    }
   }
 
   return {
@@ -3626,12 +4589,18 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     listSessionWindows,
     exploreAction,
     inspectScreenRegion,
+    evaluateScanOnCapture,
+    testVisionOffline,
+    evalFlowSnippet,
     saveAssetFromCapture,
     probeActionEffect,
     winhelper,
     healthInfo,
     visionStatus,
     ocrStatus,
+    trimMemory,
+    validateUiGraph,
+    testUiRoute,
     shutdown,
     listWindows: () => winhelper.call('list_windows', {}, 30000),
     findWindow: (title) => winhelper.call('find_window', { title: title || '' }, 30000),

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ChevronDown, ChevronRight, Plus, Trash2, RefreshCw, History, RotateCcw,
   AlertTriangle, CheckCircle2, ShieldAlert, Eye, Sliders, Variable, Settings2, Info, Wrench,
+  BookMarked, ExternalLink, Lock,
 } from 'lucide-react';
 import { api } from '../../api.js';
 import { formatAgo, uid, windowLabel } from '../../helpers.js';
@@ -36,6 +37,7 @@ export default function FlowInspector({
   onRestoredFlow,
   onFocusNode,
   onPickRegion,
+  onOpenKnowledge,
   toast,
 }) {
   const [openMap, setOpenMap] = useState({
@@ -46,9 +48,12 @@ export default function FlowInspector({
     settings: false,
     supervisor: false,
     watchers: false,
+    knowledge: true,
     history: false,
     validation: true,
   });
+  const [linkedKnowledge, setLinkedKnowledge] = useState([]);
+  const [loadingKnowledge, setLoadingKnowledge] = useState(false);
   const [history, setHistory] = useState([]);
   const [loadingHist, setLoadingHist] = useState(false);
   const [newVar, setNewVar] = useState({ name: '', type: 'number', initial: '0' });
@@ -76,6 +81,19 @@ export default function FlowInspector({
   useEffect(() => {
     if (openMap.history && flow?.id) void loadHistory();
   }, [openMap.history, flow?.id]);
+
+  useEffect(() => {
+    if (!flow?.id) { setLinkedKnowledge([]); return; }
+    let alive = true;
+    setLoadingKnowledge(true);
+    api.projectKnowledge(flow.project || 'global', { linked_flow: flow.id })
+      .then((res) => {
+        if (alive) setLinkedKnowledge(Array.isArray(res?.knowledge) ? res.knowledge : []);
+      })
+      .catch(() => { if (alive) setLinkedKnowledge([]); })
+      .finally(() => { if (alive) setLoadingKnowledge(false); });
+    return () => { alive = false; };
+  }, [flow?.id, flow?.project]);
 
   if (!flow) {
     return <div className="empty-hint p-16">请先在左侧任务库打开一个任务流。</div>;
@@ -723,6 +741,48 @@ export default function FlowInspector({
         ))}
         <button type="button" className="btn small w-full" onClick={addWatcher}>
           <Plus size={12} /> 添加中断监视器
+        </button>
+      </Section>
+
+      <Section id="knowledge" title="关联项目知识" icon={BookMarked} badge={linkedKnowledge.length} openMap={openMap} toggle={toggle}>
+        {loadingKnowledge ? (
+          <div className="muted-sm">正在加载关联知识…</div>
+        ) : linkedKnowledge.length === 0 ? (
+          <div className="muted-sm mb-6">暂未关联机制或踩坑知识。</div>
+        ) : (
+          <div className="kn-inline-list mb-6">
+            {linkedKnowledge.map((it) => (
+              <button
+                key={it.id}
+                type="button"
+                className="kn-inline-item"
+                onClick={() => onOpenKnowledge?.({ projectId: flow.project || 'global', itemId: it.id })}
+              >
+                <div className="row justify-between gap-4">
+                  <span className="kn-inline-item-title">{it.title}</span>
+                  <span className="row gap-4">
+                    {it.locked && <Lock size={10} className="muted-icon" />}
+                    <ExternalLink size={10} className="muted-icon" />
+                  </span>
+                </div>
+                <span className="kn-inline-item-desc">{String(it.detail || '').replace(/\s+/g, ' ').slice(0, 90)}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        <button
+          type="button"
+          className="btn tiny w-full"
+          onClick={() => onOpenKnowledge?.({
+            projectId: flow.project || 'global',
+            createDraft: {
+              title: `${flow.name} · `,
+              category: 'pitfalls',
+              links: { flows: [flow.id] },
+            },
+          })}
+        >
+          <Plus size={11} /> 为本任务流记一条知识
         </button>
       </Section>
 
