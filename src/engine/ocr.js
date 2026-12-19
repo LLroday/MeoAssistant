@@ -12,14 +12,21 @@ const DEFAULT_VLM_OCR_PROMPT = 'Extract all visible UI text, labels, numbers, an
 const onnxProbeCache = new Map();
 const ONNX_PROBE_TTL_MS = 15000;
 
+// MEO_OCR_DEFAULT_PROFILE (fast|accurate) replaces the implicit "auto" profile, e.g. "accurate" for
+// Traditional-Chinese clients, which the fast (PP-OCRv4) model misreads (戰 → 载).
+function defaultOcrProfile() {
+  const env = String(process.env.MEO_OCR_DEFAULT_PROFILE || '').trim().toLowerCase();
+  return env === 'fast' || env === 'accurate' ? env : 'auto';
+}
+
 function normalizeOcrProfile(raw, { strict = false } = {}) {
   const s = String(raw ?? '').trim().toLowerCase();
-  if (!s || s === 'inherit' || s === 'default') return 'auto';
+  if (!s || s === 'inherit' || s === 'default' || s === 'auto') return defaultOcrProfile();
   if (VALID_OCR_PROFILES.includes(s)) return s;
   if (strict) {
     throw new Error(`无效的 OCR 档位 profile="${raw}"，仅支持：${VALID_OCR_PROFILES.join(' / ')}`);
   }
-  return 'auto';
+  return defaultOcrProfile();
 }
 
 function resolveNativeOcrRoot() {
@@ -251,6 +258,25 @@ function shutdown() {
   }
 }
 
+// Optional Chinese script normalization of OCR text (MEO_OCR_TEXT_VARIANT=zh-Hans): lets flows and UI graphs
+// written with Simplified keywords run unchanged on Traditional-Chinese game clients. Character-level only
+// (no phrase/vocabulary rewriting). The untouched OCR output stays available as `raw`.
+let scriptConverter;
+function getScriptConverter() {
+  if (scriptConverter !== undefined) return scriptConverter;
+  scriptConverter = null;
+  const variant = String(process.env.MEO_OCR_TEXT_VARIANT || '').trim().toLowerCase();
+  if (['zh-hans', 'zh-cn', 'hans', 'cn', 'simplified'].includes(variant)) {
+    try {
+      const OpenCC = require('opencc-js');
+      scriptConverter = OpenCC.Converter({ from: 'tw', to: 'cn' });
+    } catch (e) {
+      process.stderr.write(`[ocr] MEO_OCR_TEXT_VARIANT=${variant} ignored: ${e.message}\n`);
+    }
+  }
+  return scriptConverter;
+}
+
 function normalizeText(value) {
   let s = String(value || '').replace(/\u3000/g, ' ');
   // Windows OCR 会在每个汉字之间插空格；中文关键词匹配前先去掉汉字之间的空白。
@@ -258,6 +284,8 @@ function normalizeText(value) {
     s = s.replace(/([\u3400-\u4dbf\u4e00-\u9fff])\s+(?=[\u3400-\u4dbf\u4e00-\u9fff])/g, '$1');
   }
   s = s.replace(/\s+/g, ' ').trim();
+  const convert = getScriptConverter();
+  if (convert && /[\u3400-\u9fff]/.test(s)) s = convert(s);
   return s;
 }
 
