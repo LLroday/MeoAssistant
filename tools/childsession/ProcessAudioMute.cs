@@ -72,7 +72,7 @@ namespace MeoChildSessionHost
             [PreserveSig] int GetProcessId(out uint pid);
         }
 
-        [ComImport, Guid("87CE5498-68D6-44E5-9215-6F0A3F6F5B9C"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [ComImport, Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface ISimpleAudioVolume
         {
             [PreserveSig] int SetMasterVolume(float level, ref Guid eventContext);
