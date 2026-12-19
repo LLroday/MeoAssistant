@@ -500,6 +500,9 @@ function createChildSessionAgentServer({
       const cwd = String(params?.cwd || '').trim() || undefined;
       const wait = Boolean(params?.wait);
       const env = { ...process.env, MEO_EXECUTION_MODE: 'child_session' };
+      // The agent itself runs with ELECTRON_RUN_AS_NODE=1; launched Electron apps (e.g. game launchers)
+      // would inherit it, start as a bare Node runtime and exit at once.
+      delete env.ELECTRON_RUN_AS_NODE;
       const meta = {
         session: 'child_session',
         rewritten: Boolean(resolved.rewritten),
@@ -508,7 +511,9 @@ function createChildSessionAgentServer({
         ...(resolved.profileDir ? { profileDir: resolved.profileDir } : {}),
       };
       if (!wait) {
-        const child = spawn(cmd, { shell: true, cwd, env, detached: true, stdio: 'ignore', windowsHide: true });
+        // Do not pass SW_HIDE to launched apps: GUI programs such as Chromium-based game launchers honor the
+        // initial show state and stay invisible (or quit). The child session desktop is off-screen anyway.
+        const child = spawn(cmd, { shell: true, cwd, env, detached: true, stdio: 'ignore', windowsHide: false });
         child.unref();
         return { ok: true, exitCode: 0, stdout: '', stderr: '', ...meta };
       }
@@ -915,7 +920,9 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       '',
     ].join('\r\n');
     fs.mkdirSync(path.dirname(vbsPath), { recursive: true });
-    fs.writeFileSync(vbsPath, vbsContent, 'utf8');
+    // wscript reads BOM-less files with the system ANSI code page (e.g. cp950/cp936), which garbles
+    // non-ASCII paths such as "妙妙助手.exe"; UTF-16LE with BOM is read correctly on every locale.
+    fs.writeFileSync(vbsPath, `\ufeff${vbsContent}`, 'utf16le');
     return { vbsPath, runtimeExe: rt.exe, agentScript, safeCwd, nativeDir };
   }
 
