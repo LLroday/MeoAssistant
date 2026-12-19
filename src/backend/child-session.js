@@ -1679,6 +1679,9 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       combo: (combo, hold = 0.06, useScancode = true) => rpc('combo', { combo, hold, useScancode }, 5000),
       typeText: (text, interval = 0.01, useScancode = true) => rpc('typeText', { text, interval, useScancode }, 8000),
       getKeyStates: (keys) => rpc('getKeyStates', { keys: Array.isArray(keys) ? keys : [] }, 3000),
+      // Cursor visibility / pointer lock must be read inside the child session; the host's own
+      // winhelper only sees the console session's cursor.
+      cursorState: (params = {}) => rpc('winhelperCall', { cmd: 'cursor_state', params: params || {}, timeoutMs: 3000 }, 4000),
       ensureForegroundUnblocked: (params = {}) => rpc('ensureForegroundUnblocked', params, 5000),
       setClipboard: (text) => rpc('setClipboard', { text }, 4000),
       getClipboard: async () => {

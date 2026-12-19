@@ -789,8 +789,24 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           }
           return c;
         });
+        // In child-session mode the frame is scanned by the host's winhelper, whose cursor_state would
+        // report the console session's cursor. Evaluate those checks inside the child session instead.
+        const childCursorChecks = (cs && typeof cs.cursorState === 'function')
+          ? origChecks.filter((c) => c && c.kind === 'cursor_state' && c.id)
+          : [];
+        const overrideChildCursor = async (res) => {
+          if (!childCursorChecks.length || !res || typeof res !== 'object') return res;
+          res.results = res.results && typeof res.results === 'object' ? res.results : {};
+          for (const c of childCursorChecks) {
+            try {
+              const r = await cs.cursorState({ ...c, hwnd: Number(params.hwnd || c.hwnd || 0) });
+              if (r && r.ok !== false) res.results[c.id] = r;
+            } catch { /* keep the host result */ }
+          }
+          return res;
+        };
         try {
-          const res = await winhelper.call('scan', { ...scanParams, checks: strippedChecks }, 30000);
+          const res = await overrideChildCursor(await winhelper.call('scan', { ...scanParams, checks: strippedChecks }, 30000));
           for (const c of origChecks) {
             if (c && c.kind === 'template' && c.templateKey && c.image) {
               sentTemplateKeys.add(c.templateKey);
@@ -803,7 +819,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
             for (const c of origChecks) {
               if (c && c.templateKey) sentTemplateKeys.delete(c.templateKey);
             }
-            const res = await winhelper.call('scan', { ...scanParams, checks: origChecks }, 30000);
+            const res = await overrideChildCursor(await winhelper.call('scan', { ...scanParams, checks: origChecks }, 30000));
             for (const c of origChecks) {
               if (c && c.kind === 'template' && c.templateKey && c.image) {
                 sentTemplateKeys.add(c.templateKey);
@@ -1010,6 +1026,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         return winhelper.call('roi_diff_reset', { slot: String(slot || '') }, 5000);
       },
       async cursorState(opts = {}) {
+        if (cs && typeof cs.cursorState === 'function') return cs.cursorState(opts || {});
         return winhelper.call('cursor_state', opts || {}, 4000);
       },
       async audioStart(opts = {}) {
