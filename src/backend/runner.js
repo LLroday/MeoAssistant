@@ -753,7 +753,9 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           if (res && res.title) run.stats.last_window_title = res.title;
           if (res && res.captureId) trackRunCapture(run, res.captureId);
           return res;
-        } catch {
+        } catch (e) {
+          // Report why: callers only see a null capture.
+          emitEvent(run, { type: 'log', level: 'warn', message: `截屏失败（${cs ? 'child_session' : 'local'} · hwnd=${hwnd}）：${e?.message || e}` });
           return null;
         }
       },
