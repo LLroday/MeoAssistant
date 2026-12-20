@@ -988,19 +988,21 @@ function createAutoTaskManager({
   // The child session runs one task at a time and runner.start() rejects a second one outright.
   // A scheduled step that lands while another child-session task is still running (e.g. MaaEnd
   // overrunning into the next slot) waits for it here instead of failing immediately.
-  const CHILD_SESSION_WAIT_MAX_MS = 4 * 60 * 60 * 1000;
+  // How long is the child-session setting busyWaitMinutes; 0 keeps the old fail-at-once behaviour.
   async function waitForChildSessionFree(exec, signal) {
     if (typeof runner.activeRuns !== 'function') return;
+    const waitMin = Number(childSessionManager?.getConfig?.()?.busyWaitMinutes ?? 240);
+    if (!(waitMin > 0)) return;
     const busyRun = () => (runner.activeRuns() || []).find((r) => !r.dry_run && (r.execution_mode || 'local') === 'child_session');
     let busy = busyRun();
     if (!busy) return;
-    const deadline = Date.now() + CHILD_SESSION_WAIT_MAX_MS;
+    const deadline = Date.now() + waitMin * 60 * 1000;
     exec.waiting_for = `子会话忙碌：等待「${busy.flow_name || busy.run_id}」结束`;
     emitUpdate();
     try {
       while (busy && !signal?.aborted) {
         if (Date.now() > deadline) {
-          throw new Error(`等待子会话空闲超时（4 小时）：「${busy.flow_name || busy.run_id}」仍在运行`);
+          throw new Error(`等待子会话空闲超时（${waitMin} 分钟）：「${busy.flow_name || busy.run_id}」仍在运行`);
         }
         await cancellableSleep(15000, signal);
         busy = busyRun();

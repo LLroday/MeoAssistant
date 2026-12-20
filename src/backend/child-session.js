@@ -44,6 +44,7 @@ const DEFAULT_CHILD_SESSION_CONFIG = {
   autoConnectOnRun: true,
   idlePolicy: 'logoff',
   idleTimeoutSec: 300,
+  busyWaitMinutes: 240,
   logoffOnAppExit: true,
   logoffOnDisconnect: false,
   autoDismissSystemPopups: true,
@@ -83,6 +84,8 @@ function sanitizeChildConfig(raw = {}) {
     autoConnectOnRun: r.autoConnectOnRun !== false,
     idlePolicy: VALID_IDLE_POLICIES.includes(String(r.idlePolicy || '')) ? String(r.idlePolicy) : 'logoff',
     idleTimeoutSec: Math.max(15, Math.min(86400, Math.round(Number(r.idleTimeoutSec ?? 300)))),
+    // Minutes a scheduled step waits for another child-session task to finish; 0 = fail at once.
+    busyWaitMinutes: Math.max(0, Math.min(1440, Math.round(Number(r.busyWaitMinutes ?? 240) || 0))),
     logoffOnAppExit: r.logoffOnAppExit !== false,
     logoffOnDisconnect: Boolean(r.logoffOnDisconnect),
     autoDismissSystemPopups: r.autoDismissSystemPopups !== false,

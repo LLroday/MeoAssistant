@@ -33,6 +33,15 @@ const IDLE_TIMEOUT_OPTIONS = [
   { value: '1800', label: '30 分钟后' },
 ];
 
+const BUSY_WAIT_OPTIONS = [
+  { value: '0', label: '不等待（直接失败）' },
+  { value: '30', label: '最多等 30 分钟' },
+  { value: '60', label: '最多等 1 小时' },
+  { value: '120', label: '最多等 2 小时' },
+  { value: '240', label: '最多等 4 小时（默认）' },
+  { value: '480', label: '最多等 8 小时' },
+];
+
 export default function ChildSessionWorkspace({
   status = null,
   onStatusChange,
@@ -60,6 +69,7 @@ export default function ChildSessionWorkspace({
   const [autoConnectOnRun, setAutoConnectOnRun] = useState(true);
   const [idlePolicy, setIdlePolicy] = useState('logoff');
   const [idleTimeoutSec, setIdleTimeoutSec] = useState(300);
+  const [busyWaitMinutes, setBusyWaitMinutes] = useState(240);
   const [logoffOnAppExit, setLogoffOnAppExit] = useState(true);
   const [excludedStartupItems, setExcludedStartupItems] = useState([]);
   const [startupOpen, setStartupOpen] = useState(false);
@@ -80,6 +90,7 @@ export default function ChildSessionWorkspace({
       setAutoConnectOnRun(st.config.autoConnectOnRun !== false);
       setIdlePolicy(st.config.idlePolicy || 'logoff');
       setIdleTimeoutSec(Number(st.config.idleTimeoutSec || 300));
+      setBusyWaitMinutes(Number(st.config.busyWaitMinutes ?? 240));
       setLogoffOnAppExit(st.config.logoffOnAppExit !== false);
       setExcludedStartupItems(Array.isArray(st.config.excludedStartupItems) ? st.config.excludedStartupItems : []);
       setPort(Number(st.config.port || 39642));
@@ -303,6 +314,7 @@ export default function ChildSessionWorkspace({
     if (patch.autoConnectOnRun !== undefined) setAutoConnectOnRun(Boolean(patch.autoConnectOnRun));
     if (patch.idlePolicy !== undefined) setIdlePolicy(String(patch.idlePolicy));
     if (patch.idleTimeoutSec !== undefined) setIdleTimeoutSec(Number(patch.idleTimeoutSec));
+    if (patch.busyWaitMinutes !== undefined) setBusyWaitMinutes(Number(patch.busyWaitMinutes));
     if (patch.logoffOnAppExit !== undefined) setLogoffOnAppExit(Boolean(patch.logoffOnAppExit));
     try {
       const res = await api.saveChildSessionConfig(patch);
@@ -611,6 +623,22 @@ export default function ChildSessionWorkspace({
                     </span>
                   </label>
                 )}
+              </div>
+            </div>
+
+            <div className="cs-form-row">
+              <label className="cs-form-label">子会话忙碌时：</label>
+              <div className="cs-form-val">
+                <div style={{ minWidth: 280, maxWidth: 420 }}>
+                  <Select
+                    value={String(busyWaitMinutes)}
+                    options={BUSY_WAIT_OPTIONS}
+                    onChange={(e) => handleLifecycleChange({ busyWaitMinutes: Number(e.target.value) })}
+                  />
+                </div>
+                <div className="muted mt-6" style={{ fontSize: 11.5 }}>
+                  自动任务的步骤遇到子会话正被其他任务占用时，排队等它结束再开始；超过上限才判定失败。
+                </div>
               </div>
             </div>
 
