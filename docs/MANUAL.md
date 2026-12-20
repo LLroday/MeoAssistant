@@ -20,12 +20,17 @@
 
 - **本机运行模式（默认 `execution_mode="local"`）**：采用前台物理输入 + `occlusion_policy="penetrate_msg"` 防遮挡穿透。
 - **Windows 子会话真后台模式（`execution_mode="child_session"`）**：任务流默认 `supports_child_session=true`，在独立 Local RDP 隔离桌面中实现真后台无感挂机；脚本内可用 `meo.withSession("local"|"child_session", fn)` 实现单流程双窗口跨会话协同，自动任务支持不同步骤混合排期。
+  - 子会话同一时间只能运行一个任务。自动任务的子会话步骤遇到子会话正被其他任务占用时，会先等待对方结束再启动。等待期间运行台的步骤名会显示「子会话忙碌：等待「X」结束」，手动停止会立即中断等待。最长等待时间在 **子会话工作区 →「子会话忙碌时：」** 设置，对应配置 `busyWaitMinutes`（默认 240 分钟，范围 0–1440；设为 `0` 表示不等待、立即报错）。超过上限时，该步骤以「等待子会话空闲超时」失败。
+  - 子会话预览窗默认处于 **「仅观看」** 模式，鼠标经过不会操作子会话；需要手动操作时再关闭。预览窗隐藏或关闭时，子会话内应用会自动静音。
 - **跨分辨率虚拟坐标空间**：在 `target.reference_width` / `target.reference_height`（或脚本 `meo.window.setCoordReference(1920, 1080)`）声明基准客户区尺寸后，引擎会在任意小分辨率子会话窗口中自动完成双向坐标缩放。
 - **三档按需本地 OCR 与无损资源包升级**：
   - 支持三档按需 OCR 路由（默认 `fast` PP-OCRv4 mobile，放于 `native/ocr-models/`；复杂中文/古风艺术字/极小字按需 `accurate` PP-OCRv5 server，放于 `native/ocr-models/accurate/`；极端复杂页与开发态低耗探针按需 `vlm`，在 `settings.ocr_vlm` 配置本机 Ollama/LM Studio 或 OpenAI 兼容端点；未放本地模型时回退 Windows WinRT）。
   - 脚本支持单次 `meo.ocr(region, { profile: 'accurate' })`、`meo.vision.readText(region, { profile: 'vlm', prompt })` 与作用域 `meo.withOcrProfile('accurate', fn)`；蓝图 `vision.find_text` / `vision.wait_text` / `vision.read_number` / `vision.detect_state` 均支持 `ocrProfile` 下拉切换。
   - 数值读取 `meo.vision.readNumber` / `vision.read_number` 支持小框自动留白 `pad`、同帧 `fallbackRegions`、`expected`/`maxDelta` 防截断护栏与 `fuzzyExpected` 校准；分段槽位计数提供单帧单次 IPC 的 `meo.vision.countSlots`。
   - 排障与建流前建议先查 `get_ai_status` / `get_ocr_status` 的 `readiness`（`full_power` / `degraded` 与 `degradations` 清单），确认引擎满血运行；外部 Agent 可用 `capture_screenshot(include_image=false, include_ocr=true, ocr_profile="accurate")` 或 `inspect_screen_region(..., ocr_profile="accurate"|"vlm")` 零视觉 Token 低耗理解画面。
+  - **繁体中文界面**：以下两个环境变量需在启动妙妙助手前设置，修改后要重启才会生效。
+    - `MEO_OCR_TEXT_VARIANT=zh-Hans`：把 OCR 结果按字转换为简体（基于 `opencc-js`，台湾正体 → 简体，只做字级转换，不改写词汇）。用简体关键词编写的任务流与界面路由图可直接用于繁体界面。未设置时不转换。
+    - `MEO_OCR_DEFAULT_PROFILE=accurate`：把未指定档位（`auto`）时的默认 OCR 档位改为 `accurate`（或 `fast`）。PP-OCRv4（`fast`）对繁体字误读较多（如「戰」→「载」），繁体界面建议设为 `accurate`。未设置时保持 `auto`。
   - 资源包导入默认 `conflict="upgrade_preserve_user"`，升级流程逻辑的同时无损保留用户本地策略与参数配置。
 
 ---

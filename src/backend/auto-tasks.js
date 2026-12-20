@@ -333,6 +333,7 @@ function createAutoTaskManager({
   tickMs = 1000,
   autoStartTick = true,
   nowFn = () => Date.now(),
+  childSessionBusyPollMs = 15000,
 } = {}) {
   const filePath = path.join(dataDir, 'auto-tasks.json');
   const appStartedAt = nowFn();
@@ -573,6 +574,7 @@ function createAutoTaskManager({
       total_steps: exec.total_steps,
       current_step_label: exec.current_step_label,
       current_run_id: exec.current_run_id,
+      waiting_for: exec.waiting_for || '',
       step_results: exec.step_results.map((s) => ({ ...s })),
     };
   }
@@ -996,19 +998,22 @@ function createAutoTaskManager({
     const busyRun = () => (runner.activeRuns() || []).find((r) => !r.dry_run && (r.execution_mode || 'local') === 'child_session');
     let busy = busyRun();
     if (!busy) return;
-    const deadline = Date.now() + waitMin * 60 * 1000;
+    const deadline = nowFn() + waitMin * 60 * 1000;
+    const prevLabel = exec.current_step_label;
     exec.waiting_for = `子会话忙碌：等待「${busy.flow_name || busy.run_id}」结束`;
+    exec.current_step_label = `${prevLabel || ''}（${exec.waiting_for}…）`;
     emitUpdate();
     try {
       while (busy && !signal?.aborted) {
-        if (Date.now() > deadline) {
+        if (nowFn() > deadline) {
           throw new Error(`等待子会话空闲超时（${waitMin} 分钟）：「${busy.flow_name || busy.run_id}」仍在运行`);
         }
-        await cancellableSleep(15000, signal);
+        await cancellableSleep(childSessionBusyPollMs, signal);
         busy = busyRun();
       }
     } finally {
       delete exec.waiting_for;
+      exec.current_step_label = prevLabel;
       emitUpdate();
     }
   }
