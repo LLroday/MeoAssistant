@@ -206,6 +206,32 @@ namespace MeoChildSessionHost
                 if (_rdpContainer != null) _rdpContainer.Enabled = _previewVisible && !_viewOnly;
             }
             catch { }
+            ApplyCursorSyncGuard();
+        }
+
+        // 子会话里的自动化移动光标时，RDP 客户端会用 SetCursorPos 把主会话的真实光标拉过去
+        // （实测预览可见时每次点击都会瞬移光标，即使预览不在前台、处于「仅观看」）。
+        // 仅观看或预览隐藏时屏蔽本进程的 SetCursorPos；切到「可操作」时恢复。
+        private bool _cursorGuardFailureReported;
+        private void ApplyCursorSyncGuard()
+        {
+            bool block = _viewOnly || !_previewVisible;
+            if (CursorSyncGuard.Apply(block))
+            {
+                _cursorGuardFailureReported = false;
+                return;
+            }
+            if (_cursorGuardFailureReported) return;
+            _cursorGuardFailureReported = true;
+            try
+            {
+                _emit(new Dictionary<string, object> {
+                    { "event", "cursor_sync_guard_failed" },
+                    { "block", block },
+                    { "error", CursorSyncGuard.LastError }
+                });
+            }
+            catch { }
         }
 
         private void ApplyAudioMute()
@@ -1019,6 +1045,8 @@ namespace MeoChildSessionHost
                 { "connecting", _connecting },
                 { "previewVisible", _previewVisible },
                 { "previewViewOnly", _viewOnly },
+                { "cursorSyncBlocked", CursorSyncGuard.Blocked },
+                { "cursorSyncGuardError", CursorSyncGuard.LastError },
                 { "previewSoundOn", _soundOn },
                 { "childSessionId", _childSessionId > 0 ? (object)_childSessionId : (liveSid > 0 ? (object)liveSid : null) },
                 { "width", _width },
