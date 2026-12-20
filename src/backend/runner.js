@@ -4359,6 +4359,14 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           hint: `将 PP-OCRv5 模型放入 ${ocrSt.profiles?.accurate?.modelDir || 'native/ocr-models/accurate'}`,
         });
       }
+      if (ocrSt.text_variant && ocrSt.text_variant.ok === false) {
+        degradations.push({
+          area: 'ocr_text_variant',
+          severity: 'warn',
+          reason: `已设置 MEO_OCR_TEXT_VARIANT 但繁转简未生效，OCR 结果保持原字形：${ocrSt.text_variant.error}`,
+          hint: '执行 npm install 确认 opencc-js 已安装，或把 MEO_OCR_TEXT_VARIANT 改为 zh-Hans；修改后需重启',
+        });
+      }
     }
     const hasBlockingDeg = degradations.some((d) => d.severity === 'error' || d.severity === 'warn');
     const readiness = {
@@ -4366,6 +4374,8 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       ocr_effective_backend: ocrSt?.effective_backend || (ocrAvailable() ? 'winrt' : 'unavailable'),
       ocr_engine: ocrSt?.engine || (ocrAvailable() ? 'Windows WinRT 本地 OCR（中英文）' : 'OCR 不可用'),
       ocr_profiles: ocrSt?.profiles || null,
+      ocr_default_profile: ocrSt?.default_profile || 'auto',
+      ocr_text_variant: ocrSt?.text_variant || null,
       ocr_shm_enabled: vision.shm_ocr,
       vision_effective_backend: vision.effective_backend,
       match_backend: vision.match_backend,

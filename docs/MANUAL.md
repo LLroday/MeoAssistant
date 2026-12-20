@@ -29,7 +29,7 @@
   - 数值读取 `meo.vision.readNumber` / `vision.read_number` 支持小框自动留白 `pad`、同帧 `fallbackRegions`、`expected`/`maxDelta` 防截断护栏与 `fuzzyExpected` 校准；分段槽位计数提供单帧单次 IPC 的 `meo.vision.countSlots`。
   - 排障与建流前建议先查 `get_ai_status` / `get_ocr_status` 的 `readiness`（`full_power` / `degraded` 与 `degradations` 清单），确认引擎满血运行；外部 Agent 可用 `capture_screenshot(include_image=false, include_ocr=true, ocr_profile="accurate")` 或 `inspect_screen_region(..., ocr_profile="accurate"|"vlm")` 零视觉 Token 低耗理解画面。
   - **繁体中文界面**：以下两个环境变量需在启动妙妙助手前设置，修改后要重启才会生效。
-    - `MEO_OCR_TEXT_VARIANT=zh-Hans`：把 OCR 结果按字转换为简体（基于 `opencc-js`，台湾正体 → 简体，只做字级转换，不改写词汇）。用简体关键词编写的任务流与界面路由图可直接用于繁体界面。未设置时不转换。
+    - `MEO_OCR_TEXT_VARIANT=zh-Hans`：把 OCR 结果按字转换为简体（基于 `opencc-js`，台湾正体 → 简体，只做字级转换，不改写词汇）。用简体关键词编写的任务流与界面路由图可直接用于繁体界面。未设置时不转换。若设置了但转换未生效（值无法识别，或 `opencc-js` 加载失败），`/api/health` 与 `get_ai_status` 的 `readiness` 会列出 `ocr_text_variant` 降级项并标记为 `degraded`，详情见 `readiness.ocr_text_variant`。
     - `MEO_OCR_DEFAULT_PROFILE=accurate`：把未指定档位（`auto`）时的默认 OCR 档位改为 `accurate`（或 `fast`）。PP-OCRv4（`fast`）对繁体字误读较多（如「戰」→「载」），繁体界面建议设为 `accurate`。未设置时保持 `auto`。
   - 资源包导入默认 `conflict="upgrade_preserve_user"`，升级流程逻辑的同时无损保留用户本地策略与参数配置。
 

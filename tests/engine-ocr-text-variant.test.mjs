@@ -54,3 +54,86 @@ test('unknown MEO_OCR_TEXT_VARIANT values are ignored', () => {
   const { normalizeText } = loadOcrWithVariant('klingon');
   assert.equal(normalizeText('家園中樞'), '家園中樞');
 });
+
+function withEnv(name, value, fn) {
+  const prev = process.env[name];
+  process.env[name] = value;
+  try { return fn(); } finally {
+    if (prev === undefined) delete process.env[name];
+    else process.env[name] = prev;
+  }
+}
+
+test('getTextVariantStatus reports unset, active and unrecognized variants', () => {
+  const unset = loadOcrWithVariant(undefined);
+  assert.deepEqual(unset.getTextVariantStatus(), { requested: '', variant: '', active: false, ok: true, error: '' });
+
+  const active = loadOcrWithVariant('zh-Hans');
+  const st = withEnv('MEO_OCR_TEXT_VARIANT', 'zh-Hans', () => active.getTextVariantStatus());
+  assert.equal(st.active, true);
+  assert.equal(st.variant, 'zh-Hans');
+  assert.equal(st.ok, true);
+
+  const bogus = loadOcrWithVariant('klingon');
+  const bad = withEnv('MEO_OCR_TEXT_VARIANT', 'klingon', () => bogus.getTextVariantStatus());
+  assert.equal(bad.active, false);
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /无法识别的 MEO_OCR_TEXT_VARIANT="klingon"/);
+});
+
+test('a failing opencc-js load is reported instead of only written to stderr', () => {
+  const openccPath = require.resolve('opencc-js');
+  const realEntry = require.cache[openccPath];
+  require.cache[openccPath] = {
+    id: openccPath,
+    filename: openccPath,
+    loaded: true,
+    exports: { Converter() { throw new Error('simulated opencc failure'); } },
+  };
+  const origWrite = process.stderr.write;
+  process.stderr.write = () => true; // keep the expected warning out of the test output
+  try {
+    const mod = loadOcrWithVariant('zh-Hans');
+    const st = withEnv('MEO_OCR_TEXT_VARIANT', 'zh-Hans', () => mod.getTextVariantStatus());
+    assert.equal(st.requested, 'zh-Hans');
+    assert.equal(st.active, false);
+    assert.equal(st.ok, false);
+    assert.match(st.error, /opencc-js 加载失败：simulated opencc failure/);
+    // Text is left unconverted rather than throwing.
+    assert.equal(mod.normalizeText('家園'), '家園');
+  } finally {
+    process.stderr.write = origWrite;
+    if (realEntry) require.cache[openccPath] = realEntry;
+    else delete require.cache[openccPath];
+    delete require.cache[OCR_MODULE];
+  }
+});
+
+test('healthInfo lists an inactive text variant as an ocr_text_variant degradation', async () => {
+  delete require.cache[OCR_MODULE];
+  const { createRunner } = require('../src/backend/runner.js');
+  const fakeStorage = { DATA_DIR: process.cwd(), FLOWS_DIR: process.cwd(), loadFlow: async () => null, listFlows: async () => [] };
+  const fakeWinhelper = { call: async (m) => (m === 'ping' ? { ok: true } : { ok: false }), shutdown: () => {} };
+  const runner = createRunner({
+    storage: fakeStorage,
+    winhelper: fakeWinhelper,
+    configStore: { getSettings: () => ({ vision_backend: 'builtin', ocr_backend: 'winrt' }) },
+  });
+  try {
+    const ok = await runner.healthInfo();
+    assert.equal(ok.readiness.degradations.some((d) => d.area === 'ocr_text_variant'), false);
+    assert.equal(ok.readiness.ocr_text_variant?.ok, true);
+
+    // healthInfo reads the variable after awaiting the OCR probes, so keep it set until it resolves.
+    process.env.MEO_OCR_TEXT_VARIANT = 'klingon';
+    let h;
+    try { h = await runner.healthInfo(); } finally { delete process.env.MEO_OCR_TEXT_VARIANT; }
+    const deg = h.readiness.degradations.find((d) => d.area === 'ocr_text_variant');
+    assert.ok(deg, 'inactive text variant must surface as a degradation');
+    assert.equal(deg.severity, 'warn');
+    assert.equal(h.readiness.status, 'degraded');
+    assert.equal(h.readiness.ocr_text_variant.ok, false);
+  } finally {
+    await runner.shutdown?.();
+  }
+});

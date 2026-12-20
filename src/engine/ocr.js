@@ -153,6 +153,8 @@ async function getOcrStatus({
         model: String(vlm?.model || ''),
       },
     },
+    default_profile: defaultOcrProfile(),
+    text_variant: getTextVariantStatus(),
   };
 }
 
@@ -261,20 +263,46 @@ function shutdown() {
 // Optional Chinese script normalization of OCR text (MEO_OCR_TEXT_VARIANT=zh-Hans): lets flows and UI graphs
 // written with Simplified keywords run unchanged on Traditional-Chinese game clients. Character-level only
 // (no phrase/vocabulary rewriting). The untouched OCR output stays available as `raw`.
+const SIMPLIFIED_TEXT_VARIANTS = ['zh-hans', 'zh-cn', 'hans', 'cn', 'simplified'];
 let scriptConverter;
+let scriptConverterError = '';
 function getScriptConverter() {
   if (scriptConverter !== undefined) return scriptConverter;
   scriptConverter = null;
+  scriptConverterError = '';
   const variant = String(process.env.MEO_OCR_TEXT_VARIANT || '').trim().toLowerCase();
-  if (['zh-hans', 'zh-cn', 'hans', 'cn', 'simplified'].includes(variant)) {
+  if (SIMPLIFIED_TEXT_VARIANTS.includes(variant)) {
     try {
       const OpenCC = require('opencc-js');
       scriptConverter = OpenCC.Converter({ from: 'tw', to: 'cn' });
     } catch (e) {
-      process.stderr.write(`[ocr] MEO_OCR_TEXT_VARIANT=${variant} ignored: ${e.message}\n`);
+      scriptConverterError = String(e?.message || e);
+      process.stderr.write(`[ocr] MEO_OCR_TEXT_VARIANT=${variant} ignored: ${scriptConverterError}\n`);
     }
   }
   return scriptConverter;
+}
+
+// Reported by getOcrStatus() so a requested-but-inactive conversion shows up as a readiness degradation
+// instead of silently matching Simplified keywords against unconverted Traditional text.
+function getTextVariantStatus() {
+  const raw = String(process.env.MEO_OCR_TEXT_VARIANT || '').trim();
+  const requested = raw.toLowerCase();
+  const recognized = !requested || SIMPLIFIED_TEXT_VARIANTS.includes(requested);
+  const active = Boolean(getScriptConverter());
+  let error = '';
+  if (requested && !recognized) {
+    error = `无法识别的 MEO_OCR_TEXT_VARIANT="${raw}"（仅支持 ${SIMPLIFIED_TEXT_VARIANTS.join(' / ')}）`;
+  } else if (requested && !active) {
+    error = `opencc-js 加载失败：${scriptConverterError || 'unknown error'}`;
+  }
+  return {
+    requested: raw,
+    variant: active ? 'zh-Hans' : '',
+    active,
+    ok: !error,
+    error,
+  };
 }
 
 function normalizeText(value) {
@@ -1079,6 +1107,7 @@ module.exports = {
   ocrPng,
   ocrFile,
   getOcrStatus,
+  getTextVariantStatus,
   findText,
   extractNumber,
   matchFuzzyNumber,

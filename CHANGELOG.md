@@ -14,7 +14,7 @@
 
 ### 新增能力
 - **子会话忙碌时排队等待**：自动任务的子会话步骤遇到子会话正被其他任务占用时，改为等待对方结束再启动，不再立即失败。等待上限为子会话配置 `busyWaitMinutes`（默认 240 分钟，`0` = 不等待），可在子会话工作区「子会话忙碌时：」调整；等待中的步骤名会显示正在等待的任务（GAP-130）。
-- **繁体中文界面 OCR**：新增环境变量 `MEO_OCR_TEXT_VARIANT=zh-Hans`（把 OCR 结果按字转为简体，依赖 `opencc-js`）与 `MEO_OCR_DEFAULT_PROFILE=fast|accurate`（替换隐式 `auto` 默认档位）（GAP-131）。
+- **繁体中文界面 OCR**：新增环境变量 `MEO_OCR_TEXT_VARIANT=zh-Hans`（把 OCR 结果按字转为简体，依赖 `opencc-js`）与 `MEO_OCR_DEFAULT_PROFILE=fast|accurate`（替换隐式 `auto` 默认档位）；设置了但转换未生效时，会在 `readiness` 中以 `ocr_text_variant` 降级项披露（GAP-131）。
 - **子会话预览窗**：默认「仅观看」模式，防止鼠标经过时误操作；预览隐藏或关闭时自动静音子会话内应用。
 
 ### 缺陷修复
