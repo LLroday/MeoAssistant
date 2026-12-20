@@ -986,8 +986,8 @@ function createAutoTaskManager({
   }
 
   // The child session runs one task at a time and runner.start() rejects a second one outright.
-  // A scheduled step that lands while another child-session task is still running (e.g. MaaEnd
-  // overrunning into the next slot) waits for it here instead of failing immediately.
+  // A scheduled step that lands while another child-session task is still running (e.g. a long
+  // daily task overrunning into the next slot) waits for it here instead of failing immediately.
   // How long is the child-session setting busyWaitMinutes; 0 keeps the old fail-at-once behaviour.
   async function waitForChildSessionFree(exec, signal) {
     if (typeof runner.activeRuns !== 'function') return;
