@@ -98,10 +98,11 @@ const agent = createChildSessionAgentServer({
 agent.start().then((addr) => {
   process.stdout.write(`[meo-child-agent] listening on ${addr.host}:${addr.port} (session=${sessionLabel || 'forced'})\n`);
   if (!force) {
-    // Rapid early sweeps during Explorer logon to catch CrossDeviceResume / CBS error popups immediately
-    for (const ms of [100, 600, 1500, 3000, 5500, 8500]) {
-      const includeApps = ms <= 3500;
-      setTimeout(() => runDesktopSanitizer(includeApps), ms).unref?.();
+    // Rapid early sweeps during Explorer logon to catch CrossDeviceResume / CBS error popups immediately.
+    // closeApps keeps sweeping for ~40s: Windows 11 delays Startup-folder / Run items by ~10s+ after logon,
+    // so a 3.5s window missed e.g. MAA.exe started from shell:startup (it then fought the main-session MAA).
+    for (const ms of [100, 600, 1500, 3000, 5500, 8500, 12000, 16000, 22000, 30000, 40000]) {
+      setTimeout(() => runDesktopSanitizer(true), ms).unref?.();
     }
     // Gentle background dialog sweep every 4s (popups only, never kills user-launched apps later)
     setInterval(() => runDesktopSanitizer(false), 4000).unref?.();

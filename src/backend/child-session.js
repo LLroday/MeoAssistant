@@ -1160,6 +1160,8 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       lastGuardSummary = {
         hkcuGuarded: Boolean(ev.hkcuGuarded),
         hklmGuarded: Boolean(ev.hklmGuarded),
+        startupFolderGuarded: Array.isArray(ev.startupFolderGuarded) ? ev.startupFolderGuarded : [],
+        appxStartupGuarded: Array.isArray(ev.appxStartupGuarded) ? ev.appxStartupGuarded : [],
         guardedTasks: Array.isArray(ev.guardedTasks) ? ev.guardedTasks : [],
         ts: Date.now(),
       };
@@ -1394,7 +1396,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
 
   async function listStartupItems() {
     if (process.platform !== 'win32' || !isNativeHostAvailable()) {
-      return { ok: true, isAdmin: false, logonTasks: [], hkcuRun: [], hklmRun: [] };
+      return { ok: true, isAdmin: false, logonTasks: [], hkcuRun: [], hklmRun: [], startupFolder: [], appxStartup: [] };
     }
     return runNativeCli(nativeHostPath(), ['--list-startup-items'], 12000);
   }

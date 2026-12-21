@@ -162,6 +162,93 @@ namespace MeoChildSessionHost
             return list;
         }
 
+        // 子会话代理自身的启动快捷方式（Task Scheduler RunEx 被策略挡住时的退路），永远不能拦
+        internal const string AgentShortcutName = "MeoAssistantChildAgent.lnk";
+
+        // 「启动」文件夹里的快捷方式；Explorer 用 StartupApproved\StartupFolder 下同名值记录启用/停用
+        internal static List<string> ListStartupFolderNames(string folder)
+        {
+            var names = new List<string>();
+            try
+            {
+                if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return names;
+                foreach (string file in Directory.GetFiles(folder))
+                {
+                    string name = Path.GetFileName(file);
+                    if (string.IsNullOrWhiteSpace(name)) continue;
+                    if (string.Equals(name, "desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.Equals(name, AgentShortcutName, StringComparison.OrdinalIgnoreCase)) continue;
+                    try
+                    {
+                        if ((File.GetAttributes(file) & FileAttributes.Hidden) != 0) continue;
+                    }
+                    catch { }
+                    names.Add(name);
+                }
+            }
+            catch { }
+            return names;
+        }
+
+        private static List<Dictionary<string, object>> ReadStartupFolder(RegistryKey root, string folder, string approvedSubKey, string scope, bool needsAdmin, bool isAdmin)
+        {
+            var list = new List<Dictionary<string, object>>();
+            foreach (string name in ListStartupFolderNames(folder))
+            {
+                list.Add(new Dictionary<string, object> {
+                    { "id", scope.ToLowerInvariant() + ":" + name },
+                    { "name", name },
+                    { "command", Path.Combine(folder, name) },
+                    { "scope", scope },
+                    { "enabled", IsStartupApprovedEnabled(root, approvedSubKey, name) },
+                    { "needsAdmin", needsAdmin },
+                    { "canGuardNow", !needsAdmin || isAdmin }
+                });
+            }
+            return list;
+        }
+
+        // Store（AppX）应用自己注册的开机启动（Slack、iCloud、PC Manager…）：
+        // HKCU\...\AppModel\SystemAppData\<包>\<任务>\State，2 = 已启用，1 = 用户停用，0 = 默认停用
+        internal const string AppxStartupRoot = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData";
+
+        internal static List<KeyValuePair<string, int>> ListAppxStartupTasks()
+        {
+            var list = new List<KeyValuePair<string, int>>();
+            try
+            {
+                using (var root = Registry.CurrentUser.OpenSubKey(AppxStartupRoot, false))
+                {
+                    if (root == null) return list;
+                    foreach (string pkg in root.GetSubKeyNames())
+                    {
+                        try
+                        {
+                            using (var pk = root.OpenSubKey(pkg, false))
+                            {
+                                if (pk == null) continue;
+                                foreach (string task in pk.GetSubKeyNames())
+                                {
+                                    try
+                                    {
+                                        using (var tk = pk.OpenSubKey(task, false))
+                                        {
+                                            object st = tk != null ? tk.GetValue("State") : null;
+                                            if (st is int) list.Add(new KeyValuePair<string, int>(pkg + "\\" + task, (int)st));
+                                        }
+                                    }
+                                    catch { }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
         public static Dictionary<string, object> ListAll()
         {
             bool isAdmin = EnvDiagnostics.IsAdministrator();
@@ -201,13 +288,49 @@ namespace MeoChildSessionHost
                 isAdmin);
             hklmRun.AddRange(hklmWow);
 
+            var startupFolder = ReadStartupFolder(
+                Registry.CurrentUser,
+                Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+                @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
+                "STARTUP",
+                false,
+                isAdmin);
+            startupFolder.AddRange(ReadStartupFolder(
+                Registry.LocalMachine,
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup),
+                @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
+                "STARTUPALL",
+                true,
+                isAdmin));
+
             return new Dictionary<string, object> {
                 { "ok", true },
                 { "isAdmin", isAdmin },
                 { "logonTasks", tasks },
                 { "hkcuRun", hkcuRun },
-                { "hklmRun", hklmRun }
+                { "hklmRun", hklmRun },
+                { "startupFolder", startupFolder },
+                { "appxStartup", ReadAppxStartup(isAdmin) }
             };
+        }
+
+        private static List<Dictionary<string, object>> ReadAppxStartup(bool isAdmin)
+        {
+            var list = new List<Dictionary<string, object>>();
+            foreach (var kv in ListAppxStartupTasks())
+            {
+                if (kv.Value == 0) continue; // 从未启用，不必列出
+                list.Add(new Dictionary<string, object> {
+                    { "id", "appx:" + kv.Key },
+                    { "name", kv.Key },
+                    { "command", kv.Key },
+                    { "scope", "APPX" },
+                    { "enabled", kv.Value == 2 },
+                    { "needsAdmin", false },
+                    { "canGuardNow", true }
+                });
+            }
+            return list;
         }
     }
 
@@ -220,6 +343,7 @@ namespace MeoChildSessionHost
         private const string HklmApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
         private const string HklmWowRunKey = @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
         private const string HklmApproved32Key = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32";
+        private const string StartupFolderApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
         private const string ExplorerPolKey = @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
         private const string SentinelValue = "MeoTransientStartupGuard";
         private static readonly byte[] DisabledApprovedBytes = new byte[] { 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -230,6 +354,9 @@ namespace MeoChildSessionHost
         private static Dictionary<string, string> _hkcuApprovedBackup;
         private static Dictionary<string, string> _hklmApprovedBackup;
         private static Dictionary<string, string> _hklm32ApprovedBackup;
+        private static Dictionary<string, string> _hkcuFolderBackup;
+        private static Dictionary<string, string> _hklmFolderBackup;
+        private static Dictionary<string, string> _appxBackup;
         private static bool _armed;
 
         private static void SaveGuardStateValue(string name, string val)
@@ -267,19 +394,34 @@ namespace MeoChildSessionHost
             string backupStateName,
             HashSet<string> excludedIds)
         {
-            var backup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var names = new List<string>();
             try
             {
-                var names = new List<string>();
                 using (var rk = root.OpenSubKey(runSubKey, false))
                 {
-                    if (rk == null) return backup;
+                    if (rk == null) return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     foreach (string n in rk.GetValueNames())
                     {
                         if (!string.IsNullOrWhiteSpace(n)) names.Add(n);
                     }
                 }
-                if (names.Count == 0) return backup;
+            }
+            catch { }
+            return ArmApprovedNames(root, names, approvedSubKey, scopePrefix, backupStateName, excludedIds);
+        }
+
+        private static Dictionary<string, string> ArmApprovedNames(
+            RegistryKey root,
+            List<string> names,
+            string approvedSubKey,
+            string scopePrefix,
+            string backupStateName,
+            HashSet<string> excludedIds)
+        {
+            var backup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (names == null || names.Count == 0) return backup;
 
                 using (var ak = root.CreateSubKey(approvedSubKey))
                 {
@@ -352,6 +494,66 @@ namespace MeoChildSessionHost
             }
             catch { }
             SaveGuardStateValue(backupStateName, "");
+            return any;
+        }
+
+        private static Dictionary<string, string> ArmAppxStartupTasks(HashSet<string> excludedIds)
+        {
+            var backup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var toDisable = new List<string>();
+                foreach (var kv in StartupInventory.ListAppxStartupTasks())
+                {
+                    if (kv.Value != 2) continue; // 只动「已启用」的；用户停用/策略控制的不碰
+                    string id = "appx:" + kv.Key;
+                    if (excludedIds != null && (excludedIds.Contains(id) || excludedIds.Contains(kv.Key))) continue;
+                    backup[kv.Key] = kv.Value.ToString();
+                    toDisable.Add(kv.Key);
+                }
+                if (toDisable.Count == 0) return backup;
+                SaveGuardStateValue("AppxStartupBackup", GuardJson.Serialize(backup));
+                foreach (string rel in toDisable)
+                {
+                    try
+                    {
+                        using (var tk = Registry.CurrentUser.OpenSubKey(StartupInventory.AppxStartupRoot + "\\" + rel, true))
+                        {
+                            if (tk == null) { backup.Remove(rel); continue; }
+                            tk.SetValue("State", 1, RegistryValueKind.DWord);
+                        }
+                    }
+                    catch { backup.Remove(rel); }
+                }
+                SaveGuardStateValue("AppxStartupBackup", backup.Count > 0 ? GuardJson.Serialize(backup) : "");
+            }
+            catch { }
+            return backup;
+        }
+
+        private static bool RestoreAppxStartupTasks(Dictionary<string, string> backup)
+        {
+            bool any = false;
+            if (backup != null)
+            {
+                foreach (var kv in backup)
+                {
+                    try
+                    {
+                        int orig;
+                        if (!int.TryParse(kv.Value, out orig)) continue;
+                        using (var tk = Registry.CurrentUser.OpenSubKey(StartupInventory.AppxStartupRoot + "\\" + kv.Key, true))
+                        {
+                            if (tk == null) continue;
+                            object cur = tk.GetValue("State");
+                            // 期间用户自己在设置里改过就不覆盖
+                            if (cur is int && (int)cur == 1) { tk.SetValue("State", orig, RegistryValueKind.DWord); any = true; }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            SaveGuardStateValue("AppxStartupBackup", "");
             return any;
         }
 
@@ -461,10 +663,30 @@ namespace MeoChildSessionHost
                     _hkcuApprovedBackup = ArmStartupApprovedScope(
                         Registry.CurrentUser, HkcuRunKey, HkcuApprovedKey, "hkcu", "HkcuApprovedBackup", excludedIds);
                 }
+                // 「启动」文件夹（shell:startup）里的快捷方式同样会在子会话登录时被 Explorer 拉起
+                // （例如 MAA.lnk 会在子会话里再开一个 MAA，跟主会话抢同一台模拟器）
+                if (_hkcuFolderBackup == null || _hkcuFolderBackup.Count == 0)
+                {
+                    _hkcuFolderBackup = ArmApprovedNames(
+                        Registry.CurrentUser,
+                        StartupInventory.ListStartupFolderNames(Environment.GetFolderPath(Environment.SpecialFolder.Startup)),
+                        StartupFolderApprovedKey, "startup", "HkcuFolderBackup", excludedIds);
+                }
+                if (_appxBackup == null || _appxBackup.Count == 0)
+                {
+                    _appxBackup = ArmAppxStartupTasks(excludedIds);
+                }
 
                 bool isAdmin = EnvDiagnostics.IsAdministrator();
                 if (isAdmin)
                 {
+                    if (_hklmFolderBackup == null || _hklmFolderBackup.Count == 0)
+                    {
+                        _hklmFolderBackup = ArmApprovedNames(
+                            Registry.LocalMachine,
+                            StartupInventory.ListStartupFolderNames(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup)),
+                            StartupFolderApprovedKey, "startupall", "HklmFolderBackup", excludedIds);
+                    }
                     if (_hklmApprovedBackup == null || _hklmApprovedBackup.Count == 0)
                     {
                         _hklmApprovedBackup = ArmStartupApprovedScope(
@@ -485,8 +707,13 @@ namespace MeoChildSessionHost
                 int hkcuCnt = _hkcuApprovedBackup != null ? _hkcuApprovedBackup.Count : 0;
                 int hklmCnt = (_hklmApprovedBackup != null ? _hklmApprovedBackup.Count : 0)
                     + (_hklm32ApprovedBackup != null ? _hklm32ApprovedBackup.Count : 0);
+                var folderNames = new List<string>();
+                if (_hkcuFolderBackup != null) folderNames.AddRange(_hkcuFolderBackup.Keys);
+                if (_hklmFolderBackup != null) folderNames.AddRange(_hklmFolderBackup.Keys);
+                var appxNames = new List<string>();
+                if (_appxBackup != null) appxNames.AddRange(_appxBackup.Keys);
                 int taskCnt = _guardedTaskPaths != null ? _guardedTaskPaths.Count : 0;
-                _armed = (hkcuCnt + hklmCnt + taskCnt) > 0;
+                _armed = (hkcuCnt + hklmCnt + folderNames.Count + appxNames.Count + taskCnt) > 0;
 
                 return new Dictionary<string, object> {
                     { "armed", _armed },
@@ -494,8 +721,22 @@ namespace MeoChildSessionHost
                     { "hkcuCount", hkcuCnt },
                     { "hklmGuarded", hklmCnt > 0 },
                     { "hklmCount", hklmCnt },
+                    { "startupFolderGuarded", folderNames },
+                    { "appxStartupGuarded", appxNames },
                     { "guardedTasks", _guardedTaskPaths ?? new List<string>() }
                 };
+            }
+        }
+
+        // 分段解除的第一段：只恢复登录计划任务。计划任务可能还有定时触发（例如 HA 看门狗），
+        // 不能停太久；Run / 启动文件夹 / AppX 只在 Explorer 登录时读取，可以多拦一会儿。
+        public static void DisarmLogonTasks()
+        {
+            lock (GuardLock)
+            {
+                if (!_armed || _guardedTaskPaths == null) return;
+                try { RestoreLogonTasks(_guardedTaskPaths); } catch { }
+                _guardedTaskPaths = null;
             }
         }
 
@@ -504,9 +745,12 @@ namespace MeoChildSessionHost
             lock (GuardLock)
             {
                 if (!_armed) return;
+                try { RestoreAppxStartupTasks(_appxBackup); } catch { }
                 try { RestoreStartupApprovedScope(Registry.CurrentUser, HkcuApprovedKey, _hkcuApprovedBackup, "HkcuApprovedBackup"); } catch { }
                 try { RestoreStartupApprovedScope(Registry.LocalMachine, HklmApprovedKey, _hklmApprovedBackup, "HklmApprovedBackup"); } catch { }
                 try { RestoreStartupApprovedScope(Registry.LocalMachine, HklmApproved32Key, _hklm32ApprovedBackup, "Hklm32ApprovedBackup"); } catch { }
+                try { RestoreStartupApprovedScope(Registry.CurrentUser, StartupFolderApprovedKey, _hkcuFolderBackup, "HkcuFolderBackup"); } catch { }
+                try { RestoreStartupApprovedScope(Registry.LocalMachine, StartupFolderApprovedKey, _hklmFolderBackup, "HklmFolderBackup"); } catch { }
                 try { RestoreLogonTasks(_guardedTaskPaths); } catch { }
                 finally
                 {
@@ -514,6 +758,9 @@ namespace MeoChildSessionHost
                     _hkcuApprovedBackup = null;
                     _hklmApprovedBackup = null;
                     _hklm32ApprovedBackup = null;
+                    _hkcuFolderBackup = null;
+                    _hklmFolderBackup = null;
+                    _appxBackup = null;
                     _guardedTaskPaths = null;
                 }
             }
@@ -538,6 +785,16 @@ namespace MeoChildSessionHost
                 {
                     if (RestoreStartupApprovedScope(Registry.CurrentUser, HkcuApprovedKey, hkcuB, "HkcuApprovedBackup")) recovered = true;
                 }
+                var hkcuFolderB = ParseBackupDict(ReadGuardStateValue("HkcuFolderBackup"));
+                if (hkcuFolderB != null && hkcuFolderB.Count > 0)
+                {
+                    if (RestoreStartupApprovedScope(Registry.CurrentUser, StartupFolderApprovedKey, hkcuFolderB, "HkcuFolderBackup")) recovered = true;
+                }
+                var appxB = ParseBackupDict(ReadGuardStateValue("AppxStartupBackup"));
+                if (appxB != null && appxB.Count > 0)
+                {
+                    if (RestoreAppxStartupTasks(appxB)) recovered = true;
+                }
 
                 string rawTasks = ReadGuardStateValue("GuardedLogonTasks");
                 if (!string.IsNullOrWhiteSpace(rawTasks))
@@ -557,6 +814,11 @@ namespace MeoChildSessionHost
                     if (hklm32B != null && hklm32B.Count > 0)
                     {
                         if (RestoreStartupApprovedScope(Registry.LocalMachine, HklmApproved32Key, hklm32B, "Hklm32ApprovedBackup")) recovered = true;
+                    }
+                    var hklmFolderB = ParseBackupDict(ReadGuardStateValue("HklmFolderBackup"));
+                    if (hklmFolderB != null && hklmFolderB.Count > 0)
+                    {
+                        if (RestoreStartupApprovedScope(Registry.LocalMachine, StartupFolderApprovedKey, hklmFolderB, "HklmFolderBackup")) recovered = true;
                     }
                     try
                     {

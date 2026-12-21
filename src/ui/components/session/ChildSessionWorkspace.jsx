@@ -861,6 +861,14 @@ export default function ChildSessionWorkspace({
                       title: '系统级自启项 (HKLM\\Run · 需管理员权限或勾选上方系统级同步拦截)',
                       items: (startupData.hklmRun || []).filter((x) => x.enabled),
                     },
+                    {
+                      title: '「启动」文件夹快捷方式 (shell:startup)',
+                      items: (startupData.startupFolder || []).filter((x) => x.enabled),
+                    },
+                    {
+                      title: 'Store 应用开机启动 (AppX StartupTask)',
+                      items: (startupData.appxStartup || []).filter((x) => x.enabled),
+                    },
                   ].map((group) => (
                     <div key={group.title}>
                       <div className="muted-sm" style={{ fontWeight: 600, marginBottom: 4 }}>

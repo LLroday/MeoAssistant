@@ -692,12 +692,27 @@ namespace MeoChildSessionHost
             catch { }
         }
 
+        // 实测（2026-12-21）：子会话登录后约 34 秒 Explorer 才处理「启动」文件夹，16 秒就解除会让 MAA.lnk / Ollama.lnk 照样被拉起。
+        // 所以分两段：登录计划任务按 delayMs 恢复；Run / 启动文件夹 / AppX 只在 Explorer 登录时读取，留到 FullDisarmMs 再恢复。
+        private const int FullDisarmMs = 90000;
+
         private void StartStartupDisarmTimer(int delayMs)
         {
             StopStartupDisarmTimer();
-            _startupDisarmTimer = new System.Windows.Forms.Timer { Interval = Math.Max(2000, delayMs) };
+            int tasksDelay = Math.Max(2000, delayMs);
+            int restDelay = Math.Max(2000, FullDisarmMs - tasksDelay);
+            bool tasksDone = false;
+            _startupDisarmTimer = new System.Windows.Forms.Timer { Interval = tasksDelay };
             _startupDisarmTimer.Tick += (s, e) =>
             {
+                if (!tasksDone)
+                {
+                    tasksDone = true;
+                    TransientStartupGuard.DisarmLogonTasks();
+                    var t = s as System.Windows.Forms.Timer;
+                    if (t != null) { t.Stop(); t.Interval = restDelay; t.Start(); }
+                    return;
+                }
                 TransientStartupGuard.Disarm();
                 StopStartupDisarmTimer();
             };
@@ -974,6 +989,8 @@ namespace MeoChildSessionHost
                     { "event", "startup_guard_armed" },
                     { "hkcuGuarded", guardInfo["hkcuGuarded"] },
                     { "hklmGuarded", guardInfo["hklmGuarded"] },
+                    { "startupFolderGuarded", guardInfo["startupFolderGuarded"] },
+                    { "appxStartupGuarded", guardInfo["appxStartupGuarded"] },
                     { "guardedTasks", guardInfo["guardedTasks"] }
                 });
             }
