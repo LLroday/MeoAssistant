@@ -271,3 +271,46 @@ test('meo.cursorState() is answered inside the child session in child_session mo
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('a start rejected by a busy child session does not leak the child-run counter', async () => {
+  const tmp = makeTmpDir();
+  let active = 0;
+  const bridge = {
+    ping: async () => ({ connected: true }),
+    findWindow: async () => null,
+    releaseAll: async () => ({ ok: true }),
+  };
+  const storage = createStorage(tmp);
+  const runner = createRunner({
+    storage,
+    configStore: createConfigStore(tmp),
+    llm: { providerReady: () => false },
+    broadcast: () => {},
+    childSessionManager: {
+      getConfig: () => ({}),
+      ping: async () => ({ connected: true }),
+      createBridge: () => bridge,
+      notifyRunStarted: () => { active += 1; },
+      notifyRunFinished: () => { active -= 1; },
+    },
+  });
+  try {
+    const flow = newFlow({
+      name: '占用子会话',
+      mode: 'script',
+      supports_child_session: true,
+      settings: { execution_mode: 'child_session' },
+      script: 'await meo.sleep(0.6);',
+    });
+    await storage.saveFlow(flow, { snapshot: false });
+    const first = await runner.start(flow.id);
+    assert.equal(active, 1);
+    await assert.rejects(runner.start(flow.id), /子会话内已有任务/);
+    assert.equal(active, 1, 'rejected start must not be counted');
+    await runner.waitRun(first.run_id);
+    assert.equal(active, 0, 'counter must return to zero so the idle policy can fire');
+  } finally {
+    winhelper.shutdown?.();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

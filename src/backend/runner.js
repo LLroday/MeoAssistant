@@ -1755,9 +1755,6 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         }
       }
       childBridge = childSessionRef.createBridge();
-      if (typeof childSessionRef.notifyRunStarted === 'function') {
-        childSessionRef.notifyRunStarted();
-      }
     }
 
     const bgPref = String(resolvedOpts.bg_preference || '').trim();
@@ -1913,6 +1910,11 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     run.runtime = runtime;
     runs.set(runId, run);
     activeRunId = runId;
+    // Count the run only once it is registered: a rejected start never reaches finalizeRunLifecycle,
+    // so counting earlier would leak the counter and block the child-session idle policy.
+    if (childBridge && typeof childSessionRef.notifyRunStarted === 'function') {
+      childSessionRef.notifyRunStarted();
+    }
     cancelIdleMemoryTrim();
     if (!dryRun && !shuttingDown) {
       keepAwakeActive = true;
