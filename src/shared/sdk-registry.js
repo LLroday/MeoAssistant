@@ -361,7 +361,7 @@ const SDK_CATALOG = [
     name: 'meo.scheduleRun',
     category: 'timing_control',
     signature: 'await meo.scheduleRun({ flowId?, delaySec, reason?, options?, params? })',
-    summary: '预约在指定秒数后自动再次运行本流程或指定流程（常用于定时冷却收菜/周期生产）。',
+    summary: '预约在指定秒数后自动再次运行本流程或指定流程（常用于定时冷却收菜/周期生产）。子会话忙碌时自动顺延；启动失败或任务失败时按 1/3/10/30/60 分钟重试，手动停止则不重试。',
     params: [
       { name: 'delaySec', type: 'number', desc: '延迟秒数（如 1800 表示 30 分钟后）' },
       { name: 'flowId', type: 'string', desc: '目标流程 ID，留空表示预约当前流程' },

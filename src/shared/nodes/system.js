@@ -72,7 +72,7 @@ add({
 
 add({
   type: 'system.schedule_run', title: '建立定时再运行任务', category: '文件与网络', icon: 'clock',
-  description: '按指定延迟秒数或目标时间戳建立持久化定时任务，到点后自动重新启动当前（或指定）任务流。',
+  description: '按指定延迟秒数或目标时间戳建立持久化定时任务，到点后自动重新启动当前（或指定）任务流。子会话忙碌时自动顺延；启动失败或任务失败时按 1/3/10/30/60 分钟重试，手动停止则不重试。',
   execOutputs: [exec('scheduled', '已建立定时'), exec('skipped', '已跳过'), exec('failed', '失败')],
   dataInputs: [
     pin('enabled', '启用定时', 'boolean', true),
