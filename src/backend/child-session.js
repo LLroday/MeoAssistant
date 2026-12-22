@@ -388,6 +388,22 @@ function resolveChildSessionLaunchCommand(command, profileBaseDir = '') {
  * Runs inside the Windows Child Session (or in-process for integration testing) and proxies
  * all window/capture/input/clipboard operations to its local-session WinHelper instance.
  */
+// Only an elevated token can list System32\\config, so this needs no helper process. null = unknown / not Windows.
+function isProcessElevated() {
+  if (process.platform !== 'win32') return null;
+  try {
+    fs.readdirSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'config'));
+    return true;
+  } catch (e) {
+    return e?.code === 'EPERM' || e?.code === 'EACCES' ? false : null;
+  }
+}
+
+/** True when a non-elevated agent serves an elevated host: programs that need admin rights cannot start from it. */
+function needsElevatedAgent({ agentInfo, hostElevated, elevate = true } = {}) {
+  return Boolean(elevate && hostElevated === true && agentInfo?.elevated === false);
+}
+
 function createChildSessionAgentServer({
   host = '127.0.0.1',
   port = 39642,
@@ -621,6 +637,7 @@ function createChildSessionAgentServer({
                 pid: process.pid,
                 sessionId: Number(sessionId || 0) || null,
                 sessionName: sessionName || process.env.SESSIONNAME || 'child-session',
+                elevated: isProcessElevated(),
                 heldKeys: [...heldKeys],
                 ts: Date.now(),
               };
@@ -1346,13 +1363,47 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     }, 10000);
   }
 
+  /**
+   * The Startup shortcut (never elevated) and Task Scheduler RunEx (elevated like the host) race for the agent port.
+   * When the non-elevated one wins, replace it: UAC cannot prompt in a child session, so admin programs fail to start.
+   */
+  async function replaceNonElevatedAgent(info) {
+    let current = info;
+    const outdated = () => needsElevatedAgent({
+      agentInfo: current, hostElevated: isProcessElevated(), elevate: config.elevate,
+    });
+    if (activeChildRuns > 0 || !outdated()) return current;
+    const sid = Number(current.sessionId || childSessionId || 0);
+    if (sid <= 1) return current;
+    for (let attempt = 0; attempt < 2 && outdated(); attempt += 1) {
+      const oldPid = current.pid;
+      await rpc('shutdown', {}, 1500).catch(() => {});
+      await new Promise((r) => setTimeout(r, 500));
+      await launchAgentInSession(sid, { force: true });
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((r) => setTimeout(r, 300));
+        const p = await ping();
+        if (p.connected && p.info?.pid !== oldPid) {
+          current = p.info;
+          break;
+        }
+      }
+    }
+    if (outdated()) {
+      lastError = '子会话代理未能以管理员权限启动，需要管理员权限的程序将无法在子会话中打开';
+      console.warn(`[child-session] ${lastError}`);
+    }
+    return current;
+  }
+
   async function ensureConnected({ timeoutMs = 30000 } = {}) {
     const p0 = await ping();
     const isRealWindowsSession = process.platform === 'win32' && isNativeHostAvailable() && Number(p0.info?.sessionId || 0) > 1;
     // GAP-38: If the child-session agent is alive inside a Disconnected Windows RDP session (e.g. after app restart or idle keep),
     // SendInput returns ERROR_ACCESS_DENIED (5) until the RDP host re-attaches and activates the session desktop!
     if (p0.connected && (!isRealWindowsSession || rdpConnected)) {
-      return { ok: true, alreadyConnected: true, info: p0.info };
+      const info = isRealWindowsSession ? await replaceNonElevatedAgent(p0.info) : p0.info;
+      return { ok: true, alreadyConnected: true, info };
     }
     if (process.platform !== 'win32' || !isNativeHostAvailable()) {
       if (p0.connected) return { ok: true, alreadyConnected: true, info: p0.info };
@@ -1372,7 +1423,8 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       const p = await ping();
       const realSid = Number(p.info?.sessionId || 0) > 1;
       if (p.connected && (!realSid || rdpConnected)) {
-        return { ok: true, autoConnected: true, reattachedRdp: Boolean(p0.connected), info: p.info };
+        const info = realSid ? await replaceNonElevatedAgent(p.info) : p.info;
+        return { ok: true, autoConnected: true, reattachedRdp: Boolean(p0.connected), info };
       }
       if (!rdpConnected && !rdpConnecting && lastError) {
         throw new Error(`自动连接 Windows 子会话失败：${lastError}`);
@@ -1802,6 +1854,8 @@ module.exports = {
   sanitizeChildConfig,
   resolveAgentNodeRuntime,
   resolveChildSessionLaunchCommand,
+  isProcessElevated,
+  needsElevatedAgent,
   createChildSessionAgentServer,
   createChildSessionManager,
 };

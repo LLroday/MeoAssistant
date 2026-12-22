@@ -11,6 +11,8 @@ const {
   sanitizeChildConfig,
   createChildSessionAgentServer,
   createChildSessionManager,
+  isProcessElevated,
+  needsElevatedAgent,
 } = require('../src/backend/child-session');
 const { newFlow } = require('../src/shared/flow');
 const { createStorage } = require('../src/backend/storage');
@@ -312,5 +314,32 @@ test('a start rejected by a busy child session does not leak the child-run count
   } finally {
     winhelper.shutdown?.();
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('a non-elevated agent is replaced only when the host is elevated', () => {
+  const agentInfo = { elevated: false };
+  assert.equal(needsElevatedAgent({ agentInfo, hostElevated: true }), true);
+  assert.equal(needsElevatedAgent({ agentInfo, hostElevated: false }), false);
+  assert.equal(needsElevatedAgent({ agentInfo, hostElevated: true, elevate: false }), false);
+  assert.equal(needsElevatedAgent({ agentInfo: { elevated: true }, hostElevated: true }), false);
+  // Agents from an older build, or other platforms, do not report elevation.
+  assert.equal(needsElevatedAgent({ agentInfo: {}, hostElevated: true }), false);
+  assert.equal(needsElevatedAgent({ agentInfo: { elevated: null }, hostElevated: null }), false);
+});
+
+test('agent ping reports whether the agent is elevated', async () => {
+  const agent = createChildSessionAgentServer({ port: 0, token: 't' });
+  const addr = await agent.start();
+  try {
+    const res = await fetch(`http://${addr.host}:${addr.port}/rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer t' },
+      body: JSON.stringify({ method: 'ping', params: {} }),
+    });
+    const data = await res.json();
+    assert.equal(data.result.elevated, isProcessElevated());
+  } finally {
+    await agent.stop();
   }
 });
