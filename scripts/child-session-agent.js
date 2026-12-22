@@ -100,7 +100,7 @@ agent.start().then((addr) => {
   if (!force) {
     // Rapid early sweeps during Explorer logon to catch CrossDeviceResume / CBS error popups immediately.
     // closeApps keeps sweeping for ~40s: Windows 11 delays Startup-folder / Run items by ~10s+ after logon,
-    // so a 3.5s window missed e.g. MAA.exe started from shell:startup (it then fought the main-session MAA).
+    // so a 3.5s window missed apps started from shell:startup (a second copy then fought the main-session one).
     for (const ms of [100, 600, 1500, 3000, 5500, 8500, 12000, 16000, 22000, 30000, 40000]) {
       setTimeout(() => runDesktopSanitizer(true), ms).unref?.();
     }

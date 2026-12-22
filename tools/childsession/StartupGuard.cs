@@ -208,7 +208,7 @@ namespace MeoChildSessionHost
             return list;
         }
 
-        // Store（AppX）应用自己注册的开机启动（Slack、iCloud、PC Manager…）：
+        // Store（AppX）应用自己注册的开机启动：
         // HKCU\...\AppModel\SystemAppData\<包>\<任务>\State，2 = 已启用，1 = 用户停用，0 = 默认停用
         internal const string AppxStartupRoot = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData";
 
@@ -664,7 +664,7 @@ namespace MeoChildSessionHost
                         Registry.CurrentUser, HkcuRunKey, HkcuApprovedKey, "hkcu", "HkcuApprovedBackup", excludedIds);
                 }
                 // 「启动」文件夹（shell:startup）里的快捷方式同样会在子会话登录时被 Explorer 拉起
-                // （例如 MAA.lnk 会在子会话里再开一个 MAA，跟主会话抢同一台模拟器）
+                // （同一个程序会在子会话里再开一份，跟主会话那份争抢同一个设备或资源）
                 if (_hkcuFolderBackup == null || _hkcuFolderBackup.Count == 0)
                 {
                     _hkcuFolderBackup = ArmApprovedNames(

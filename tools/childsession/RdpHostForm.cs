@@ -692,7 +692,7 @@ namespace MeoChildSessionHost
             catch { }
         }
 
-        // 实测（2026-12-21）：子会话登录后约 34 秒 Explorer 才处理「启动」文件夹，16 秒就解除会让 MAA.lnk / Ollama.lnk 照样被拉起。
+        // 实测（2026-12-21）：子会话登录后约 34 秒 Explorer 才处理「启动」文件夹，16 秒就解除会让其中的快捷方式照样被拉起。
         // 所以分两段：登录计划任务按 delayMs 恢复；Run / 启动文件夹 / AppX 只在 Explorer 登录时读取，留到 FullDisarmMs 再恢复。
         private const int FullDisarmMs = 90000;
 
