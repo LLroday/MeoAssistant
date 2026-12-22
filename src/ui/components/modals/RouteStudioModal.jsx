@@ -419,7 +419,15 @@ export default function RouteStudioModal({
       const res = await api.routeRecordStop({ save: true, smooth: false });
       setRecStatus(res.status || { recording: false });
       if (res.saved && res.path) {
-        toast?.(`录制已保存至 ${res.path}`, 'success');
+        const jf = res.jumpFilter || {};
+        const jumpNote = [
+          jf.removedCount ? `已剔除 ${jf.removedCount} 个定位跳点` : '',
+          jf.splitCount ? `远距离移动处已拆成 ${jf.splitCount + 1} 段` : '',
+        ].filter(Boolean).join('，');
+        toast?.(`录制已保存至 ${res.path}${jumpNote ? `（${jumpNote}）` : ''}`, 'success');
+        if (jf.skipped?.length) {
+          toast?.('疑似定位跳点过多，未自动剔除：请检查路线，必要时重录', 'info');
+        }
         await loadList();
         await openRouteFile(res.path);
       } else {
