@@ -1679,7 +1679,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     if (notificationsRef && !record.dry_run) {
       const nCfg = notificationsRef.getConfig();
       if (nCfg.enabled) {
-        if (record.status === 'error' && nCfg.notify_on_error) {
+        if ((record.status === 'error' || record.status === 'failed') && nCfg.notify_on_error) {
           void notificationsRef.send(
             `任务异常：${record.flow_name || record.flow_id}`,
             String(record.error || '执行失败'),

@@ -127,6 +127,54 @@ test('Batch 1: NotificationService dispatches multi-channel payloads with rate-l
   }
 });
 
+test('Batch 1: runner pushes a notification for failed runs even when completion notices are off', async () => {
+  const { createStorage } = require('../src/backend/storage');
+  const { createRunner } = require('../src/backend/runner');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meo-notif-run-'));
+  const sent = [];
+  const cfg = { enabled: true, notify_on_error: true, notify_on_complete: false };
+  const storage = createStorage(path.join(tmp, 'data'));
+  const runner = createRunner({
+    storage,
+    configStore: { getSettings: () => ({ capture_mode: 'auto', ocr_backend: 'auto' }) },
+    llm: null,
+    broadcast: () => {},
+    notificationService: {
+      getConfig: () => ({ ...cfg }),
+      send: async (title, message, opts) => { sent.push({ title, message, level: opts.level }); return { ok: true }; },
+    },
+  });
+  const runScript = async (name, script) => {
+    const flow = await storage.saveFlow({ name, mode: 'script', script });
+    const started = await runner.start(flow.id);
+    let record = null;
+    for (let i = 0; i < 200; i += 1) {
+      record = await runner.getRun(started.run_id);
+      if (record && ['success', 'failed', 'error', 'stopped'].includes(record.status) && record.finished_at) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    return record.status;
+  };
+  try {
+    assert.equal(await runScript('ok flow', 'return 1;'), 'success');
+    assert.equal(sent.length, 0);
+
+    assert.equal(await runScript('broken flow', "throw new Error('boom');"), 'failed');
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].title, /broken flow/);
+    assert.match(sent[0].message, /boom/);
+    assert.equal(sent[0].level, 'error');
+
+    cfg.notify_on_error = false;
+    await runScript('muted flow', "throw new Error('boom');");
+    assert.equal(sent.length, 1);
+  } finally {
+    await runner.shutdown?.();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('Batch 1 & 2 Native WinHelper: set_keep_awake, click-through hud_draw_overlay & ensure_foreground_unblocked', async () => {
   const awakeOn = await winhelper.call('set_keep_awake', { enabled: true, keepDisplay: true }, 5000);
   assert.equal(awakeOn.ok, true);
