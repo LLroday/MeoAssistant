@@ -347,3 +347,44 @@ test('REST API /api/auto-tasks full CRUD + export/import integration', async () 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Editing a task while it runs keeps its checkpoint, result and next schedule', async () => {
+  const dir = makeTmpDir();
+  let fakeNow = new Date(2026, 0, 5, 5, 29, 0).getTime();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const runner = makeMockRunner({
+    flow_a: async () => { await gate; return { status: 'success' }; },
+  });
+  const mgr = createAutoTaskManager({ dataDir: dir, runner, autoStartTick: false, nowFn: () => fakeNow });
+
+  try {
+    const task = mgr.create({
+      name: '每日任务',
+      enabled: true,
+      trigger: { type: 'daily', time: '05:30' },
+      checkpoint: { enabled: true, reset_hour: 4 },
+      steps: [{ type: 'flow', flow_id: 'flow_a' }, { type: 'flow', flow_id: 'flow_b' }],
+    });
+    fakeNow += 60_000;
+    mgr.tick();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(mgr.get(task.id).state.last_status, 'running');
+
+    // Reorder the steps while the first one is still running
+    mgr.update(task.id, { steps: [...mgr.get(task.id).steps].reverse() });
+    release();
+    await new Promise((r) => setTimeout(r, 60));
+
+    const cur = mgr.get(task.id);
+    assert.deepEqual(runner.calls.map((c) => c.flowId), ['flow_a', 'flow_b']);
+    assert.deepEqual(cur.steps.map((s) => s.flow_id), ['flow_b', 'flow_a']);
+    assert.equal(cur.state.last_status, 'success');
+    assert.equal(cur.state.daily_checkpoint.completed_step_ids.length, 2);
+    assert.equal(cur.history.length, 1);
+    assert.equal(cur.state.next_run_at, new Date(2026, 0, 6, 5, 30, 0).getTime());
+  } finally {
+    mgr.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

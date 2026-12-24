@@ -688,6 +688,15 @@ function createAutoTaskManager({
     return get(task.id);
   }
 
+  // A running execution keeps a reference to its task object and records progress, the result and
+  // the next schedule on it. Swapping in a new object mid-run would strand all of that on the old
+  // one, leaving the task "running" with no next_run_at, so definition changes are applied in place.
+  function commitTask(next) {
+    const current = tasks.get(next.id);
+    if (current) Object.assign(current, next);
+    else tasks.set(next.id, next);
+  }
+
   function update(id, patch = {}) {
     const existing = tasks.get(id);
     if (!existing) throw new Error(`自动任务不存在: ${id}`);
@@ -723,7 +732,7 @@ function createAutoTaskManager({
       merged.state.next_run_at = null;
     }
 
-    tasks.set(id, merged);
+    commitTask(merged);
     save();
     emitUpdate();
     return get(id);
@@ -960,7 +969,7 @@ function createAutoTaskManager({
         candidate.parent_id = '';
       }
       candidate.state.next_run_at = candidate.enabled ? computeNextRunAt(candidate, now, { appStartedAt }) : null;
-      tasks.set(candidate.id, candidate);
+      commitTask(candidate);
       imported.push(candidate.id);
     }
 
@@ -1170,6 +1179,8 @@ function createAutoTaskManager({
       offParent = parentSignal.onAbort(() => signal.abort());
     }
 
+    // This run follows the steps it started with; edits made meanwhile apply from the next run.
+    const steps = task.steps;
     const startedAt = nowFn();
     const cpCfg = normalizeCheckpoint(task.checkpoint);
     const useDailyCheckpoint = Boolean(cpCfg.enabled && !ignoreCheckpoint && !dryRun);
@@ -1195,11 +1206,11 @@ function createAutoTaskManager({
       status: 'running',
       started_at: startedAt,
       current_step_index: 0,
-      total_steps: task.steps.length,
+      total_steps: steps.length,
       current_step_label: '',
       current_run_id: '',
       signal,
-      step_results: task.steps.map((s, idx) => ({
+      step_results: steps.map((s, idx) => ({
         step_id: s.id,
         type: s.type,
         label: s.label || s.flow_name || s.auto_task_name || (s.type === 'delay' ? `等待 ${s.delay_seconds} 秒` : s.flow_id || s.auto_task_id || '步骤'),
@@ -1224,8 +1235,8 @@ function createAutoTaskManager({
     let fatalError = '';
 
     try {
-      for (let i = 0; i < task.steps.length; i += 1) {
-        const step = task.steps[i];
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i];
         const resRec = exec.step_results[i];
         if (signal.aborted) {
           resRec.status = 'skipped';
@@ -1435,7 +1446,7 @@ function createAutoTaskManager({
       finished_at: finishedAt,
       duration_ms: Math.max(0, finishedAt - startedAt),
       status: finalStatus,
-      total_steps: task.steps.length,
+      total_steps: steps.length,
       succeeded_steps: succeeded,
       failed_steps: failed,
       skipped_steps: skipped,
