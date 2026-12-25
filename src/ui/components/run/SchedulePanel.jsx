@@ -178,6 +178,8 @@ export default function SchedulePanel({
                     <span>预计 <b>{runAtStr}</b> 自动启动</span>
                   </div>
                   {s.reason && <div className="sched-item-reason">{s.reason}</div>}
+                  {s.waiting_for && <div className="sched-item-reason">{s.waiting_for}</div>}
+                  {s.attempts > 0 && <div className="sched-item-reason">第 {s.attempts} 次重试 · 上次失败：{s.error}</div>}
                   <div className="row gap-6 mt-6">
                     <button className="btn tiny primary flex-1" onClick={() => onRunNow?.(s.id)}>
                       <Play size={11} /> 立即执行
@@ -221,7 +223,7 @@ export default function SchedulePanel({
             <div className="sched-section-label mt-12">最近单次记录 ({history.length})</div>
             <div className="sched-history">
               {history.map((h) => (
-                <div key={h.id} className={`sched-hist-row ${h.status}`}>
+                <div key={h.id} className={`sched-hist-row ${h.status}`} title={h.error || ''}>
                   {h.status === 'triggered' ? <CheckCircle2 size={12} className="text-ok" />
                     : h.status === 'failed' ? <AlertCircle size={12} className="text-err" />
                       : <Ban size={12} className="muted-sm" />}

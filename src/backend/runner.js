@@ -753,7 +753,9 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           if (res && res.title) run.stats.last_window_title = res.title;
           if (res && res.captureId) trackRunCapture(run, res.captureId);
           return res;
-        } catch {
+        } catch (e) {
+          // Report why: callers only see a null capture.
+          emitEvent(run, { type: 'log', level: 'warn', message: `截屏失败（${cs ? 'child_session' : 'local'} · hwnd=${hwnd}）：${e?.message || e}` });
           return null;
         }
       },
@@ -789,8 +791,24 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           }
           return c;
         });
+        // In child-session mode the frame is scanned by the host's winhelper, whose cursor_state would
+        // report the console session's cursor. Evaluate those checks inside the child session instead.
+        const childCursorChecks = (cs && typeof cs.cursorState === 'function')
+          ? origChecks.filter((c) => c && c.kind === 'cursor_state' && c.id)
+          : [];
+        const overrideChildCursor = async (res) => {
+          if (!childCursorChecks.length || !res || typeof res !== 'object') return res;
+          res.results = res.results && typeof res.results === 'object' ? res.results : {};
+          for (const c of childCursorChecks) {
+            try {
+              const r = await cs.cursorState({ ...c, hwnd: Number(params.hwnd || c.hwnd || 0) });
+              if (r && r.ok !== false) res.results[c.id] = r;
+            } catch { /* keep the host result */ }
+          }
+          return res;
+        };
         try {
-          const res = await winhelper.call('scan', { ...scanParams, checks: strippedChecks }, 30000);
+          const res = await overrideChildCursor(await winhelper.call('scan', { ...scanParams, checks: strippedChecks }, 30000));
           for (const c of origChecks) {
             if (c && c.kind === 'template' && c.templateKey && c.image) {
               sentTemplateKeys.add(c.templateKey);
@@ -803,7 +821,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
             for (const c of origChecks) {
               if (c && c.templateKey) sentTemplateKeys.delete(c.templateKey);
             }
-            const res = await winhelper.call('scan', { ...scanParams, checks: origChecks }, 30000);
+            const res = await overrideChildCursor(await winhelper.call('scan', { ...scanParams, checks: origChecks }, 30000));
             for (const c of origChecks) {
               if (c && c.kind === 'template' && c.templateKey && c.image) {
                 sentTemplateKeys.add(c.templateKey);
@@ -1010,6 +1028,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         return winhelper.call('roi_diff_reset', { slot: String(slot || '') }, 5000);
       },
       async cursorState(opts = {}) {
+        if (cs && typeof cs.cursorState === 'function') return cs.cursorState(opts || {});
         return winhelper.call('cursor_state', opts || {}, 4000);
       },
       async audioStart(opts = {}) {
@@ -1660,7 +1679,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     if (notificationsRef && !record.dry_run) {
       const nCfg = notificationsRef.getConfig();
       if (nCfg.enabled) {
-        if (record.status === 'error' && nCfg.notify_on_error) {
+        if ((record.status === 'error' || record.status === 'failed') && nCfg.notify_on_error) {
           void notificationsRef.send(
             `任务异常：${record.flow_name || record.flow_id}`,
             String(record.error || '执行失败'),
@@ -1736,9 +1755,6 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         }
       }
       childBridge = childSessionRef.createBridge();
-      if (typeof childSessionRef.notifyRunStarted === 'function') {
-        childSessionRef.notifyRunStarted();
-      }
     }
 
     const bgPref = String(resolvedOpts.bg_preference || '').trim();
@@ -1894,6 +1910,11 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     run.runtime = runtime;
     runs.set(runId, run);
     activeRunId = runId;
+    // Count the run only once it is registered: a rejected start never reaches finalizeRunLifecycle,
+    // so counting earlier would leak the counter and block the child-session idle policy.
+    if (childBridge && typeof childSessionRef.notifyRunStarted === 'function') {
+      childSessionRef.notifyRunStarted();
+    }
     cancelIdleMemoryTrim();
     if (!dryRun && !shuttingDown) {
       keepAwakeActive = true;
@@ -4340,6 +4361,14 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           hint: `将 PP-OCRv5 模型放入 ${ocrSt.profiles?.accurate?.modelDir || 'native/ocr-models/accurate'}`,
         });
       }
+      if (ocrSt.text_variant && ocrSt.text_variant.ok === false) {
+        degradations.push({
+          area: 'ocr_text_variant',
+          severity: 'warn',
+          reason: `已设置 MEO_OCR_TEXT_VARIANT 但繁转简未生效，OCR 结果保持原字形：${ocrSt.text_variant.error}`,
+          hint: '执行 npm install 确认 opencc-js 已安装，或把 MEO_OCR_TEXT_VARIANT 改为 zh-Hans；修改后需重启',
+        });
+      }
     }
     const hasBlockingDeg = degradations.some((d) => d.severity === 'error' || d.severity === 'warn');
     const readiness = {
@@ -4347,6 +4376,8 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       ocr_effective_backend: ocrSt?.effective_backend || (ocrAvailable() ? 'winrt' : 'unavailable'),
       ocr_engine: ocrSt?.engine || (ocrAvailable() ? 'Windows WinRT 本地 OCR（中英文）' : 'OCR 不可用'),
       ocr_profiles: ocrSt?.profiles || null,
+      ocr_default_profile: ocrSt?.default_profile || 'auto',
+      ocr_text_variant: ocrSt?.text_variant || null,
       ocr_shm_enabled: vision.shm_ocr,
       vision_effective_backend: vision.effective_backend,
       match_backend: vision.match_backend,

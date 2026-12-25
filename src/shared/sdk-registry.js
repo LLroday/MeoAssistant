@@ -361,7 +361,7 @@ const SDK_CATALOG = [
     name: 'meo.scheduleRun',
     category: 'timing_control',
     signature: 'await meo.scheduleRun({ flowId?, delaySec, reason?, options?, params? })',
-    summary: '预约在指定秒数后自动再次运行本流程或指定流程（常用于定时冷却收菜/周期生产）。',
+    summary: '预约在指定秒数后自动再次运行本流程或指定流程（常用于定时冷却收菜/周期生产）。子会话忙碌时自动顺延；启动失败或任务失败时按 1/3/10/30/60 分钟重试，手动停止则不重试。',
     params: [
       { name: 'delaySec', type: 'number', desc: '延迟秒数（如 1800 表示 30 分钟后）' },
       { name: 'flowId', type: 'string', desc: '目标流程 ID，留空表示预约当前流程' },
@@ -1464,12 +1464,13 @@ const SDK_CATALOG = [
   {
     name: 'meo.nav.focusMapCoord',
     category: 'nav_3d',
-    signature: 'await meo.nav.focusMapCoord({ target: { x, y }, mapKey?, dataPath?, downscaleFactor?, screenWidth?, screenHeight?, scales?, hintScale?, minScale?, maxScale?, safeZone?, maxSteps?, zoomWheelStep?, dragFn?, onLocateFailed?, dryRun? })',
+    signature: 'await meo.nav.focusMapCoord({ target: { x, y }, mapKey?, dataPath?, downscaleFactor?, screenWidth?, screenHeight?, scales?, hintScale?, minScale?, maxScale?, safeZone?, maxSteps?, maxTotalSteps?, zoomWheelStep?, dragFn?, onLocateFailed?, dryRun? })',
     summary: '通用大地图闭环缩放平移聚焦原语（GAP-113）：基于离线缩略底图配准当前地图视口，锁定缩放带仅搜邻近 3 尺度（提速 ~5×），缩放越界时自动发真实滚轮缩放（替代盲目横拖），每次拖拽后在线标定真实拖拽增益 dragGain 并在拖拽受阻时自动点空白消弹窗，1~2 步将任意世界坐标精准居中至可点击安全区。',
     params: [
-      { name: 'opts', type: '{ target: { x, y }, mapKey?: string, dataPath?: string, downscaleFactor?: number, screenWidth?: number, screenHeight?: number, scales?: number[]|string, hintScale?: number, minScale?: number, maxScale?: number, safeZone?: { minX, maxX, minY, maxY }, maxSteps?: number, maxZoomSteps?: number, zoomWheelStep?: number, minAcceptScore?: number, dragFn?: Function, onLocateFailed?: Function, dryRun?: boolean }', desc: '目标世界坐标、大地图底图路径/键名、缩放区间与拖拽安全区' },
+      { name: 'opts', type: '{ target: { x, y }, mapKey?: string, dataPath?: string, downscaleFactor?: number, screenWidth?: number, screenHeight?: number, scales?: number[]|string, hintScale?: number, minScale?: number, maxScale?: number, safeZone?: { minX, maxX, minY, maxY }, maxSteps?: number, maxTotalSteps?: number, maxZoomSteps?: number, zoomWheelStep?: number, minAcceptScore?: number, dragFn?: Function, onLocateFailed?: Function, dryRun?: boolean }', desc: '目标世界坐标、大地图底图路径/键名、缩放区间与拖拽安全区' },
     ],
-    returns: 'Promise<{ ok, mapKey, target, sx, sy, worldCx?, worldCy?, scale, score, steps, drags, zooms, dragGain, elapsedMs, reason? }>',
+    returns: 'Promise<{ ok, mapKey, target, sx, sy, worldCx?, worldCy?, scale, score, steps, drags, zooms, dragGain, stepBudget, elapsedMs, reason? }>',
+    gotchas: 'maxSteps（默认 10）是基础步数预算；目标很远时每次拖拽受 maxDragX/Y 限制，只要每步定位都在靠近目标，预算会按剩余所需拖拽次数 +2 自动延长，上限 maxTotalSteps（默认 40）；停滞或远离时不延长。',
     example: 'const loc = await meo.nav.focusMapCoord({\n  mapKey: "bigmap_region_a",\n  dataPath: "maps/region_a_d8.png",\n  downscaleFactor: 8,\n  target: { x: 3450, y: 5200 },\n  maxScale: 0.38,\n});\nif (loc.ok) await meo.click(loc.sx, loc.sy);',
     tags: ['focusMapCoord', 'bigmap', 'pan', 'zoom', '大地图', '平移聚焦', '滚轮缩放', '底图配准', 'GAP-113'],
   },

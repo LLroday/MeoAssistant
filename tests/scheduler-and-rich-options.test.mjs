@@ -140,6 +140,84 @@ test('Scheduler: persists schedules, deduplicates by flowId, defers on active ru
   }
 });
 
+test('Scheduler: busy child session defers, failed start or run retries, stopped run does not', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meo-sched-retry-'));
+  let actives = [];
+  let autoTasks = [];
+  let startError = null;
+  let outcome = { status: 'success' };
+  let starts = 0;
+  const sched = createScheduler({
+    dataDir: tmpDir,
+    runner: {
+      activeRuns: () => actives,
+      start: async () => {
+        starts += 1;
+        if (startError) throw new Error(startError);
+        return { run_id: `run_${starts}` };
+      },
+      waitRun: async () => outcome,
+    },
+    storage: null,
+    getActiveAutoTasks: () => autoTasks,
+  });
+  const settle = () => new Promise((r) => setImmediate(r));
+  const add = (flowId) => sched.schedule({ flowId, delaySec: 300, executionMode: 'child_session' });
+  try {
+    // Busy: another child-session run, or an auto-task queue between two of its steps
+    const a = await add('flow_a');
+    actives = [{ flow_id: 'flow_z', flow_name: '其他任务', execution_mode: 'child_session' }];
+    assert.equal((await sched.runNow(a.id)).deferred, true);
+    actives = [];
+    autoTasks = [{ task_name: '每日队列', execution_mode: 'child_session' }];
+    assert.equal((await sched.runNow(a.id)).deferred, true);
+    assert.match(sched.get(a.id).waiting_for, /每日队列/);
+    assert.equal(starts, 0);
+    assert.equal(sched.get(a.id).attempts, undefined, 'waiting must not use up retries');
+    autoTasks = [];
+
+    // Failed start: retried 5 times, then failed
+    startError = '自动连接超时';
+    for (let i = 1; i <= 5; i += 1) {
+      await sched.runNow(a.id);
+      assert.equal(sched.get(a.id).status, 'pending');
+      assert.equal(sched.get(a.id).attempts, i);
+      assert.ok(sched.get(a.id).run_at > Date.now() + 50000);
+    }
+    await sched.runNow(a.id);
+    assert.equal(sched.get(a.id).status, 'failed');
+    startError = null;
+
+    // Failed run: retried
+    outcome = { status: 'failed', error: '等待窗口超时' };
+    const b = await add('flow_b');
+    await sched.runNow(b.id);
+    await settle();
+    assert.equal(sched.get(b.id).status, 'pending');
+    assert.equal(sched.get(b.id).error, '等待窗口超时');
+
+    // Stopped by the user: not retried
+    outcome = { status: 'stopped' };
+    const c = await add('flow_c');
+    await sched.runNow(c.id);
+    await settle();
+    assert.equal(sched.get(c.id).status, 'triggered');
+
+    // The run booked its own next round before failing: keep only that one
+    outcome = { status: 'failed', error: 'x' };
+    const d = await add('flow_d');
+    const running = sched.runNow(d.id);
+    await sched.schedule({ flowId: 'flow_d', delaySec: 600 });
+    await running;
+    await settle();
+    assert.equal(sched.get(d.id).status, 'failed');
+    assert.equal(sched.list().filter((s) => s.flow_id === 'flow_d' && s.status === 'pending').length, 1);
+  } finally {
+    sched.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('Node system.schedule_run & REST /api/schedules work end-to-end', async () => {
   const flow = newFlow({
     name: '定时节点测试',

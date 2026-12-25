@@ -4,11 +4,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { newId } = require('../shared/util');
 
-function createScheduler({ dataDir, runner, storage, broadcast }) {
+const BUSY_RETRY_MS = 30000;
+// Delay before each retry after a failed start or a failed run; when used up, the schedule ends as failed.
+const RETRY_DELAYS_MS = [1, 3, 10, 30, 60].map((min) => min * 60000);
+
+function createScheduler({ dataDir, runner, storage, broadcast, getActiveAutoTasks = () => [] }) {
   const FILE = path.join(dataDir, 'schedules.json');
   let items = [];
   let timer = null;
   let ticking = false;
+  let closed = false;
 
   function load() {
     try {
@@ -137,6 +142,41 @@ function createScheduler({ dataDir, runner, storage, broadcast }) {
     return count;
   }
 
+  // The child session runs one task at a time, and an auto-task queue owns it between its steps too.
+  function childSessionBusyWith(item, actives) {
+    if (item.execution_mode !== 'child_session') return '';
+    const run = actives.find((r) => !r.dry_run && (r.execution_mode || 'local') === 'child_session');
+    if (run) return run.flow_name || run.run_id || '子会话任务';
+    const task = (getActiveAutoTasks() || []).find((e) => e?.execution_mode === 'child_session');
+    return task ? (task.task_name || '自动任务队列') : '';
+  }
+
+  // Puts a failed schedule back to pending. Returns false when retries are used up or a newer schedule replaced it.
+  function retryLater(item, error) {
+    const attempts = item.attempts || 0;
+    if (closed || attempts >= RETRY_DELAYS_MS.length) return false;
+    if (items.some((s) => s !== item && s.status === 'pending' && s.flow_id === item.flow_id)) return false;
+    item.attempts = attempts + 1;
+    item.status = 'pending';
+    item.error = error;
+    item.run_at = Date.now() + RETRY_DELAYS_MS[attempts];
+    if (!items.includes(item)) items.push(item);
+    return true;
+  }
+
+  async function watchOutcome(item, runId) {
+    if (!runId || typeof runner.waitRun !== 'function') return;
+    const finished = await runner.waitRun(runId);
+    // 'stopped' is the user's decision, so it is never retried.
+    if (closed || !['failed', 'error'].includes(finished?.status)) return;
+    if (item.status !== 'triggered' || item.last_run_id !== runId) return;
+    item.error = finished.error || '任务执行失败';
+    if (!retryLater(item, item.error)) item.status = 'failed';
+    prune();
+    save();
+    emitUpdate();
+  }
+
   async function triggerItem(item) {
     if (!item || item.status !== 'pending') return { ok: false, error: '定时任务不存在或非等待状态' };
     const actives = typeof runner?.activeRuns === 'function' ? runner.activeRuns() : [];
@@ -146,6 +186,15 @@ function createScheduler({ dataDir, runner, storage, broadcast }) {
       emitUpdate();
       return { ok: true, deferred: true, run_at: item.run_at };
     }
+    const busyWith = childSessionBusyWith(item, actives);
+    if (busyWith) {
+      item.run_at = Date.now() + BUSY_RETRY_MS;
+      item.waiting_for = `子会话忙碌：等待「${busyWith}」结束`;
+      save();
+      emitUpdate();
+      return { ok: true, deferred: true, run_at: item.run_at, waiting_for: item.waiting_for };
+    }
+    delete item.waiting_for;
     item.status = 'triggered';
     item.triggered_at = Date.now();
     try {
@@ -161,10 +210,11 @@ function createScheduler({ dataDir, runner, storage, broadcast }) {
       prune();
       save();
       emitUpdate();
+      void watchOutcome(item, item.last_run_id).catch(() => {});
       return { ok: true, run_id: item.last_run_id, schedule: item };
     } catch (e) {
-      item.status = 'failed';
       item.error = e?.message || String(e);
+      if (!retryLater(item, item.error)) item.status = 'failed';
       prune();
       save();
       emitUpdate();
@@ -198,6 +248,7 @@ function createScheduler({ dataDir, runner, storage, broadcast }) {
   timer.unref?.();
 
   function shutdown() {
+    closed = true;
     if (timer) {
       clearInterval(timer);
       timer = null;

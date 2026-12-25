@@ -16,6 +16,7 @@ const {
   clusterStuckHotspots,
   optimizeRouteWithAvoidZones,
 } = require('../engine/nav/route-planner');
+const { filterTrackJumps } = require('../engine/nav/track-filter');
 
 function normalizeRelPath(raw) {
   const cleaned = String(raw || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
@@ -126,6 +127,27 @@ function inferRegionFromMapPath(mapPath = '') {
     .replace(/_map$/i, '')
     .trim();
   return stripped;
+}
+
+/**
+ * Drops localization jumps from freshly recorded strokes. `pointTimes` maps each point object to its sample time (ms).
+ * Removed points are kept in the returned summary (stored in route meta) so a wrong call can be undone by hand.
+ */
+function cleanRecordedStrokes(strokes, pointTimes, { minDistPx = 28 } = {}) {
+  const out = [];
+  const summary = { removedCount: 0, splitCount: 0, removedPoints: [], skipped: [] };
+  for (const stroke of strokes) {
+    const pts = stroke.points || [];
+    const res = filterTrackJumps(pts, pts.map((p) => pointTimes.get(p)), { slackPx: Math.max(20, minDistPx) });
+    if (res.skippedReason) summary.skipped.push({ label: stroke.label, reason: res.skippedReason });
+    for (const i of res.removed) summary.removedPoints.push({ label: stroke.label, index: i, ...pts[i] });
+    res.segments.forEach((segPts, k) => {
+      out.push({ ...stroke, label: k === 0 ? stroke.label : `${stroke.label}-${k + 1}`, points: segPts });
+    });
+    summary.splitCount += Math.max(0, res.segments.length - 1);
+  }
+  summary.removedCount = summary.removedPoints.length;
+  return { strokes: out, summary };
 }
 
 function computeRouteStats(route) {
@@ -1179,6 +1201,13 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
     }
   }
 
+  // Every recorded point needs its sample time: jump filtering is skipped for strokes with untimed points
+  function appendPoint(s, stroke, pt, sampledAtMs) {
+    stroke.points.push(pt);
+    s.pointTimes.set(pt, sampledAtMs || Date.now());
+    s.lastPoint = pt;
+  }
+
   function flushActiveBurst(s) {
     if (!s || !s.activeBurst) return;
     const b = s.activeBurst;
@@ -1343,6 +1372,7 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
       startedAtMs: Date.now(),
       lastPose: null,
       lastPoint: null,
+      pointTimes: new WeakMap(),
       lastHeading: null,
       locateAttempts: 0,
       locateHits: 0,
@@ -1377,8 +1407,7 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
           pt.heading = Math.round(Number(lp.heading) * 10) / 10;
         }
         if (session.keyStates[session.sprintKey]) pt.sprint = true;
-        curStroke.points.push(pt);
-        session.lastPoint = pt;
+        appendPoint(session, curStroke, pt, session.lastPoseAt);
         broadcast?.({
           type: 'route_record_point',
           strokeIndex: session.route.strokes.length - 1,
@@ -1524,9 +1553,11 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
       session.pollingPose = true;
       try {
         session.locateAttempts += 1;
+        const sampledAt = Date.now();
         const pose = await session.tracker.locate({ fresh: true });
         if (!session) return;
         session.lastPose = pose;
+        session.lastPoseAt = sampledAt;
         session.lastError = '';
 
         // Refresh live pitch-lock telemetry periodically when enabled
@@ -1596,8 +1627,7 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
               pt.deltaZ = -Math.round((session.pendingDescendMs / 1000) * session.verticalCalib.downRateMps * 10) / 10;
               session.pendingDescendMs = 0;
             }
-            curStroke.points.push(pt);
-            session.lastPoint = pt;
+            appendPoint(session, curStroke, pt, sampledAt);
             if (heading !== null) session.lastHeading = heading;
             broadcast?.({
               type: 'route_record_point',
@@ -1677,6 +1707,7 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
         if (fresh && fresh.found) {
           pose = fresh;
           session.lastPose = fresh;
+          session.lastPoseAt = Date.now();
         }
       } catch { /* use last known pose */ }
     }
@@ -1706,8 +1737,7 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
     if (o.note) pt.note = String(o.note).trim();
     if (Number(o.pauseSec) > 0) pt.pauseSec = Number(o.pauseSec);
 
-    curStroke.points.push(pt);
-    session.lastPoint = pt;
+    appendPoint(session, curStroke, pt, Date.now());
     broadcast?.({
       type: 'route_record_point',
       strokeIndex: session.route.strokes.length - 1,
@@ -1756,6 +1786,12 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
 
     // Filter out completely empty strokes
     cur.route.strokes = cur.route.strokes.filter((s) => Array.isArray(s.points) && s.points.length > 0);
+    const cleaned = cleanRecordedStrokes(cur.route.strokes, cur.pointTimes, { minDistPx: cur.minDistPx });
+    cur.route.strokes = cleaned.strokes;
+    const jumpFilter = cleaned.summary;
+    if (jumpFilter.removedCount || jumpFilter.splitCount || jumpFilter.skipped.length) {
+      cur.route.meta = { ...(cur.route.meta || {}), jumpFilter };
+    }
     const hasVerticalActions = cur.route.strokes.some((st) => (st.points || []).some((pt) => Math.abs(Number(pt.deltaZ || 0)) >= 0.25 || (pt.climbMs || 0) > 0 || (pt.descendMs || 0) > 0));
     cur.route.meta = { ...(cur.route.meta || {}), hasVerticalActions };
     const shouldSave = opts?.save !== false && cur.route.strokes.length > 0;
@@ -1774,6 +1810,7 @@ function createRouteRecorder({ dataDir, configStore, broadcast } = {}) {
       path: saved?.path || '',
       route: saved?.route || cur.route,
       stats: saved?.stats || computeRouteStats(cur.route),
+      jumpFilter,
       status: buildStatus(),
     };
   }
@@ -1893,4 +1930,5 @@ module.exports = {
   createRouteRecorder,
   normalizeRouteDoc,
   computeRouteStats,
+  cleanRecordedStrokes,
 };

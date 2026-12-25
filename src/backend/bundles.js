@@ -162,12 +162,16 @@ function containsLocalAbsolutePath(val) {
   return LOCAL_ABS_PATH_RE.test(s);
 }
 
-function redactPathForReport(val) {
+// Mask home-directory usernames and keep everything else. Use this for content that ships in the bundle.
+function redactHomePaths(val) {
   return String(val || '')
     .replace(USER_HOME_SEG_RE, '$1***')
-    .replace(POSIX_HOME_SEG_RE, '$1***')
-    .trim()
-    .slice(0, 120);
+    .replace(POSIX_HOME_SEG_RE, '$1***');
+}
+
+// Short, redacted preview for the sanitize report only; never write it back into exported content.
+function redactPathForReport(val) {
+  return redactHomePaths(val).trim().slice(0, 120);
 }
 
 function sanitizeFlowForExport(rawFlow, { stripLocalPaths = true } = {}) {
@@ -196,7 +200,7 @@ function sanitizeFlowForExport(rawFlow, { stripLocalPaths = true } = {}) {
     if (typeof opt.help === 'string' && (USER_HOME_SEG_RE.test(opt.help) || POSIX_HOME_SEG_RE.test(opt.help))) {
       USER_HOME_SEG_RE.lastIndex = 0;
       POSIX_HOME_SEG_RE.lastIndex = 0;
-      opt.help = redactPathForReport(opt.help);
+      opt.help = redactHomePaths(opt.help);
     }
   }
   if (flow.option_values && typeof flow.option_values === 'object') {
@@ -249,11 +253,11 @@ function sanitizeFlowForExport(rawFlow, { stripLocalPaths = true } = {}) {
   }
 
   // 3. Redact personal home usernames in flow description & spec text
-  if (typeof flow.description === 'string') flow.description = redactPathForReport(flow.description);
+  if (typeof flow.description === 'string') flow.description = redactHomePaths(flow.description);
   if (flow.spec && typeof flow.spec === 'object') {
     if (Array.isArray(flow.spec.constraints)) {
       flow.spec.constraints = flow.spec.constraints.map((c) => (
-        typeof c === 'string' && containsLocalAbsolutePath(c) ? redactPathForReport(c) : c
+        typeof c === 'string' && containsLocalAbsolutePath(c) ? redactHomePaths(c) : c
       ));
     }
   }
@@ -848,8 +852,8 @@ async function exportBundle({
       knowledge = rawKn.map((k) => {
         const copy = JSON.parse(JSON.stringify(k));
         if (sanitize && stripLocalPaths) {
-          if (typeof copy.detail === 'string') copy.detail = redactPathForReport(copy.detail);
-          if (typeof copy.evidence === 'string') copy.evidence = redactPathForReport(copy.evidence);
+          if (typeof copy.detail === 'string') copy.detail = redactHomePaths(copy.detail);
+          if (typeof copy.evidence === 'string') copy.evidence = redactHomePaths(copy.evidence);
         }
         return copy;
       });

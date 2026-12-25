@@ -333,6 +333,7 @@ function createAutoTaskManager({
   tickMs = 1000,
   autoStartTick = true,
   nowFn = () => Date.now(),
+  childSessionBusyPollMs = 15000,
 } = {}) {
   const filePath = path.join(dataDir, 'auto-tasks.json');
   const appStartedAt = nowFn();
@@ -573,6 +574,7 @@ function createAutoTaskManager({
       total_steps: exec.total_steps,
       current_step_label: exec.current_step_label,
       current_run_id: exec.current_run_id,
+      waiting_for: exec.waiting_for || '',
       step_results: exec.step_results.map((s) => ({ ...s })),
     };
   }
@@ -686,6 +688,15 @@ function createAutoTaskManager({
     return get(task.id);
   }
 
+  // A running execution keeps a reference to its task object and records progress, the result and
+  // the next schedule on it. Swapping in a new object mid-run would strand all of that on the old
+  // one, leaving the task "running" with no next_run_at, so definition changes are applied in place.
+  function commitTask(next) {
+    const current = tasks.get(next.id);
+    if (current) Object.assign(current, next);
+    else tasks.set(next.id, next);
+  }
+
   function update(id, patch = {}) {
     const existing = tasks.get(id);
     if (!existing) throw new Error(`自动任务不存在: ${id}`);
@@ -721,7 +732,7 @@ function createAutoTaskManager({
       merged.state.next_run_at = null;
     }
 
-    tasks.set(id, merged);
+    commitTask(merged);
     save();
     emitUpdate();
     return get(id);
@@ -958,7 +969,7 @@ function createAutoTaskManager({
         candidate.parent_id = '';
       }
       candidate.state.next_run_at = candidate.enabled ? computeNextRunAt(candidate, now, { appStartedAt }) : null;
-      tasks.set(candidate.id, candidate);
+      commitTask(candidate);
       imported.push(candidate.id);
     }
 
@@ -985,7 +996,42 @@ function createAutoTaskManager({
     return get(rootId);
   }
 
+  // The child session runs one task at a time and runner.start() rejects a second one outright.
+  // A scheduled step that lands while another child-session task is still running (e.g. a long
+  // daily task overrunning into the next slot) waits for it here instead of failing immediately.
+  // How long is the child-session setting busyWaitMinutes; 0 keeps the old fail-at-once behaviour.
+  async function waitForChildSessionFree(exec, signal) {
+    if (typeof runner.activeRuns !== 'function') return;
+    const waitMin = Number(childSessionManager?.getConfig?.()?.busyWaitMinutes ?? 240);
+    if (!(waitMin > 0)) return;
+    const busyRun = () => (runner.activeRuns() || []).find((r) => !r.dry_run && (r.execution_mode || 'local') === 'child_session');
+    let busy = busyRun();
+    if (!busy) return;
+    const deadline = nowFn() + waitMin * 60 * 1000;
+    const prevLabel = exec.current_step_label;
+    exec.waiting_for = `子会话忙碌：等待「${busy.flow_name || busy.run_id}」结束`;
+    exec.current_step_label = `${prevLabel || ''}（${exec.waiting_for}…）`;
+    emitUpdate();
+    try {
+      while (busy && !signal?.aborted) {
+        if (nowFn() > deadline) {
+          throw new Error(`等待子会话空闲超时（${waitMin} 分钟）：「${busy.flow_name || busy.run_id}」仍在运行`);
+        }
+        await cancellableSleep(childSessionBusyPollMs, signal);
+        busy = busyRun();
+      }
+    } finally {
+      delete exec.waiting_for;
+      exec.current_step_label = prevLabel;
+      emitUpdate();
+    }
+  }
+
   async function runSingleFlowOnce(step, exec, signal, { dryRun = false, executionMode = 'local' } = {}) {
+    if (!dryRun && executionMode === 'child_session') {
+      await waitForChildSessionFree(exec, signal);
+      if (signal?.aborted) return { run_id: '', status: 'stopped', error: '' };
+    }
     const startOpts = { dryRun, executionMode };
     if (step.input_mode) startOpts.inputMode = step.input_mode;
     if (step.use_custom_options !== false && step.options && typeof step.options === 'object' && Object.keys(step.options).length > 0) {
@@ -1133,6 +1179,8 @@ function createAutoTaskManager({
       offParent = parentSignal.onAbort(() => signal.abort());
     }
 
+    // This run follows the steps it started with; edits made meanwhile apply from the next run.
+    const steps = task.steps;
     const startedAt = nowFn();
     const cpCfg = normalizeCheckpoint(task.checkpoint);
     const useDailyCheckpoint = Boolean(cpCfg.enabled && !ignoreCheckpoint && !dryRun);
@@ -1158,11 +1206,11 @@ function createAutoTaskManager({
       status: 'running',
       started_at: startedAt,
       current_step_index: 0,
-      total_steps: task.steps.length,
+      total_steps: steps.length,
       current_step_label: '',
       current_run_id: '',
       signal,
-      step_results: task.steps.map((s, idx) => ({
+      step_results: steps.map((s, idx) => ({
         step_id: s.id,
         type: s.type,
         label: s.label || s.flow_name || s.auto_task_name || (s.type === 'delay' ? `等待 ${s.delay_seconds} 秒` : s.flow_id || s.auto_task_id || '步骤'),
@@ -1187,8 +1235,8 @@ function createAutoTaskManager({
     let fatalError = '';
 
     try {
-      for (let i = 0; i < task.steps.length; i += 1) {
-        const step = task.steps[i];
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i];
         const resRec = exec.step_results[i];
         if (signal.aborted) {
           resRec.status = 'skipped';
@@ -1398,7 +1446,7 @@ function createAutoTaskManager({
       finished_at: finishedAt,
       duration_ms: Math.max(0, finishedAt - startedAt),
       status: finalStatus,
-      total_steps: task.steps.length,
+      total_steps: steps.length,
       succeeded_steps: succeeded,
       failed_steps: failed,
       skipped_steps: skipped,

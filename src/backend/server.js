@@ -130,7 +130,13 @@ async function startBackendServer({
   const childSession = createChildSessionManager({ dataDir: DATA_DIR, projectRoot: ROOT_DIR, broadcast });
   const uiGraphStore = createUiGraphStore(DATA_DIR);
   const runner = createRunner({ storage, configStore, llm, broadcast, sidecarStore, notificationService, childSessionManager: childSession, uiGraphStore });
-  const scheduler = createScheduler({ dataDir: DATA_DIR, runner, storage, broadcast });
+  const scheduler = createScheduler({
+    dataDir: DATA_DIR,
+    runner,
+    storage,
+    broadcast,
+    getActiveAutoTasks: () => autoTaskManager.getActiveExecutions(),
+  });
   const autoTaskManager = createAutoTaskManager({
     dataDir: DATA_DIR,
     runner,

@@ -58,7 +58,14 @@ namespace MeoChildSessionHost
         private Label _lblMeta;
         private Button _btnPin;
         private Button _btnHide;
+        private Button _btnViewOnly;
+        private Button _btnSound;
         private bool _pinned;
+        // 预览默认「仅观看」：禁止鼠标/键盘穿透进子会话，避免鼠标掠过时误触游戏
+        private bool _viewOnly = true;
+        // 预览打开时是否放声音；预览隐藏时一律静音
+        private bool _soundOn = true;
+        private System.Windows.Forms.Timer _audioMuteTimer;
 
         private static Icon CreateBrandIcon()
         {
@@ -179,6 +186,88 @@ namespace MeoChildSessionHost
                 _btnPin.BackColor = _pinned ? Color.FromArgb(109, 74, 255) : Color.FromArgb(30, 41, 59);
                 _btnPin.ForeColor = Color.White;
             }
+            if (_btnViewOnly != null)
+            {
+                _btnViewOnly.Text = _viewOnly ? "👁 仅观看" : "🖱 可操作";
+                _btnViewOnly.BackColor = _viewOnly ? Color.FromArgb(30, 41, 59) : Color.FromArgb(180, 83, 9);
+            }
+            if (_btnSound != null)
+            {
+                _btnSound.Text = _soundOn ? "🔊 声音" : "🔇 静音";
+                _btnSound.BackColor = _soundOn ? Color.FromArgb(30, 41, 59) : Color.FromArgb(51, 65, 85);
+            }
+        }
+
+        private void ApplyViewOnly()
+        {
+            try
+            {
+                // 禁用承载 RDP 控件的容器 = 禁用其子窗口输入，但画面照常刷新
+                if (_rdpContainer != null) _rdpContainer.Enabled = _previewVisible && !_viewOnly;
+            }
+            catch { }
+            ApplyCursorSyncGuard();
+        }
+
+        // 子会话里的自动化移动光标时，RDP 客户端会用 SetCursorPos 把主会话的真实光标拉过去
+        // （实测预览可见时每次点击都会瞬移光标，即使预览不在前台、处于「仅观看」）。
+        // 仅观看或预览隐藏时屏蔽本进程的 SetCursorPos；切到「可操作」时恢复。
+        private bool _cursorGuardFailureReported;
+        private void ApplyCursorSyncGuard()
+        {
+            bool block = _viewOnly || !_previewVisible;
+            if (CursorSyncGuard.Apply(block))
+            {
+                _cursorGuardFailureReported = false;
+                return;
+            }
+            if (_cursorGuardFailureReported) return;
+            _cursorGuardFailureReported = true;
+            try
+            {
+                _emit(new Dictionary<string, object> {
+                    { "event", "cursor_sync_guard_failed" },
+                    { "block", block },
+                    { "error", CursorSyncGuard.LastError }
+                });
+            }
+            catch { }
+        }
+
+        private void ApplyAudioMute()
+        {
+            bool mute = !_previewVisible || !_soundOn;
+            try { ProcessAudioMute.Apply(mute); } catch { }
+        }
+
+        private void StartAudioMuteTimer()
+        {
+            if (_audioMuteTimer != null) return;
+            // 音频会话是 RDP 有声音时才懒创建的，所以定期补一刀
+            _audioMuteTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+            _audioMuteTimer.Tick += (s, e) => ApplyAudioMute();
+            _audioMuteTimer.Start();
+        }
+
+        private Button MakeBarButton(string text)
+        {
+            var b = new Button
+            {
+                Text = text,
+                AutoSize = true,
+                Height = 24,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.FromArgb(226, 232, 240),
+                Font = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Regular),
+                Cursor = Cursors.Hand,
+                Padding = new Padding(6, 0, 6, 0),
+                Margin = new Padding(6, 0, 0, 0),
+                TabStop = false
+            };
+            b.FlatAppearance.BorderSize = 1;
+            b.FlatAppearance.BorderColor = Color.FromArgb(51, 65, 85);
+            return b;
         }
 
         private void BuildPreviewChrome()
@@ -333,8 +422,26 @@ namespace MeoChildSessionHost
                 UpdatePreviewChrome();
             };
 
+            _btnViewOnly = MakeBarButton("👁 仅观看");
+            _btnViewOnly.Click += (s, e) =>
+            {
+                _viewOnly = !_viewOnly;
+                ApplyViewOnly();
+                UpdatePreviewChrome();
+            };
+
+            _btnSound = MakeBarButton("🔊 声音");
+            _btnSound.Click += (s, e) =>
+            {
+                _soundOn = !_soundOn;
+                ApplyAudioMute();
+                UpdatePreviewChrome();
+            };
+
             rightFlow.Controls.Add(_btnHide);
             rightFlow.Controls.Add(_btnPin);
+            rightFlow.Controls.Add(_btnSound);
+            rightFlow.Controls.Add(_btnViewOnly);
 
             _topBar.Controls.Add(leftFlow);
             _topBar.Controls.Add(rightFlow);
@@ -398,6 +505,9 @@ namespace MeoChildSessionHost
 
         private void ApplyWindowStyle()
         {
+            ApplyViewOnly();
+            ApplyAudioMute();
+            StartAudioMuteTimer();
             try
             {
                 if (_previewVisible)
@@ -582,12 +692,27 @@ namespace MeoChildSessionHost
             catch { }
         }
 
+        // 实测（2026-12-21）：子会话登录后约 34 秒 Explorer 才处理「启动」文件夹，16 秒就解除会让其中的快捷方式照样被拉起。
+        // 所以分两段：登录计划任务按 delayMs 恢复；Run / 启动文件夹 / AppX 只在 Explorer 登录时读取，留到 FullDisarmMs 再恢复。
+        private const int FullDisarmMs = 90000;
+
         private void StartStartupDisarmTimer(int delayMs)
         {
             StopStartupDisarmTimer();
-            _startupDisarmTimer = new System.Windows.Forms.Timer { Interval = Math.Max(2000, delayMs) };
+            int tasksDelay = Math.Max(2000, delayMs);
+            int restDelay = Math.Max(2000, FullDisarmMs - tasksDelay);
+            bool tasksDone = false;
+            _startupDisarmTimer = new System.Windows.Forms.Timer { Interval = tasksDelay };
             _startupDisarmTimer.Tick += (s, e) =>
             {
+                if (!tasksDone)
+                {
+                    tasksDone = true;
+                    TransientStartupGuard.DisarmLogonTasks();
+                    var t = s as System.Windows.Forms.Timer;
+                    if (t != null) { t.Stop(); t.Interval = restDelay; t.Start(); }
+                    return;
+                }
                 TransientStartupGuard.Disarm();
                 StopStartupDisarmTimer();
             };
@@ -864,6 +989,8 @@ namespace MeoChildSessionHost
                     { "event", "startup_guard_armed" },
                     { "hkcuGuarded", guardInfo["hkcuGuarded"] },
                     { "hklmGuarded", guardInfo["hklmGuarded"] },
+                    { "startupFolderGuarded", guardInfo["startupFolderGuarded"] },
+                    { "appxStartupGuarded", guardInfo["appxStartupGuarded"] },
                     { "guardedTasks", guardInfo["guardedTasks"] }
                 });
             }
@@ -934,6 +1061,10 @@ namespace MeoChildSessionHost
                 { "connected", _connected },
                 { "connecting", _connecting },
                 { "previewVisible", _previewVisible },
+                { "previewViewOnly", _viewOnly },
+                { "cursorSyncBlocked", CursorSyncGuard.Blocked },
+                { "cursorSyncGuardError", CursorSyncGuard.LastError },
+                { "previewSoundOn", _soundOn },
                 { "childSessionId", _childSessionId > 0 ? (object)_childSessionId : (liveSid > 0 ? (object)liveSid : null) },
                 { "width", _width },
                 { "height", _height },
