@@ -236,6 +236,56 @@ test('Bundle Share (1+2): auto-task tree + knowledge + asset meta + sanitization
   }
 });
 
+test('Bundle Share: sanitizing masks home usernames without truncating long text', async () => {
+  const srcDir = mkTmp('meo-src-');
+  const dstDir = mkTmp('meo-dst-');
+  try {
+    const homePath = 'C:\\Users\\alice\\Desktop\\note.txt';
+    const masked = 'C:\\Users\\***\\Desktop\\note.txt';
+    const filler = '一段较长的说明文字。'.repeat(40);
+    const longText = `${filler}\n参考 ${homePath}\n${filler}结尾`;
+    const expected = longText.replace(homePath, masked);
+
+    const srcProj = createProjectStore(srcDir);
+    srcProj.create({ id: 'demo-rpg', name: '演示项目', kind: 'game' });
+    const srcStorage = createStorage(srcDir, { projectStore: srcProj });
+    const flow = await srcStorage.createFlow({
+      name: '长文本流程',
+      description: longText,
+      project: 'demo-rpg',
+      mode: 'script',
+      options: [{ key: 'mode', label: '策略', type: 'string', default: '', help: longText }],
+      script: 'await meo.sleep(0.1);',
+    });
+    srcProj.upsertKnowledge('demo-rpg', {
+      id: 'kn_long',
+      title: '长条目',
+      detail: longText,
+      evidence: longText,
+      verification: 'verified_user',
+    });
+
+    const bundle = await exportBundle(
+      { storage: srcStorage, projectStore: srcProj, dataDir: srcDir },
+      { projectId: 'demo-rpg', sanitize: true, stripLocalPaths: true, includeKnowledge: true },
+    );
+    assert.equal(bundle.knowledge[0].detail, expected);
+    assert.equal(bundle.knowledge[0].evidence, expected);
+    const outFlow = bundle.flows.find((f) => f.id === flow.id);
+    assert.equal(outFlow.description, expected);
+    assert.equal(outFlow.options[0].help, expected);
+    assert.ok(!JSON.stringify(bundle).includes('alice'));
+
+    const dstProj = createProjectStore(dstDir);
+    const dstStorage = createStorage(dstDir, { projectStore: dstProj });
+    await importBundle({ storage: dstStorage, projectStore: dstProj, dataDir: dstDir }, bundle);
+    assert.equal(dstProj.listKnowledge('demo-rpg')[0].detail, expected);
+  } finally {
+    fs.rmSync(srcDir, { recursive: true, force: true });
+    fs.rmSync(dstDir, { recursive: true, force: true });
+  }
+});
+
 test('Bundle Env-Check (3): detects UIPI elevation block, degraded OCR, ultrawide aspect ratio & cleared paths', async () => {
   const dir = mkTmp('meo-envchk-');
   try {
