@@ -3,6 +3,7 @@ import { Trash2, Camera, Code2, CheckCircle2, AlertTriangle } from 'lucide-react
 import { api } from '../../api.js';
 import { iconFor, isExprValue } from '../../helpers.js';
 import ReactorRulesEditor from './ReactorRulesEditor.jsx';
+import UiControlPicker from './UiControlPicker.jsx';
 import SubflowOptionsEditor from './SubflowOptionsEditor.jsx';
 import { Select } from '../common/Select.jsx';
 
@@ -294,6 +295,11 @@ export default function NodeInspector({
           <div className="insp-sec-title">数据输入</div>
           {meta.dataInputs.map((pin) => renderField(pin, true))}
         </div>
+      )}
+
+      {meta?.type === 'vision.ui_control' && (
+        <UiControlPicker key={node.id + ':' + flow?.target?.window_title} title={flow?.target?.window_title}
+          onSelect={values => onUpdateNode(node.id, { values })} />
       )}
 
       {(meta?.props || []).length > 0 && (

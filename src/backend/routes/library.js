@@ -92,7 +92,13 @@ function registerLibraryRoutes(router) {
     const { storage, broadcast } = ctx.services;
     const flowId = decodeURIComponent(match[1]);
     const ts = decodeURIComponent(match[2]);
-    const restored = await withFlowLock(flowId, () => storage.restoreHistory(flowId, ts));
+    const body = await ctx.body();
+    const restored = await withFlowLock(flowId, async () => {
+      if (body.expected_revision !== undefined) {
+        require('../flow-revision').requireRevision(await storage.loadFlow(flowId), body.expected_revision);
+      }
+      return storage.restoreHistory(flowId, ts);
+    });
     if (!restored) { sendError(ctx.res, 404, '历史版本不存在'); return; }
     broadcast({ type: 'flow_updated', flow_id: restored.id, source: 'restore' });
     broadcast({ type: 'library_updated', source: 'restore' });

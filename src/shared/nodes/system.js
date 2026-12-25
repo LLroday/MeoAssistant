@@ -92,6 +92,10 @@ add({
     prop('bufferSeconds', '额外缓冲(秒)', 'number', 15, { min: 0, max: 3600, step: 5 }),
     prop('minDelaySeconds', '最小保护间隔(秒)', 'number', 30, { min: 5, max: 3600, step: 5 }),
     prop('replaceExisting', '覆盖同流程旧定时', 'bool', true),
+    prop('conflict_policy', '资源占用时', 'select', 'fail', { options: [
+      { value: 'fail', label: '记录失败' }, { value: 'skip', label: '跳过当次' }, { value: 'wait', label: '限时等待' },
+    ], help: '定时触发遇到前台、子会话、目标或同流程冲突时执行。只有在运行尚未被接受时才能等待，过期即跳过。' }),
+    prop('wait_limit_sec', '最长等待(秒)', 'number', 60, { min: 1, max: 86400, step: 1, help: '仅限时等待生效。可在自动任务中心预览未来 24 小时占用。' }),
     prop('reason', '触发说明', 'text', '生产队列完成自动复跑'),
   ],
   keywords: 'schedule timer repeat cron 定时 计划 自动重复 再生产',

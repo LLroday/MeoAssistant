@@ -148,21 +148,22 @@ test('Storage & Config: flow CRUD, duplicate, and API key masking / __KEEP__', a
   }
 });
 
-test('Backend HTTP/WS & MCP stdio integration + 16 migrated flows', async () => {
+test('Backend HTTP/WS & MCP stdio integration + 16 isolated fixtures', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meo-srv-'));
-  const prodDataDir = path.resolve(process.cwd(), 'data');
-  let srvProd = null;
   let srvTmp = null;
+  let ws = null;
+  let mcp = null;
   try {
-    // 1. Read-only check against workspace data/ (16 migrated flows + winhelper + OCR)
-    srvProd = await startBackendServer({ host: '127.0.0.1', port: 0, dataDir: prodDataDir });
-    const healthRes = await fetch(`${srvProd.baseUrl}/api/health`).then((r) => r.json());
+    // Never start the scheduler, hotkeys or auto-tasks with a user's data directory.
+    srvTmp = await startBackendServer({ host: '127.0.0.1', port: 0, dataDir: tmpDir });
+    for (let i = 0; i < 16; i++) await srvTmp.services.storage.createFlow({ name: 'fixture-' + i });
+    const healthRes = await fetch(`${srvTmp.baseUrl}/api/health`).then((r) => r.json());
     assert.equal(healthRes.app, 'MeoAssistant');
     assert.equal(healthRes.display_name, '妙妙助手');
     assert.equal(healthRes.ocr.ready, true);
     assert.equal(healthRes.helper.ready, true);
 
-    const typesRes = await fetch(`${srvProd.baseUrl}/api/node-types`).then((r) => r.json());
+    const typesRes = await fetch(`${srvTmp.baseUrl}/api/node-types`).then((r) => r.json());
     const typeIds = new Set(typesRes.types.map((t) => t.type));
     for (const reqType of ['control.switch', 'input.click_until', 'vision.detect_state', 'window.resize', 'ai.judge']) {
       assert.ok(typeIds.has(reqType), `Missing node type ${reqType}`);
@@ -170,20 +171,19 @@ test('Backend HTTP/WS & MCP stdio integration + 16 migrated flows', async () => 
     const aiJudge = typesRes.types.find((t) => t.type === 'ai.judge');
     assert.ok(aiJudge.props.some((p) => p.id === 'providerId'));
 
-    const flowsRes = await fetch(`${srvProd.baseUrl}/api/flows`).then((r) => r.json());
-    const flowsDir = path.join(prodDataDir, 'flows');
+    const flowsRes = await fetch(`${srvTmp.baseUrl}/api/flows`).then((r) => r.json());
+    const flowsDir = path.join(tmpDir, 'flows');
     const expectedFlowCount = fs.existsSync(flowsDir)
       ? fs.readdirSync(flowsDir).filter((f) => f.endsWith('.json')).length
       : 0;
     assert.equal(flowsRes.flows.length, expectedFlowCount);
 
-    const winRes = await fetch(`${srvProd.baseUrl}/api/windows`).then((r) => r.json());
+    const winRes = await fetch(`${srvTmp.baseUrl}/api/windows`).then((r) => r.json());
     assert.ok(Array.isArray(winRes.windows));
 
-    // 2. Mutating + WebSocket + MCP stdio check on isolated temp data dir
-    srvTmp = await startBackendServer({ host: '127.0.0.1', port: 0, dataDir: tmpDir });
+    // Mutating + WebSocket + MCP stdio check on the same isolated server
     const wsEvents = [];
-    const ws = new WebSocket(`ws://127.0.0.1:${srvTmp.port}/ws`);
+    ws = new WebSocket(`ws://127.0.0.1:${srvTmp.port}/ws`);
     await new Promise((resolve, reject) => {
       ws.once('open', resolve);
       ws.once('error', reject);
@@ -202,7 +202,7 @@ test('Backend HTTP/WS & MCP stdio integration + 16 migrated flows', async () => 
     assert.ok(wsEvents.some((e) => e.type === 'flow_created'));
 
     // MCP stdio test
-    const mcp = spawn(process.execPath, [path.resolve(process.cwd(), 'bin/mcp-server.js'), '--api', srvTmp.baseUrl], {
+    mcp = spawn(process.execPath, [path.resolve(process.cwd(), 'bin/mcp-server.js'), '--api', srvTmp.baseUrl], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const mcpResponses = [];
@@ -227,9 +227,9 @@ test('Backend HTTP/WS & MCP stdio integration + 16 migrated flows', async () => 
       await new Promise((r) => setTimeout(r, 50));
     }
     await new Promise((resolve) => {
-      mcp.once('exit', resolve);
+      const timeout = setTimeout(() => { mcp.kill(); resolve(); }, 1500);
+      mcp.once('exit', () => { clearTimeout(timeout); resolve(); });
       mcp.stdin.end();
-      setTimeout(() => { try { mcp.kill(); } catch { /* ignore */ } resolve(); }, 500);
     });
 
     assert.equal(mcpResponses.length, 3);
@@ -239,8 +239,9 @@ test('Backend HTTP/WS & MCP stdio integration + 16 migrated flows', async () => 
     assert.equal(callPayload.ok, true);
     assert.ok(callPayload.flows.some((f) => f.name === 'WS广播测试'));
   } finally {
+    if (mcp && mcp.exitCode === null && !mcp.killed) mcp.kill();
+    ws?.terminate();
     if (srvTmp) await srvTmp.shutdown();
-    if (srvProd) await srvProd.shutdown();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -287,4 +288,23 @@ test('GAP-37: vision.detect_state batches >=4 distinct text ROIs into single ful
   assert.equal(res.status, 'success');
   assert.equal(runtime.variables.matched_state, 'screen_c');
   assert.equal(ocrCalls, 1);
+});
+
+test('ephemeral listener rebinds a fetch-blocked port before publishing its address', async () => {
+  const { listenHttp } = require('../src/backend/http/listen');
+  const { EventEmitter } = require('node:events');
+  const server = new EventEmitter();
+  const slots = [6000, 10080, 32123];
+  let closes = 0;
+  server.listen = (port, host, ready) => { server.port = port || slots.shift(); ready(); };
+  server.address = () => ({ port: server.port });
+  server.close = done => { closes++; done(); };
+  assert.equal(await listenHttp(server, '127.0.0.1', 0), 32123);
+  assert.equal(closes, 2);
+  assert.equal(server.listenerCount('error'), 0);
+  assert.equal(await listenHttp(server, '127.0.0.1', 8737), 8737);
+  assert.equal(closes, 2);
+  server.address = () => ({ port: 5060 });
+  await assert.rejects(listenHttp(server, '127.0.0.1'), /临时 HTTP 端口/);
+  assert.equal(closes, 10);
 });

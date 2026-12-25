@@ -5,7 +5,7 @@ const { NODE_TYPES } = require('./nodes');
 const { text } = require('./util');
 const { compile, isExpr, exprSource, referencedOptions, referencedParams } = require('./expr');
 const { hasFlowSpec } = require('./flow');
-const { validateUserCode } = require('../engine/sandbox');
+const { validateUserCode } = require('./script-syntax');
 const {
   VALID_MEO_ROOT_PROPS,
   VALID_MEO_SUB_PROPS,
@@ -106,6 +106,9 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
   if (!code.trim()) return;
   const cleaned = stripCommentsAndStrings(code);
 
+  if (flow?.settings?.input_mode === 'cdp' && /\bmeo\s*\.\s*cursorState\s*\(\s*\{[^}]*\b(?:expectHash|expectShowing)\s*:/.test(cleaned)) {
+    issues.push(issue('warn', label + ' 在 CDP 下只能验证 expectPointerLocked，无法使用系统光标外观条件', nodeId));
+  }
   // 1. Validate meo.<root> and meo.<namespace>.<method> symbols against live runtime SDK table
   const seenErr = new Set();
   const memberRe = /\bmeo\s*\.\s*([A-Za-z_$][\w$]*)(?:\s*\.\s*([A-Za-z_$][\w$]*))?/g;
@@ -186,7 +189,7 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
   if (usesAudioSensor && !hasAudioStart) {
     issues.push(issue(
       'warn',
-      `${label}配置了音频传感器（audio_rms_spike / audio_band_energy / audio_template_match），但脚本中未见 meo.audio.start(...)，请先启动音频采集否则传感器不会产出信号`,
+      `${label}配置了音频传感器（audio_rms_spike / audio_band_energy / audio_template_match），但脚本中未见 meo.audio.start(...)，请先启动音频采集并确认已有样本。没有样本会报 audio_not_ready，声纹需先注册 templateKey`,
       nodeId,
     ));
   }
@@ -200,10 +203,10 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
     ));
   }
 
-  // 3b4. GAP-59 Fail-Loud static linting for common createController config schema typos
-  if (/\bmeo\s*\.\s*rt\s*\.\s*createController\s*\(/.test(cleaned)) {
+  // Reuse the AST walk for literal input routes and realtime controllers.
+  if (/\bmeo\s*\.\s*(?:rt\s*\.\s*createController|device\s*\.\s*createBackend|audio\s*\.\s*(?:registerTemplate|templateMatch)|setInputMode)\s*\(/.test(cleaned)) {
     lintRealtimeCalls(code, (level, message) => {
-      issues.push(issue(level, `${label}的 createController.${message}`, nodeId));
+      issues.push(issue(level, label + '的 ' + (message.startsWith('meo.') ? '' : 'createController.') + message, nodeId));
     });
   }
 
@@ -772,6 +775,9 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
     } else {
       optionKeys.add(k);
     }
+    if (opt.catalogGroup != null && (opt.type !== 'strategy_list' || typeof opt.catalogGroup !== 'string' || !opt.catalogGroup.trim())) {
+      issues.push(issue('error', 'catalogGroup 仅适用于 strategy_list，且必须是非空分组名'));
+    }
     if (opt.type === 'select') {
       const choices = Array.isArray(opt.choices) ? opt.choices : [];
       if (!choices.length) {
@@ -856,7 +862,24 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
 
   const validateTargetTitle = () => {
     const target = flow.target || {};
+    try { require('./target-coordinates').updateCoordinates({}, target); }
+    catch (e) { issues.push(issue('error', e.message)); }
+    if (!require('./input-contract').inputModes.includes(flow.settings?.input_mode ?? '')) {
+      issues.push(issue('error', '无效的 settings.input_mode，请使用 foreground、background_msg 或 cdp'));
+    }
+    if (!['local', 'child_session'].includes(flow.settings?.execution_mode ?? 'local')) {
+      issues.push(issue('error', '无效的 settings.execution_mode，请使用 local 或 child_session'));
+    }
     const rawTitle = text(target.window_title).trim();
+    if (flow.mode === 'script' && text(flow.script).includes('// <meo-realtime-v1>')) {
+      try {
+        const { spec } = require('./realtime-policy').readPolicy(flow.script);
+        if (spec.window_title !== rawTitle || spec.reference_width !== Number(target.reference_width)
+            || spec.reference_height !== Number(target.reference_height)) {
+          issues.push(issue('error', '实时策略与目标窗口或参考尺寸不一致，请打开实时策略复核后重新生成'));
+        }
+      } catch (e) { issues.push(issue('error', e.message)); }
+    }
     if (!rawTitle) {
       issues.push(issue('warn', '未指定目标窗口，运行时将使用当前前台窗口'));
       return;
@@ -876,6 +899,11 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
   const validateFlowSpec = () => {
     const spec = flow.spec;
     if (spec && typeof spec === 'object') {
+      if (spec.acceptance_rules !== undefined) {
+        for (const detail of require('./acceptance').validateAcceptanceRules(spec.acceptance_rules)) {
+          issues.push(issue('error', detail));
+        }
+      }
       if (spec.target_cycle_sec !== undefined && spec.target_cycle_sec !== null && spec.target_cycle_sec !== '') {
         const sec = Number(spec.target_cycle_sec);
         if (!Number.isFinite(sec) || sec < 0) {
@@ -915,7 +943,7 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
   const nodeMap = Object.fromEntries(nodes.map((n) => [n.id, n]));
   const metas = {};
   for (const n of nodes) {
-    const meta = NODE_TYPES[n.type];
+    const meta = (opts.customNodes && String(n.type).startsWith('custom.')) ? opts.customNodes.get(n.type) : NODE_TYPES[n.type];
     if (!meta) issues.push(issue('error', `未知节点类型: ${n.type}`, n.id));
     else metas[n.id] = meta;
   }
@@ -1014,6 +1042,33 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
           `「${n.title || meta.title}」包含未识别属性「${k}」${sug ? `，猜你想填「${sug}」` : `（可用属性：${allowedKeys.join(', ')}）`}`,
           n.id,
         ));
+      }
+    }
+    if (n.type === 'system.schedule_run') {
+      try { require('./auto-task-contract').conflictSettings(values); }
+      catch (e) { issues.push(issue('error', e.message, n.id)); }
+    }
+    if (n.type === 'vision.ui_control') {
+      if (!text(flow.target?.window_title).trim() || flow.settings?.execution_mode === 'child_session' || flow.settings?.input_mode === 'cdp') {
+        issues.push(issue('error', '控件定位必须明确 window_title 并使用非 CDP 本机会话', n.id));
+      }
+      if (!text(values.automationId).trim() && !text(values.name).trim()) {
+        issues.push(issue('error', '控件定位至少填写 automationId 或 name', n.id));
+      }
+      for (const key of ['automationId', 'name', 'controlType']) {
+        if (values[key] != null && (typeof values[key] !== 'string' || values[key].length > 128)) {
+          issues.push(issue('error', key + ' 应为不超过 128 字的字符串', n.id));
+        }
+      }
+    }
+    if (n.type === 'vision.multi_check' || n.type === 'control.reactor') {
+      const field = n.type === 'vision.multi_check' ? 'checks' : 'rules';
+      let checks = values[field];
+      if (typeof checks === 'string' && !isExpr(checks)) {
+        try { checks = JSON.parse(checks); } catch { issues.push(issue('error', field + ' 需要合法 JSON', n.id)); }
+      }
+      if (Array.isArray(checks)) {
+        for (const msg of require('./scan-contract').inspectChecks(checks, { cdp: flow.settings?.input_mode === 'cdp' })) issues.push(issue('error', msg, n.id));
       }
     }
     if (n.type === 'vision.read_number') {

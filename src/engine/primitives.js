@@ -1,5 +1,8 @@
 'use strict';
 
+const timers = require('node:timers');
+const { setTimeout: delay } = require('node:timers/promises');
+
 class NodeError extends Error {
   constructor(message) {
     super(message);
@@ -46,9 +49,15 @@ async function sdkSleep(sdk, sec) {
     await sdk.sleep(waitSec);
     return;
   }
-  await new Promise((resolve) => {
-    setTimeout(resolve, waitSec * 1000);
-  });
+  await delay(waitSec * 1000);
 }
 
-module.exports = { NodeError, StopRun, Result, ok, isStopError, sdkSleep };
+// A hard deadline must run even while a task is paused. Use sdkSleep for
+// cooperative waits. The owner cancels its deadline on every early exit.
+function scheduleDeadline(ms, onExpire) {
+  const duration = Math.min(0x7fffffff, Math.max(1, Math.ceil(ms)));
+  const timer = timers.setTimeout(onExpire, duration);
+  return () => timers.clearTimeout(timer);
+}
+
+module.exports = { NodeError, StopRun, Result, ok, isStopError, sdkSleep, scheduleDeadline };

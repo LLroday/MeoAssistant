@@ -4,6 +4,7 @@ import {
   Search, ChevronDown, ChevronRight, PlusCircle,
 } from 'lucide-react';
 import { api } from '../../api.js';
+import RealtimePolicyEditor from './RealtimePolicyEditor.jsx';
 
 const DSL_SNIPPETS = [
   { name: 'b.meta / 元信息', summary: '设置流程标题、窗口与参考分辨率', example: 'b.meta({ name: "示例流程", window_title: "", reference_width: 1920, reference_height: 1080 });' },
@@ -19,6 +20,10 @@ export default function CodeEditorPane({
   mode, // 'script' | 'dsl'
   onChangeScript,
   onAppliedDsl,
+  onChangeDsl,
+  onDiscardDsl,
+  revision,
+  dslDraft,
   toast,
 }) {
   const [dslCode, setDslCode] = useState('');
@@ -29,6 +34,7 @@ export default function CodeEditorPane({
   const [sdkSearch, setSdkSearch] = useState('');
   const [sdkCat, setSdkCat] = useState('all');
   const [expandedApi, setExpandedApi] = useState('');
+  const [policyFlow, setPolicyFlow] = useState(null);
   const textareaRef = useRef(null);
 
   useEffect(() => {
@@ -37,31 +43,42 @@ export default function CodeEditorPane({
     }).catch(() => {});
   }, []);
 
-  const loadDsl = async () => {
+  const loadNo = useRef(0);
+  const sourceRevision = useRef(null);
+  const loadDsl = async (manual = false) => {
     if (!flow?.id) return;
+    if (manual && dslDraft && !window.confirm('放弃未保存的蓝图代码并重新导出？')) return;
+    const request = ++loadNo.current;
     setLoadingDsl(true);
     try {
       const res = await api.flowDsl(flow.id);
+      if (loadNo.current !== request) return;
+      if (revision && revision !== res.revision) throw new Error('画布版本已变化，请先处理版本冲突。');
+      if (manual && dslDraft) onDiscardDsl(flow.id);
+      sourceRevision.current = res.revision;
       setDslCode(res.dsl || '');
       setSyntax(null);
     } catch (e) {
-      toast?.(`导出蓝图代码失败：${e.message}`, 'error');
+      if (loadNo.current === request) toast?.(`导出蓝图代码失败：${e.message}`, 'error');
     } finally {
-      setLoadingDsl(false);
+      if (loadNo.current === request) setLoadingDsl(false);
     }
   };
 
   useEffect(() => {
-    if (mode === 'dsl' && flow?.id) {
+    if (mode === 'dsl' && flow?.id && !dslDraft) {
+      sourceRevision.current = null;
       void loadDsl();
     }
-  }, [mode, flow?.id]);
+    return () => { loadNo.current += 1; };
+  }, [mode, flow?.id, revision]);
 
-  const code = mode === 'script' ? (flow?.script || '') : dslCode;
+  const code = mode === 'script' ? (flow?.script || '') : (dslDraft?.code ?? dslCode);
   const setCode = (val) => {
     setSyntax(null);
     if (mode === 'script') onChangeScript?.(val);
-    else setDslCode(val);
+    else if (!loadingDsl && (sourceRevision.current || dslDraft) &&
+             onChangeDsl(flow.id, val, sourceRevision.current)) setDslCode(val);
   };
 
   const insertAtCursor = (snippet) => {
@@ -95,14 +112,12 @@ export default function CodeEditorPane({
   };
 
   const compileDsl = async () => {
-    if (!flow?.id) return;
+    if (!flow?.id || !(sourceRevision.current || dslDraft) || loadingDsl) return;
     setCompiling(true);
     try {
-      const res = await api.applyFlowDsl(flow.id, dslCode);
+      if (!dslDraft && !onChangeDsl(flow.id, code, sourceRevision.current)) return;
+      if (!await onAppliedDsl(flow.id)) return;
       toast?.('已从代码编译并更新蓝图画布', 'success');
-      onAppliedDsl?.(res.flow, res.validation);
-    } catch (e) {
-      toast?.(e.message, 'error');
     } finally {
       setCompiling(false);
     }
@@ -152,13 +167,15 @@ export default function CodeEditorPane({
               ? <span className="tag ok"><CheckCircle2 size={11} /> 语法通过</span>
               : <span className="tag warn"><AlertTriangle size={11} /> {syntax.error}</span>
           )}
-          <button className="btn small ghost" onClick={checkSyntax}>检查语法</button>
+          {mode === 'script' && policyFlow !== flow.id &&
+            <button className="btn small" onClick={() => setPolicyFlow(flow.id)}>实时策略</button>}
+          {policyFlow !== flow.id && <button className="btn small ghost" onClick={checkSyntax}>检查语法</button>}
           {mode === 'dsl' && (
             <>
-              <button className="btn small ghost" onClick={loadDsl} disabled={loadingDsl}>
+              <button className="btn small ghost" onClick={() => loadDsl(true)} disabled={loadingDsl || compiling}>
                 <RefreshCw size={12} className={loadingDsl ? 'spin' : ''} /> 从画布重新导出
               </button>
-              <button className="btn small primary" onClick={compileDsl} disabled={compiling}>
+              <button className="btn small primary" onClick={compileDsl} disabled={compiling || loadingDsl || (!sourceRevision.current && !dslDraft)}>
                 <Play size={12} /> 编译并更新到蓝图
               </button>
             </>
@@ -167,10 +184,20 @@ export default function CodeEditorPane({
       </div>
 
       <div className="code-pane-main">
+        {mode === 'script' && policyFlow === flow.id ? (
+          <RealtimePolicyEditor key={flow.id} flow={flow} onClose={() => setPolicyFlow(null)}
+            onApply={(script, patch) => {
+              onChangeScript(script, patch);
+              setSyntax(null);
+              setPolicyFlow(null);
+              toast?.('已写入脚本，保存任务后生效', 'success');
+            }} />
+        ) : <>
         <textarea
           ref={textareaRef}
           className="code-editor-full"
           value={code}
+          readOnly={mode === 'dsl' && (loadingDsl || (!sourceRevision.current && !dslDraft))}
           onChange={(e) => setCode(e.target.value)}
           onKeyDown={handleKeyDown}
           spellCheck={false}
@@ -261,6 +288,7 @@ export default function CodeEditorPane({
             )}
           </div>
         </div>
+        </>}
       </div>
     </div>
   );

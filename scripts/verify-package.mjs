@@ -14,6 +14,10 @@ const REQUIRED_FILES = [
   'src/electron/preload.js',
   'src/electron/updater.js',
   'src/backend/server.js',
+  'src/engine/script-worker.js',
+  'src/shared/dsl-worker.js',
+  'adapters/catalog/index.js',
+  'adapters/catalog/manifest.js',
   'bin/mcp-server.js',
   'dist/mcp/mcp-server.cjs',
   'scripts/child-session-agent.js',
@@ -66,19 +70,11 @@ for (const chk of OCR_MODEL_CHECKS) {
   }
 }
 
-// Clean any unlocked stale .old.exe / .tmp.exe binaries in native/
+// Read-only inspection. Backups can belong to active instances.
 const nativeDir = path.join(ROOT, 'native');
 if (fs.existsSync(nativeDir)) {
-  const junk = fs.readdirSync(nativeDir).filter((f) => /\.(old|tmp)(\.[^.]+)?\.exe$/i.test(f));
-  const remaining = [];
-  for (const f of junk) {
-    try { fs.unlinkSync(path.join(nativeDir, f)); } catch { remaining.push(f); }
-  }
-  if (remaining.length > 0) {
-    console.log(`  [NOTE]    Locked runtime backup in native/: ${remaining.join(', ')} (excluded by electron-builder.json filter)`);
-  } else {
-    console.log('  [OK]      native/ directory is clean (no stale .old/.tmp binaries)');
-  }
+  const retained = fs.readdirSync(nativeDir).filter(f => /\.(old|tmp)(\.[^.]+)?\.exe$/i.test(f));
+  if (retained.length) console.log('  [NOTE]    Excluded runtime backups retained:', retained.join(', '));
 }
 
 // Verify electron-builder.json is valid JSON
@@ -96,5 +92,9 @@ try {
 if (failed) {
   console.error('[verify-package] FAILED — please build missing artifacts before packaging.');
   process.exit(1);
+}
+if (strictOcr) {
+  const { smokePackage } = await import('./smoke-package.mjs');
+  smokePackage();
 }
 console.log('[verify-package] PASSED — all release prerequisites are present and verified.');

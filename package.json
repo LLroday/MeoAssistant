@@ -1,7 +1,7 @@
 {
   "name": "meo-assistant",
   "private": true,
-  "version": "0.3.0",
+  "version": "1.0.0",
   "license": "AGPL-3.0-only",
   "author": "MeoAssistant Contributors",
   "description": "妙妙助手（Meo Assistant）— Windows 游戏自动化桌面工作台",
@@ -29,6 +29,7 @@
     "build:visionpro": "node scripts/build-visionpro.mjs",
     "build:all": "npm run build:helper && npm run build:childsession && npm run build:visionpro && npm run build:mcp && npm run build:ui",
     "fetch:ocr-models": "node scripts/ensure-ocr-models.mjs",
+    "dist:smoke": "node scripts/smoke-package.mjs",
     "dist:verify": "node scripts/verify-package.mjs --strict-ocr",
     "dist:dir": "npm run fetch:ocr-models && npm run build:ui && npm run build:mcp && node scripts/verify-package.mjs --strict-ocr && npx electron-builder --dir",
     "dist:win": "npm run fetch:ocr-models && npm run build:ui && npm run build:mcp && node scripts/verify-package.mjs --strict-ocr && npx electron-builder --win nsis portable --publish never",

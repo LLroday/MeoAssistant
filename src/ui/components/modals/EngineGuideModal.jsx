@@ -1,20 +1,36 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BookOpen, Code2, Sparkles, Search, ClipboardCopy, Plus, CheckCircle2 } from 'lucide-react';
+import { BookOpen, Code2, Sparkles, Search, ClipboardCopy, Plus, CheckCircle2, GraduationCap, PanelsTopLeft, Bot } from 'lucide-react';
 import Modal from '../common/Modal.jsx';
 import { api } from '../../api.js';
+import Tutorials from '../../help/Tutorials.jsx';
+import { chapters } from '../../help/chapters.mjs';
+import '../../help/help.css';
 
-export default function EngineGuideModal({ onClose, onCreateFromRecipe, toast }) {
-  const [tab, setTab] = useState('guide'); // 'guide' | 'sdk' | 'recipes'
+const tabs = [
+  ...chapters.map((chapter, i) => ({ ...chapter, icon: [GraduationCap, PanelsTopLeft, Bot][i] })),
+  { id: 'guide', title: '引擎核心指南', icon: BookOpen },
+  { id: 'sdk', title: 'meo.* SDK 词典', icon: Code2 },
+  { id: 'recipes', title: '经典配方库', icon: Sparkles },
+];
+
+export default function EngineGuideModal({ onClose, onCreateFromRecipe, toast, health, onOpenMcpSettings }) {
+  const [tab, setTab] = useState('start');
+  const isTutorial = chapters.some(chapter => chapter.id === tab);
   const [registry, setRegistry] = useState(null);
+  const [loadError, setLoadError] = useState('');
   const [sdkQuery, setSdkQuery] = useState('');
   const [sdkCat, setSdkCat] = useState('all');
   const [recipeMode, setRecipeMode] = useState('all');
 
   useEffect(() => {
+    if (isTutorial || registry || loadError) return;
+    let active = true;
     api.docsRegistry().then((res) => {
-      if (res?.ok) setRegistry(res);
-    }).catch((e) => toast?.(`加载引擎手册失败：${e.message}`, 'error'));
-  }, []);
+      if (!res?.ok) throw new Error(res?.error || '未返回文档');
+      if (active) setRegistry(res);
+    }).catch(e => { if (active) setLoadError(e.message); });
+    return () => { active = false; };
+  }, [isTutorial, registry, loadError]);
 
   const filteredSdk = useMemo(() => {
     const list = registry?.sdk || [];
@@ -44,12 +60,12 @@ export default function EngineGuideModal({ onClose, onCreateFromRecipe, toast })
 
   return (
     <Modal
-      title="引擎能力手册 · SDK 词典与经典配方库"
-      subtitle="与 MCP Agent 共享同一份权威引擎文档：查看全部能力、精确参数与一键套用标准模板"
+      title="妙妙助手 · 使用帮助"
+      className="help-center"
       icon={<BookOpen size={18} />}
       xl
       onClose={onClose}
-      footer={(
+      footer={!isTutorial && (
         <>
           <span className="foot-left muted-sm">
             外部 Agent 可通过 MCP 工具 <code>get_engine_guide</code> / <code>search_sdk</code> / <code>list_recipes</code> 按需实时查询本手册。
@@ -58,21 +74,23 @@ export default function EngineGuideModal({ onClose, onCreateFromRecipe, toast })
         </>
       )}
     >
-      <div className="settings-layout">
-        <div className="settings-nav">
-          <button className={tab === 'guide' ? 'active' : ''} onClick={() => setTab('guide')}>
-            <BookOpen size={14} /> 引擎核心指南
+      <nav className="help-tabs" aria-label="帮助分类">
+        {tabs.map(({ id, title, icon: Icon }) => (
+          <button key={id} type="button" aria-pressed={tab === id} onClick={() => setTab(id)}>
+            <Icon size={15} /> {title}
           </button>
-          <button className={tab === 'sdk' ? 'active' : ''} onClick={() => setTab('sdk')}>
-            <Code2 size={14} /> meo.* SDK 词典
-          </button>
-          <button className={tab === 'recipes' ? 'active' : ''} onClick={() => setTab('recipes')}>
-            <Sparkles size={14} /> 经典配方库
-          </button>
-        </div>
-
-        <div className="settings-content">
-          {!registry ? (
+        ))}
+      </nav>
+      {isTutorial ? (
+        <Tutorials chapterId={tab} onChapter={setTab} health={health} onOpenMcpSettings={onOpenMcpSettings} toast={toast} />
+      ) : (
+        <div className="settings-content" key={tab}>
+          {loadError ? (
+            <div role="alert" className="row gap-8">
+              加载引擎手册失败，{loadError}
+              <button className="btn small" onClick={() => setLoadError('')}>重试</button>
+            </div>
+          ) : !registry ? (
             <div className="muted-sm" style={{ padding: 20 }}>正在加载引擎能力文档…</div>
           ) : tab === 'guide' ? (
             <div className="form-grid" style={{ gap: 14 }}>
@@ -237,7 +255,7 @@ export default function EngineGuideModal({ onClose, onCreateFromRecipe, toast })
             </div>
           )}
         </div>
-      </div>
+      )}
     </Modal>
   );
 }

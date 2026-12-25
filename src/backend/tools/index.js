@@ -2,10 +2,13 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { coordinatesFor, updateCoordinates } = require('../../shared/target-coordinates');
+const { pickTaskFields } = require('../../shared/auto-task-contract');
 const { NODE_TYPES, nodeTypes } = require('../../shared/nodes');
 const { newFlow, addNode, findNode, addEdge, normalizeFlowSpec } = require('../../shared/flow');
 const { autoLayout } = require('../../shared/layout');
-const { compileBuilderDsl } = require('../../shared/dsl');
+const { compileBuilderDslAsync } = require('../../shared/dsl');
+const { revisionOf, requireRevision } = require('../flow-revision');
 const { reclassifyFlowConfig } = require('../../shared/options');
 const { validateUserCode } = require('../../engine/sandbox');
 const {
@@ -246,6 +249,7 @@ function suggestApplyOp(rawKind) {
 }
 
 function createToolkit({
+  sidecarStore = null,
   storage, projectStore = null, customNodeStore = null, collectionStore = null, agentBridge = null,
   runner, configStore, llm, broadcast, childSession = null, autoTaskManager = null, liveDebug = null, demoRecorder = null, benchmarkStore = null, uiGraphStore = null, uiGraphRecorder = null, rootDir = '', onRestartRequest = null, getSupervisor = null, getAssistantController = null,
 }) {
@@ -255,6 +259,8 @@ function createToolkit({
       broadcast({ type: 'library_updated', source });
     }
   }
+  const instanceId = require('node:crypto').randomUUID();
+  const context = flowId => require('../handoff-context').handoffContext({ storage, runner, instanceId }, flowId);
 
   function resolveUiGraphTarget(args = {}, { allowCreate = false, strictProjectForMutation = false } = {}) {
     const reqProjRaw = String(args?.project || '').trim();
@@ -319,29 +325,42 @@ function createToolkit({
         if (!runner?.ocrStatus) return { ok: false, error: 'OCR 状态查询接口不可用' };
         return await runner.ocrStatus(true);
       }
+      if (name === 'get_handoff_context') return await context(a.flow_id);
+      if (name === 'table_batch') {
+        const { _source, ...input } = a;
+        return { ok: true, ...await autoTaskManager.tableBatch(input) };
+      }
+      if (name === 'compare_flow_offline') return await require('../offline-comparison').compareFlowOffline({ storage, runner }, a);
+      if (name === 'adapt_ui_graph') {
+        const { _source, ...input } = a;
+        return await require('../ui-graph-adaptation').adaptUiGraph({ uiGraphStore, runner, storage, broadcast }, input);
+      }
+      if (name === 'inspect_ui_controls') return await require('../ui-automation').inspectUiControls(a);
+      if (['preview_bundle', 'apply_bundle', 'get_bundle_rollback', 'undo_bundle'].includes(name)) {
+        const services = { storage, runner, autoTaskManager, projectStore, customNodeStore, sidecarStore, childSession, broadcast, configStore };
+        const change = require('../bundle-changes');
+        if (name === 'preview_bundle') return await change.previewBundle(services, a.bundle);
+        if (name === 'get_bundle_rollback') return { ok: true, version: change.lastBundle(services) };
+        if (a.confirm !== true) throw new Error('请先确认变更清单并明确授权');
+        if (name === 'apply_bundle') return await change.applyBundle(services, a.preview_id);
+        return await change.undoBundle(services, a.rollback_id);
+      }
       if (name === 'list_auto_tasks') {
         if (!autoTaskManager) return { ok: true, tasks: [], active_executions: [] };
-        return { ok: true, ...autoTaskManager.getSnapshot() };
+        const schedule = a.include_schedule === true ? await autoTaskManager.schedulePreview() : undefined;
+        return { ok: true, ...autoTaskManager.getSnapshot(), ...(schedule ? { schedule } : {}) };
       }
       if (name === 'create_auto_task') {
         if (!autoTaskManager) return { ok: false, error: '自动任务管理器未初始化' };
         const task = autoTaskManager.create({
-          name: a.name,
-          description: a.description || '',
-          execution_mode: a.execution_mode || 'child_session',
-          enabled: Boolean(a.enabled),
-          trigger: a.trigger || { type: 'manual' },
-          steps: Array.isArray(a.steps) ? a.steps : [],
-          post_action: a.post_action || { type: 'notify' },
+          execution_mode: 'child_session', enabled: false, trigger: { type: 'manual' },
+          post_action: { type: 'notify' }, ...pickTaskFields(a),
         });
         return { ok: true, task_id: task.id, task };
       }
       if (name === 'update_auto_task') {
         if (!autoTaskManager) return { ok: false, error: '自动任务管理器未初始化' };
-        const patch = {};
-        for (const k of ['name', 'description', 'execution_mode', 'enabled', 'trigger', 'steps', 'post_action']) {
-          if (a[k] !== undefined) patch[k] = a[k];
-        }
+        const patch = pickTaskFields(a);
         const task = autoTaskManager.update(a.task_id, patch);
         if (!task) return { ok: false, error: `自动任务不存在: ${a.task_id}` };
         return { ok: true, task_id: task.id, task };
@@ -353,12 +372,10 @@ function createToolkit({
       }
       if (name === 'run_auto_task') {
         if (!autoTaskManager) return { ok: false, error: '自动任务管理器未初始化' };
-        const started = autoTaskManager.runNow(a.task_id, {
-          executionMode: a.execution_mode || '',
-          dryRun: Boolean(a.dry_run),
-          source: 'ai',
-        });
-        return { ok: true, started: true, ...started };
+        const { _source, ...input } = a;
+        const options = require('../../shared/auto-task-contract').parseTaskRunOptions(input);
+        const started = await autoTaskManager.launch(a.task_id, { ...options, source: 'ai' });
+        return { ok: true, ...started };
       }
 
       if (name === 'list_node_types') return { ok: true, nodes: catalog(a.category) };
@@ -522,10 +539,13 @@ function createToolkit({
         return { ok: true, flows };
       }
 
+      if (name === 'sync_catalog') {
+        return await require('../catalog-sync').syncCatalog({ storage, configStore, broadcast }, a);
+      }
       if (name === 'get_flow') {
         const flow = await storage.loadFlow(a.flow_id);
         if (!flow) return { ok: false, error: `任务流不存在: ${a.flow_id}` };
-        return { ok: true, flow, validation: await storage.validateFlow(flow) };
+        return { ok: true, flow, revision: revisionOf(flow), validation: await storage.validateFlow(flow) };
       }
 
       if (name === 'create_flow') {
@@ -545,6 +565,8 @@ function createToolkit({
               window_title: effWinTitle !== undefined ? effWinTitle : (tpl.target?.window_title || ''),
               reference_width: effRefW !== undefined ? effRefW : tpl.target?.reference_width,
               reference_height: effRefH !== undefined ? effRefH : tpl.target?.reference_height,
+              coord_fit: a.coord_fit ?? a.target?.coord_fit ?? tpl.target?.coord_fit,
+              coord_inset: a.coord_inset ?? a.target?.coord_inset ?? tpl.target?.coord_inset,
               supports_child_session: a.supports_child_session !== undefined ? a.supports_child_session : tpl.supports_child_session,
               execution_mode: a.execution_mode || tpl.settings?.execution_mode || 'local',
               project: effProject,
@@ -560,6 +582,8 @@ function createToolkit({
             window_title: effWinTitle !== undefined ? effWinTitle : (tpl.target?.window_title || ''),
             reference_width: effRefW !== undefined ? effRefW : tpl.target?.reference_width,
             reference_height: effRefH !== undefined ? effRefH : tpl.target?.reference_height,
+            coord_fit: a.coord_fit ?? a.target?.coord_fit ?? tpl.target?.coord_fit,
+            coord_inset: a.coord_inset ?? a.target?.coord_inset ?? tpl.target?.coord_inset,
             supports_child_session: a.supports_child_session !== undefined ? a.supports_child_session : tpl.supports_child_session,
             execution_mode: a.execution_mode || tpl.settings?.execution_mode || 'local',
             project: effProject,
@@ -573,8 +597,7 @@ function createToolkit({
           description: a.description || '',
           spec: a.spec ? normalizeFlowSpec(a.spec) : undefined,
           window_title: effWinTitle || '',
-          reference_width: Number(effRefW) > 0 ? Number(effRefW) : 0,
-          reference_height: Number(effRefH) > 0 ? Number(effRefH) : 0,
+          ...coordinatesFor(a),
           supports_child_session: a.supports_child_session !== false,
           settings: a.execution_mode ? { execution_mode: a.execution_mode } : undefined,
           project: effProject,
@@ -600,8 +623,7 @@ function createToolkit({
           description: a.description || '',
           spec: a.spec ? normalizeFlowSpec(a.spec) : undefined,
           window_title: winTitle,
-          reference_width: Number(a.reference_width) > 0 ? Number(a.reference_width) : 0,
-          reference_height: Number(a.reference_height) > 0 ? Number(a.reference_height) : 0,
+          ...coordinatesFor(a),
           supports_child_session: a.supports_child_session !== false,
           settings: a.execution_mode ? { execution_mode: a.execution_mode } : undefined,
           project: projectId,
@@ -685,6 +707,7 @@ function createToolkit({
       if (name === 'apply_ops') {
         const current = await storage.loadFlow(a.flow_id);
         if (!current) return { ok: false, error: `任务流不存在: ${a.flow_id}` };
+        requireRevision(current, a.expected_revision);
         const ops = Array.isArray(a.ops) ? a.ops : [];
         if (!ops.length) return { ok: false, error: 'ops 不能为空' };
 
@@ -795,29 +818,17 @@ function createToolkit({
               ...((op.target && typeof op.target === 'object') ? op.target : {}),
             };
             const wt = u.window_title !== undefined ? u.window_title : tObj.window_title;
-            const rwIn = u.reference_width !== undefined ? u.reference_width : tObj.reference_width;
-            const rhIn = u.reference_height !== undefined ? u.reference_height : tObj.reference_height;
+            draft.target ||= {};
+            if (updateCoordinates(draft.target, { ...u, target: tObj })) appliedFields += 1;
             const hwndIn = u.hwnd !== undefined ? u.hwnd : tObj.hwnd;
             const clsIn = u.class_name !== undefined ? u.class_name : tObj.class_name;
             const procIn = u.process_name !== undefined ? u.process_name : tObj.process_name;
-            if (wt !== undefined || rwIn !== undefined || rhIn !== undefined || hwndIn !== undefined || clsIn !== undefined || procIn !== undefined) {
+            if (wt !== undefined || hwndIn !== undefined || clsIn !== undefined || procIn !== undefined) {
               draft.target = draft.target || {};
               if (wt !== undefined) { draft.target.window_title = String(wt); appliedFields += 1; }
               if (hwndIn !== undefined) { draft.target.hwnd = Number(hwndIn) || 0; appliedFields += 1; }
               if (clsIn !== undefined) { draft.target.class_name = String(clsIn || ''); appliedFields += 1; }
               if (procIn !== undefined) { draft.target.process_name = String(procIn || ''); appliedFields += 1; }
-              if (rwIn !== undefined) {
-                const rw = Number(rwIn);
-                if (rw > 0) draft.target.reference_width = Math.round(rw);
-                else delete draft.target.reference_width;
-                appliedFields += 1;
-              }
-              if (rhIn !== undefined) {
-                const rh = Number(rhIn);
-                if (rh > 0) draft.target.reference_height = Math.round(rh);
-                else delete draft.target.reference_height;
-                appliedFields += 1;
-              }
             }
             if (appliedFields === 0) {
               return {
@@ -933,6 +944,7 @@ function createToolkit({
       if (name === 'update_flow') {
         const flow = await storage.loadFlow(a.flow_id);
         if (!flow) return { ok: false, error: `任务流不存在: ${a.flow_id}` };
+        requireRevision(flow, a.expected_revision);
         if (a.name) flow.name = String(a.name);
         if (a.description !== undefined) flow.description = String(a.description);
         if (a.spec && typeof a.spec === 'object') {
@@ -943,22 +955,9 @@ function createToolkit({
         }
         const tObj = (a.target && typeof a.target === 'object') ? a.target : {};
         const wt = a.window_title !== undefined ? a.window_title : tObj.window_title;
-        const rwIn = a.reference_width !== undefined ? a.reference_width : tObj.reference_width;
-        const rhIn = a.reference_height !== undefined ? a.reference_height : tObj.reference_height;
-        if (wt !== undefined || rwIn !== undefined || rhIn !== undefined) {
-          flow.target = flow.target || {};
-          if (wt !== undefined) flow.target.window_title = String(wt || '');
-          if (rwIn !== undefined) {
-            const rw = Number(rwIn);
-            if (rw > 0) flow.target.reference_width = Math.round(rw);
-            else delete flow.target.reference_width;
-          }
-          if (rhIn !== undefined) {
-            const rh = Number(rhIn);
-            if (rh > 0) flow.target.reference_height = Math.round(rh);
-            else delete flow.target.reference_height;
-          }
-        }
+        flow.target ||= {};
+        if (wt !== undefined) flow.target.window_title = String(wt || '');
+        updateCoordinates(flow.target, a);
         const saved = await storage.saveFlow(flow, { source: saveSource, reason: 'AI 更新流程信息' });
         notifyFlowUpdated(saved.id, saveSource);
         return { ok: true, flow_id: saved.id, flow: saved };
@@ -969,8 +968,12 @@ function createToolkit({
         if (!flow) return { ok: false, error: `任务流不存在: ${a.flow_id}` };
         const patch = (a.spec && typeof a.spec === 'object') ? a.spec : a;
         const merged = { ...(flow.spec || {}) };
-        for (const k of ['user_goal', 'non_negotiables', 'priorities', 'target_cycle_sec', 'acceptance_criteria', 'strategy_notes']) {
+        for (const k of ['user_goal', 'non_negotiables', 'priorities', 'target_cycle_sec', 'acceptance_criteria', 'acceptance_rules', 'strategy_notes']) {
           if (patch[k] !== undefined) merged[k] = patch[k];
+        }
+        if (merged.acceptance_rules !== undefined) {
+          const errors = require('../../shared/acceptance').validateAcceptanceRules(merged.acceptance_rules);
+          if (errors.length) throw new Error(errors.join(' / '));
         }
         flow.spec = normalizeFlowSpec(merged);
         const saved = await storage.saveFlow(flow, { source: saveSource, reason: 'AI 更新任务流需求契约 (Flow Spec)' });
@@ -1107,12 +1110,14 @@ function createToolkit({
       if (name === 'validate_flow') {
         const flow = await storage.loadFlow(a.flow_id);
         if (!flow) return { ok: false, error: `任务流不存在: ${a.flow_id}` };
+        requireRevision(flow, a.expected_revision);
         const report = await storage.validateFlow(flow);
-        return { ok: true, valid: report.ok, errors: report.errors, warnings: report.warnings, issues: report.issues };
+        return { ok: true, revision: revisionOf(flow), valid: report.ok, errors: report.errors, warnings: report.warnings, issues: report.issues };
       }
 
       if (name === 'run_flow') {
         const started = await runner.start(a.flow_id, {
+          expectedRevision: a.expected_revision,
           dryRun: !!a.dry_run,
           force: !!a.force,
           executionMode: a.execution_mode || '',
@@ -1189,7 +1194,9 @@ function createToolkit({
         if (!liveDebug) return { ok: false, error: '实机调试管理器未初始化' };
         return liveDebug.recordRound(a.session_id, {
           run_id: a.run_id || '',
-          outcome: a.outcome || 'fixed',
+          outcome: a.outcome ?? 'fixed',
+          criteria_checks: a.criteria_checks ?? null,
+          dimension_results: a.dimension_results ?? null,
           category: a.category || '',
           root_cause_node: a.root_cause_node || '',
           diagnosis: a.diagnosis || '',
@@ -1201,11 +1208,11 @@ function createToolkit({
       if (name === 'complete_live_debug') {
         if (!liveDebug) return { ok: false, error: '实机调试管理器未初始化' };
         return liveDebug.completeSession(a.session_id, {
-          status: a.status || 'verified',
+          status: a.status ?? 'verified',
           summary: a.summary || '',
           final_run_id: a.final_run_id || '',
-          dimension_results: a.dimension_results || null,
-          criteria_checks: a.criteria_checks || null,
+          dimension_results: a.dimension_results ?? null,
+          criteria_checks: a.criteria_checks ?? null,
           perf_comparison: a.perf_comparison || null,
         });
       }
@@ -1225,9 +1232,9 @@ function createToolkit({
       }
 
       if (name === 'get_run_report') {
-        const run = runner.getRun(a.run_id || '');
+        const run = runner.getRun(a.run_id || '') || (a.run_id && await require('../handoff-context').storedRun(storage, a.run_id));
         if (!run) return { ok: true, report: null, message: '当前没有运行记录' };
-        const logs = (run.history || [])
+          const logs = (run.history || run.logs || [])
           .filter((e) => e.type === 'log')
           .slice(-80)
           .map((e) => ({ ts: e.ts, level: e.level, node_id: e.node_id, message: e.message }));
@@ -1235,9 +1242,12 @@ function createToolkit({
           ok: true,
           report: {
             run_id: run.run_id,
+              flow_revision: run.flow_revision,
             flow_id: run.flow_id,
             flow_name: run.flow_name,
             status: run.status,
+            acceptance: run.acceptance || { status: 'unchecked', checks: [] },
+            dry_run: Boolean(run.dry_run),
             steps: run.steps,
             error: run.error,
             options: run.options,
@@ -1397,103 +1407,45 @@ function createToolkit({
         return runner.inspectScreenRegion(a);
       }
 
-      if (name === 'evaluate_scan_on_capture') {
-        if (typeof runner.evaluateScanOnCapture !== 'function') return { ok: false, error: '当前运行器未启用离线批量视觉规则评测原语' };
-        if (a.ui_graph_ref && typeof a.ui_graph_ref === 'object' && !a.image_base64 && !a.file_path && !a.capture_name) {
-          const refSpec = a.ui_graph_ref;
+      if (['evaluate_scan_on_capture', 'test_vision_offline', 'eval_flow_snippet'].includes(name)) {
+        const resolveImage = sample => {
+          if (!sample?.ui_graph_ref || sample.image_base64 || sample.file_path || sample.capture_name) return sample;
+          const spec = sample.ui_graph_ref;
           const target = resolveUiGraphTarget({
-            project: refSpec.project || a.project || '',
-            graph_id: refSpec.graph_id || a.graph_id || 'default',
+            project: spec.project || a.project || '',
+            graph_id: spec.graph_id || a.graph_id || 'default',
           }, { allowCreate: false });
-          if (!target.ok) return { ok: false, error: target.error };
-          const sid = String(refSpec.screen_id || '').trim();
-          const sc = target.graph.screens?.[sid];
-          if (!sc) return { ok: false, error: `界面节点不存在: ${sid}` };
-          const refs = Array.isArray(sc.refs) ? sc.refs : [];
-          if (refs.length === 0) return { ok: false, error: `界面「${sid}」暂无已保存参考截图，请先调用 save_ui_screen_ref 录入` };
-          const chosen = refSpec.ref_id
-            ? refs.find((r) => r.id === refSpec.ref_id || r.file === refSpec.ref_id)
+          if (!target.ok) throw new Error(target.error);
+          const sid = String(spec.screen_id || '').trim();
+          const screen = target.graph.screens?.[sid];
+          if (!screen) throw new Error('界面节点不存在 ' + sid);
+          const refs = Array.isArray(screen.refs) ? screen.refs : [];
+          const found = spec.ref_id
+            ? refs.find(r => r.id === spec.ref_id || r.file === spec.ref_id)
             : refs[refs.length - 1];
-          if (!chosen) return { ok: false, error: `界面「${sid}」中未找到参考图: ${refSpec.ref_id}` };
-          const fp = uiGraphStore.getRefFilePath(target.project, target.graphId, chosen.file);
-          if (!fp || !fs.existsSync(fp)) return { ok: false, error: `参考截图文件缺失: ${chosen.file}` };
-          const nextArgs = {
-            ...a,
-            file_path: fp,
-            reference_width: Number(a.reference_width || target.graph.reference_width || 0),
-            reference_height: Number(a.reference_height || target.graph.reference_height || 0),
+          if (!found) throw new Error('找不到参考图 ' + (spec.ref_id || sid));
+          const file = uiGraphStore.getRefFilePath(target.project, target.graphId, found.file);
+          if (!file || !fs.existsSync(file)) throw new Error('参考截图文件缺失 ' + found.file);
+          return {
+            ...sample, file_path: file, label: sample.label || sid + '/' + found.id,
+            reference_width: Number(sample.reference_width || target.graph.reference_width || 0),
+            reference_height: Number(sample.reference_height || target.graph.reference_height || 0),
+            ui_graph_ref: { project: target.project, graph_id: target.graphId, screen_id: sid, ref_id: found.id },
           };
-          delete nextArgs.ui_graph_ref;
-          const res = await runner.evaluateScanOnCapture(nextArgs);
-          if (res && res.ok) {
-            res.ui_graph_ref = { project: target.project, graph_id: target.graphId, screen_id: sid, ref_id: chosen.id };
-          }
-          return res;
+        };
+        if (name === 'test_vision_offline') {
+          const samples = (Array.isArray(a.samples) ? a.samples : []).map(s => {
+            try { return resolveImage(s); }
+            catch (e) { return { ...s, source_error: e.message }; }
+          });
+          return runner.testVisionOffline({ ...a, samples });
         }
-        return runner.evaluateScanOnCapture(a);
-      }
-
-      if (name === 'test_vision_offline') {
-        if (typeof runner.testVisionOffline !== 'function') return { ok: false, error: '当前运行器未启用离线多图视觉评测实验室' };
-        const rawSamples = Array.isArray(a.samples) ? a.samples : [];
-        const resolvedSamples = [];
-        for (const s of rawSamples) {
-          if (s && s.ui_graph_ref && typeof s.ui_graph_ref === 'object' && !s.image_base64 && !s.file_path && !s.capture_name) {
-            const refSpec = s.ui_graph_ref;
-            const target = resolveUiGraphTarget({
-              project: refSpec.project || a.project || '',
-              graph_id: refSpec.graph_id || a.graph_id || 'default',
-            }, { allowCreate: false });
-            if (!target.ok) return { ok: false, error: target.error };
-            const sid = String(refSpec.screen_id || '').trim();
-            const sc = target.graph.screens?.[sid];
-            if (!sc) return { ok: false, error: `界面节点不存在: ${sid}` };
-            const refs = Array.isArray(sc.refs) ? sc.refs : [];
-            if (!refs.length) return { ok: false, error: `界面「${sid}」暂无参考截图` };
-            const chosen = refSpec.ref_id
-              ? refs.find((r) => r.id === refSpec.ref_id || r.file === refSpec.ref_id)
-              : refs[refs.length - 1];
-            const fp = chosen ? uiGraphStore.getRefFilePath(target.project, target.graphId, chosen.file) : '';
-            if (!fp || !fs.existsSync(fp)) return { ok: false, error: `参考截图文件缺失: ${chosen?.file || sid}` };
-            resolvedSamples.push({
-              ...s,
-              label: s.label || `${sid}/${chosen.id}`,
-              file_path: fp,
-              reference_width: Number(s.reference_width || target.graph.reference_width || 0),
-              reference_height: Number(s.reference_height || target.graph.reference_height || 0),
-            });
-          } else {
-            resolvedSamples.push(s);
-          }
-        }
-        return runner.testVisionOffline({ ...a, samples: resolvedSamples });
-      }
-
-      if (name === 'eval_flow_snippet') {
-        if (typeof runner.evalFlowSnippet !== 'function') return { ok: false, error: '当前运行器未启用只读脚本沙盒' };
-        const nextArgs = { ...a };
-        if (a.ui_graph_ref && typeof a.ui_graph_ref === 'object' && !a.image_base64 && !a.file_path && !a.capture_name) {
-          const refSpec = a.ui_graph_ref;
-          const target = resolveUiGraphTarget({
-            project: refSpec.project || a.project || '',
-            graph_id: refSpec.graph_id || a.graph_id || 'default',
-          }, { allowCreate: false });
-          if (!target.ok) return { ok: false, error: target.error };
-          const sid = String(refSpec.screen_id || '').trim();
-          const sc = target.graph.screens?.[sid];
-          if (!sc) return { ok: false, error: `界面节点不存在: ${sid}` };
-          const refs = Array.isArray(sc.refs) ? sc.refs : [];
-          if (!refs.length) return { ok: false, error: `界面「${sid}」暂无参考截图` };
-          const chosen = refSpec.ref_id
-            ? refs.find((r) => r.id === refSpec.ref_id || r.file === refSpec.ref_id)
-            : refs[refs.length - 1];
-          const fp = chosen ? uiGraphStore.getRefFilePath(target.project, target.graphId, chosen.file) : '';
-          if (!fp || !fs.existsSync(fp)) return { ok: false, error: `参考截图文件缺失: ${chosen?.file || sid}` };
-          nextArgs.file_path = fp;
-          nextArgs.reference_width = Number(a.reference_width || target.graph.reference_width || 0);
-          nextArgs.reference_height = Number(a.reference_height || target.graph.reference_height || 0);
-        }
-        return runner.evalFlowSnippet(nextArgs);
+        let args;
+        try { args = resolveImage(a); } catch (e) { return { ok: false, error: e.message }; }
+        if (name === 'eval_flow_snippet') return runner.evalFlowSnippet(args);
+        const result = await runner.evaluateScanOnCapture(args);
+        if (result.ok && args.ui_graph_ref) result.ui_graph_ref = args.ui_graph_ref;
+        return result;
       }
 
       if (name === 'web_fetch') {
@@ -1553,6 +1505,7 @@ function createToolkit({
         const demo = demoRecorder.getDemo(a.demo_id, {
           include_event_frames: Boolean(a.include_event_frames),
           event_indices: a.event_indices,
+          frame_indices: a.frame_indices,
           max_frames: a.max_frames,
         });
         if (!demo) return { ok: false, error: `示教片段不存在: ${a.demo_id}` };
@@ -1572,17 +1525,26 @@ function createToolkit({
           out.demo.event_keyframes = slimKf;
           if (imgs.length) out._images = imgs;
         }
+        if (demo.sample_frames?.length) {
+          out._images ||= [];
+          out.demo.sample_frames = demo.sample_frames.map(({ image_base64, ...frame }) => {
+            if (image_base64) out._images.push({
+              data: image_base64, mime: frame.mime || 'image/jpeg', label: 'frame ' + frame.frame_idx + ' · ' + frame.t_ms + 'ms',
+            });
+            return frame;
+          });
+        }
         return out;
       }
 
       if (name === 'evaluate_sensors_on_demo') {
         if (!demoRecorder) return { ok: false, error: '示教录帧服务未启用' };
-        return demoRecorder.evaluateSensors(a.demo_id, a);
+        return await demoRecorder.evaluateSensors(a.demo_id, a);
       }
 
       if (name === 'analyze_demo_triggers') {
         if (!demoRecorder) return { ok: false, error: '示教录帧服务未启用' };
-        return demoRecorder.analyzeDemoTriggers(a.demo_id, a);
+        return await demoRecorder.analyzeDemoTriggers(a.demo_id, a);
       }
 
       if (name === 'save_baseline_benchmark') {
@@ -1591,6 +1553,9 @@ function createToolkit({
         return { ok: true, benchmark: saved };
       }
 
+      if (name === 'generate_flow_from_demo') {
+        return await require('../demo-draft').buildDemoDraft({ demoRecorder, storage, broadcast }, a);
+      }
       if (name === 'list_baseline_benchmarks') {
         if (!benchmarkStore) return { ok: false, error: '基准对比服务未启用' };
         const benchmarks = benchmarkStore.list({ project: a.project || '', flow_id: a.flow_id || '' });
@@ -1603,7 +1568,11 @@ function createToolkit({
         let runTimeoutWarn = '';
         if (a.run_id && runner) {
           const runRec = runner.getRun?.(a.run_id) || runner.listRuns?.().find((x) => x.run_id === a.run_id);
+          if (!runRec) return { ok: false, error: '找不到该运行，无法确认结果' };
           if (runRec) {
+            merged.success = runRec.status === 'success';
+            merged.dry_run = Boolean(runRec.dry_run);
+            merged.acceptance_status = runRec.acceptance?.status || 'unchecked';
             if (runRec.status && runRec.status !== 'success') {
               return {
                 ok: false,
@@ -1633,6 +1602,7 @@ function createToolkit({
             }
           }
         }
+        if (runTimeoutWarn) merged.success = false;
         const cmp = benchmarkStore.compare(a.baseline_id, merged, { lower_is_better: a.lower_is_better });
         if (runTimeoutWarn && cmp && cmp.ok) {
           cmp.verdict = 'incomplete_timeout';
@@ -1648,7 +1618,7 @@ function createToolkit({
 
       if (name === 'list_cdp_targets') {
         const targets = await runner.listCdpTargets(a.endpoint || '');
-        return { ok: true, targets };
+        return { ok: true, targets, guard: 'CDP 核验 targetId、frameId、loaderId。页面导航后重新采样。' };
       }
 
       if (name === 'capture_screenshot') {
@@ -1754,15 +1724,12 @@ function createToolkit({
         const syn = validateUserCode(a.script, 'async');
         if (!syn.ok) return { ok: false, error: `脚本语法错误：${syn.error}` };
         const effWinTitle = a.window_title !== undefined ? a.window_title : (a.target?.window_title || '');
-        const effRefW = a.reference_width !== undefined ? a.reference_width : a.target?.reference_width;
-        const effRefH = a.reference_height !== undefined ? a.reference_height : a.target?.reference_height;
         const flow = await storage.createFlow({
           name: a.name || '未命名脚本任务流',
           description: a.description || '',
           spec: a.spec ? normalizeFlowSpec(a.spec) : undefined,
           window_title: effWinTitle || '',
-          reference_width: Number(effRefW) > 0 ? Number(effRefW) : 0,
-          reference_height: Number(effRefH) > 0 ? Number(effRefH) : 0,
+          ...coordinatesFor(a),
           supports_child_session: a.supports_child_session !== false,
           settings: a.execution_mode ? { execution_mode: a.execution_mode } : undefined,
           project: a.project || a.project_id || 'global',
@@ -1842,7 +1809,7 @@ function createToolkit({
           base = await storage.loadFlow(a.flow_id);
           if (!base) return { ok: false, error: `任务流不存在: ${a.flow_id}` };
         }
-        const compiled = compileBuilderDsl(a.dsl || '', base);
+        const compiled = await compileBuilderDslAsync(a.dsl || '', base);
         if (!compiled.ok) return { ok: false, error: compiled.error };
         if (!base) {
           if (a.project) compiled.flow.project = a.project;
@@ -1876,10 +1843,12 @@ function createToolkit({
 
       if (name === 'get_agent_task') {
         if (!agentBridge) return { ok: false, error: '本机 Agent 协作桥未启用' };
-        return agentBridge.getTaskDetailForAgent(a.task_id, {
+        const detail = await agentBridge.getTaskDetailForAgent(a.task_id, {
           includeImages: a.include_images !== false,
           markInProgress: true,
         });
+        if (detail?.task?.flow_id) detail.handoff_context = await context(detail.task.flow_id).catch(e => ({ ok: false, error: e.message }));
+        return detail;
       }
 
       if (name === 'complete_agent_task') {
@@ -2259,12 +2228,13 @@ function createToolkit({
         if (!runner?.testUiRoute) return { ok: false, error: 'UI 路由图测试服务未启用' };
         const target = resolveUiGraphTarget(a, { allowCreate: false });
         if (!target.ok) return { ok: false, error: target.error };
-        return runner.testUiRoute({
+        return await runner.testUiRoute({
           project: target.project,
           graphId: target.graphId,
           target: a.target,
           windowTitle: a.window_title || '',
-          dryRun: a.dry_run !== false,
+          executionMode: a.execution_mode || 'local',
+          dryRun: a.dry_run === undefined ? true : a.dry_run,
           startScreen: a.start_screen || '',
           maxSteps: Number(a.max_steps || 12),
         });
@@ -2373,13 +2343,13 @@ function createToolkit({
 
   async function runTool(name, args = {}) {
     const a = args || {};
-    if (MUTATING.has(name) && a.flow_id) {
+    if (!['sync_catalog', 'apply_bundle', 'undo_bundle'].includes(name) && MUTATING.has(name) && a.flow_id) {
       return withFlowLock(a.flow_id, () => runToolUnlocked(name, a));
     }
     return runToolUnlocked(name, a);
   }
 
-  return { runTool, MUTATING };
+  return { runTool, MUTATING, instanceId };
 }
 
 function toolResultText(result) {

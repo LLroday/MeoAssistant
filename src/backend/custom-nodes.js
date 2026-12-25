@@ -14,7 +14,7 @@ function normalizeSlug(raw) {
   return s;
 }
 
-function createCustomNodeStore(dataDir) {
+function createCustomNodeStore(dataDir, { register = true } = {}) {
   const DIR = path.join(path.resolve(dataDir), 'custom-nodes');
 
   function ensureDir() {
@@ -109,7 +109,7 @@ function createCustomNodeStore(dataDir) {
       updated_at: ts,
     };
 
-    registerCustomNode(payload);
+    if (register) registerCustomNode(payload);
     const tmp = `${fp}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
     fs.renameSync(tmp, fp);

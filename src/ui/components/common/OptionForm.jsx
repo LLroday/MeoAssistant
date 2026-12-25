@@ -2,9 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Save, RotateCcw, Sliders, ArrowUp, ArrowDown, ArrowUpToLine,
   Plus, Trash2, ChevronDown, ChevronRight, CheckSquare, Square, GripVertical,
-  RefreshCw, FolderOpen, FileSpreadsheet,
 } from 'lucide-react';
 import { Select } from './Select.jsx';
+import { strategyFields, strategyValues } from '../../../shared/catalog-extension.js';
+import CatalogBar from './CatalogBar.jsx';
 import PlanListField from './PlanListField.jsx';
 
 export function resolveInitialOptionValues(flow) {
@@ -225,89 +226,12 @@ function PriorityListField({
   );
 }
 
-function ApCatalogBar({ catalogBar }) {
-  const [pathDraft, setPathDraft] = useState(catalogBar?.configuredPath || 'ap_products_catalog.csv');
-  const [syncing, setSyncing] = useState(false);
-
-  useEffect(() => {
-    if (catalogBar?.configuredPath !== undefined) {
-      setPathDraft(catalogBar.configuredPath || 'ap_products_catalog.csv');
-    }
-  }, [catalogBar?.configuredPath]);
-
-  if (!catalogBar) return null;
-
-  const dirty = String(pathDraft || '').trim() !== String(catalogBar.configuredPath || 'ap_products_catalog.csv').trim();
-
-  const doSync = async () => {
-    setSyncing(true);
-    try {
-      await catalogBar.onSync?.(pathDraft.trim());
-    } finally {
-      setSyncing(false);
-    }
-  };
-
-  return (
-    <div className="catalog-bar">
-      <div className="row justify-between gap-8 mb-6" style={{ flexWrap: 'wrap' }}>
-        <span className="catalog-bar-title">
-          <FileSpreadsheet size={13} /> 静态产物配置表（仅需产物名与单队列最大生产数，材料种数与消耗运行时实时识别）
-        </span>
-        <div className="row gap-6">
-          <button
-            type="button"
-            className="btn tiny"
-            onClick={() => catalogBar.onOpen?.(pathDraft.trim())}
-            title="在文件资源管理器中打开静态产物表所在位置"
-          >
-            <FolderOpen size={11} /> 打开静态表位置
-          </button>
-          <button
-            type="button"
-            className="btn tiny primary"
-            disabled={syncing}
-            onClick={doSync}
-            title="从当前配置的静态产物表 CSV 同步最新产物列表"
-          >
-            <RefreshCw size={11} className={syncing ? 'spin' : ''} /> {syncing ? '同步中…' : '同步静态产物表'}
-          </button>
-        </div>
-      </div>
-      <div className="row gap-6">
-        <input
-          type="text"
-          className="input mono flex-1"
-          value={pathDraft}
-          placeholder="默认 ap_products_catalog.csv（支持 data 相对路径或任意绝对路径）"
-          onChange={(e) => setPathDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              void catalogBar.onSavePath?.(pathDraft.trim());
-            }
-          }}
-        />
-        {dirty && (
-          <button
-            type="button"
-            className="btn small"
-            onClick={() => catalogBar.onSavePath?.(pathDraft.trim())}
-          >
-            <Save size={11} /> 保存路径
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
 function StrategyListField({
   value,
   defaultValue,
   onChange,
-  fullQueueMode = 'custom',
-  addPlaceholder = '输入新产物名后添加…',
+  values = {},
+  addPlaceholder = '输入新条目名后添加…',
 }) {
   const items = normalizeArr(value, defaultValue);
   const [newName, setNewName] = useState('');
@@ -350,12 +274,10 @@ function StrategyListField({
       return;
     }
     onChange([...items, {
-      id: `prod_${Date.now()}`,
+      id: `item_${Date.now()}`,
       name,
       enabled: true,
-      requireFullQueue: false,
-      minMaterialCount: 0,
-      maxProductStock: 0,
+      ...strategyValues(),
       custom: true,
     }]);
     setNewName('');
@@ -408,14 +330,14 @@ function StrategyListField({
   return (
     <div className="rich-list">
       <div className="rich-list-toolbar">
-        <span className="rich-list-stat">已开启生产 <b>{enabledCount}</b> / {items.length} 项 · 按住 ⋮⋮ 可直接拖动排序，未开启项自动跳过</span>
+        <span className="rich-list-stat">已启用 <b>{enabledCount}</b> / {items.length} 项 · 按住 ⋮⋮ 可直接拖动排序，未开启项自动跳过</span>
         <div className="row gap-4">
           <button type="button" className="btn tiny ghost" onClick={() => setAll(true)}><CheckSquare size={11} /> 全部开启</button>
           <button type="button" className="btn tiny ghost" onClick={() => setAll(false)}><Square size={11} /> 全部跳过</button>
         </div>
       </div>
       <div className="strategy-hint">
-        按 #1 → #N 优先级依次评估：仅当所有已设条件同时满足且原材料足够时点击 MAX 投入生产，否则自动顺延下一优先级。数值填 <code>0</code> 表示不限制。
+        列表按优先级排列，流程按所选条目读取配置。数值填 <code>0</code> 表示不限制。
       </div>
       <div className="strategy-rows">
         {items.map((it, idx) => {
@@ -435,12 +357,12 @@ function StrategyListField({
                 onDragStart={(e) => handleDragStart(e, idx)}
                 onDragEnd={handleDragEnd}
               >
-                <span className="drag-grip" title="按住拖动调整生产优先级"><GripVertical size={13} /></span>
+                <span className="drag-grip" title="按住拖动调整策略优先级"><GripVertical size={13} /></span>
                 <span className={`rank-badge ${idx === 0 && on ? 'top' : ''}`}>#{idx + 1}</span>
                 <label className="priority-check">
                   <input type="checkbox" checked={on} onChange={() => updateItem(idx, { enabled: !on })} />
                   <span className="priority-name">{it.name}</span>
-                  <span className={`enable-chip ${on ? 'on' : 'off'}`}>{on ? '开启生产' : '已跳过'}</span>
+                  <span className={`enable-chip ${on ? 'on' : 'off'}`}>{on ? '已启用' : '已跳过'}</span>
                 </label>
                 <div className="row gap-2">
                   <button type="button" className="icon-btn micro" disabled={idx === 0} onClick={() => moveTop(idx)} title="置顶最高优先">
@@ -461,46 +383,29 @@ function StrategyListField({
               </div>
               {on && (
                 <div className="strategy-rules-bar">
-                  {fullQueueMode === 'yes' || fullQueueMode === 'no' ? (
-                    <label
-                      className={`rule-pill locked ${fullQueueMode === 'yes' ? 'active' : ''}`}
-                      title={`当前已由「需占满单队列（全局策略）」统一设为「${fullQueueMode === 'yes' ? '是' : '否'}」，切回「自定义」可单独配置`}
-                    >
-                      <input type="checkbox" checked={fullQueueMode === 'yes'} disabled readOnly />
-                      <span>需占满单队列（全局：{fullQueueMode === 'yes' ? '是' : '否'}）</span>
-                    </label>
-                  ) : (
-                    <label className={`rule-pill ${it.requireFullQueue ? 'active' : ''}`} title="仅当最缺原材料也足够拉满静态表中的单队列最大生产数时才生产">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(it.requireFullQueue)}
-                        onChange={(e) => updateItem(idx, { requireFullQueue: e.target.checked })}
-                      />
-                      <span>需占满单队列</span>
-                    </label>
-                  )}
-                  <label className="rule-num-field" title="所有所需原材料持有量均不低于该数值时才生产（0=不限）">
-                    <span>原材料 ≥</span>
-                    <input
-                      type="number"
-                      min={0}
-                      step={10}
-                      className="input rule-num-input"
-                      value={it.minMaterialCount ?? 0}
-                      onChange={(e) => updateItem(idx, { minMaterialCount: Math.max(0, Number(e.target.value) || 0) })}
-                    />
-                  </label>
-                  <label className="rule-num-field" title="仅当该产物当前库存低于此数量时才补货生产（0=不限）">
-                    <span>产物库存 &lt;</span>
-                    <input
-                      type="number"
-                      min={0}
-                      step={10}
-                      className="input rule-num-input"
-                      value={it.maxProductStock ?? 0}
-                      onChange={(e) => updateItem(idx, { maxProductStock: Math.max(0, Number(e.target.value) || 0) })}
-                    />
-                  </label>
+                  {strategyFields.map(field => {
+                    const key = field.key;
+                    const override = values[field.override];
+                    const locked = ['yes', 'no'].includes(override);
+                    if (field.type === 'boolean') {
+                      const checked = locked ? override === 'yes' : Boolean(it[key]);
+                      return (
+                        <label key={key} className={`rule-pill ${locked ? 'locked' : ''} ${checked ? 'active' : ''}`} title={field.help}>
+                          <input type="checkbox" checked={checked} disabled={locked}
+                            onChange={e => updateItem(idx, { [key]: e.target.checked })} />
+                          <span>{field.label}{locked ? `（全局设为${checked ? '是' : '否'}）` : ''}</span>
+                        </label>
+                      );
+                    }
+                    return (
+                      <label key={key} className="rule-num-field" title={field.help}>
+                        <span>{field.label}</span>
+                        <input type="number" min={0} step={field.step || 1}
+                          className="input rule-num-input" value={it[key] ?? 0}
+                          onChange={e => updateItem(idx, { [key]: Math.max(0, Number(e.target.value) || 0) })} />
+                      </label>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -517,7 +422,7 @@ function StrategyListField({
           onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addCustom(); } }}
         />
         <button type="button" className="btn tiny" disabled={!newName.trim()} onClick={addCustom}>
-          <Plus size={11} /> 添加产物
+          <Plus size={11} /> 添加条目
         </button>
       </div>
     </div>
@@ -618,14 +523,13 @@ export default function OptionForm({
       );
     }
     if (opt.type === 'strategy_list') {
-      const fqMode = values.full_queue_mode !== undefined ? String(values.full_queue_mode) : 'custom';
       return (
         <StrategyListField
           value={cur}
           defaultValue={opt.default}
-          fullQueueMode={fqMode}
+          values={values}
           onChange={(next) => setVal(opt.key, next)}
-          addPlaceholder={opt.placeholder || '输入自定义产物名称…'}
+          addPlaceholder={opt.placeholder || '输入自定义条目名称…'}
         />
       );
     }
@@ -688,14 +592,9 @@ export default function OptionForm({
   const renderGroupContent = (groupName, items) => {
     const visible = items.filter((opt) => evalShowIf(opt.showIf, values));
     const hasSubGroups = visible.some((opt) => Boolean(opt.subGroup));
-    const showCatalogBar = Boolean(catalogBar && (
-      String(groupName || '').includes('生产设施')
-      || items.some((opt) => opt.type === 'strategy_list' && opt.buildingType)
-    ));
     if (!hasSubGroups) {
       return (
         <>
-          {showCatalogBar && <ApCatalogBar catalogBar={catalogBar} />}
           <div className="option-grid">
             {visible.map((opt) => {
               const isWide = opt.fullWidth || opt.type === 'priority_list' || opt.type === 'strategy_list' || opt.type === 'plan_list';
@@ -738,7 +637,7 @@ export default function OptionForm({
       );
     }
 
-    // Group items by subGroup (e.g. per production building accordion cards)
+    // Group items by their configured subGroup
     const loose = [];
     const subMap = new Map();
     for (const opt of visible) {
@@ -750,12 +649,12 @@ export default function OptionForm({
       }
     }
 
-    // Real-time sort of building cards by their configured NO. ascending!
+    // Preserve the configured group order.
     const subEntries = [...subMap.entries()].map(([sgName, sgItems], origIdx) => {
       const noOpt = sgItems.find((o) => o.type === 'number' && /_no$/.test(o.key));
       const rawNo = noOpt ? (values[noOpt.key] ?? noOpt.default) : null;
       const numNo = rawNo !== null && rawNo !== '' && Number.isFinite(Number(rawNo)) ? Number(rawNo) : null;
-      return { sgName, sgItems, noOpt, bldgNo: rawNo, sortNo: numNo, origIdx };
+      return { sgName, sgItems, noOpt, itemNo: rawNo, sortNo: numNo, origIdx };
     });
     if (subEntries.some((e) => e.noOpt)) {
       subEntries.sort((a, b) => {
@@ -768,7 +667,6 @@ export default function OptionForm({
 
     return (
       <div className="subgroup-stack">
-        {showCatalogBar && <ApCatalogBar catalogBar={catalogBar} />}
         {loose.length > 0 && (
           <div className="option-grid">
             {loose.map((opt) => (
@@ -782,30 +680,30 @@ export default function OptionForm({
             ))}
           </div>
         )}
-        {subEntries.map(({ sgName, sgItems, noOpt, bldgNo }) => {
+        {subEntries.map(({ sgName, sgItems, noOpt, itemNo }) => {
           const toggleOpt = sgItems.find((o) => o.type === 'boolean' && /_enabled$/.test(o.key));
           const stratOpt = sgItems.find((o) => o.type === 'strategy_list');
           const isEnabled = toggleOpt ? Boolean(values[toggleOpt.key] ?? toggleOpt.default) : true;
           const stratArr = stratOpt ? normalizeArr(values[stratOpt.key], stratOpt.default) : [];
-          const activeProds = stratArr.filter((x) => x.enabled !== false);
+          const activeItems = stratArr.filter((x) => x.enabled !== false);
           const isOpen = openSubGroups[sgName] ?? false;
 
           return (
-            <div key={sgName} className={`building-card ${isEnabled ? 'enabled' : 'disabled'} ${isOpen ? 'open' : ''}`}>
+            <div key={sgName} className={`strategy-card ${isEnabled ? 'enabled' : 'disabled'} ${isOpen ? 'open' : ''}`}>
               <div
-                className="building-card-head"
+                className="strategy-card-head"
                 onClick={() => setOpenSubGroups((prev) => ({ ...prev, [sgName]: !isOpen }))}
               >
                 <div className="row gap-6">
                   {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  {noOpt && bldgNo !== null && bldgNo !== '' && <span className="rank-badge top">NO.{bldgNo}</span>}
-                  <strong className="building-card-title">{sgName}</strong>
-                  {isEnabled && activeProds.length > 0 && (
-                    <span className="building-badge">
-                      首选：{activeProds[0].name}（共 {activeProds.length} 项）
+                  {noOpt && itemNo !== null && itemNo !== '' && <span className="rank-badge top">NO.{itemNo}</span>}
+                  <strong className="strategy-card-title">{sgName}</strong>
+                  {isEnabled && activeItems.length > 0 && (
+                    <span className="strategy-badge">
+                      首选：{activeItems[0].name}（共 {activeItems.length} 项）
                     </span>
                   )}
-                  {!isEnabled && <span className="building-badge off">已停用</span>}
+                  {!isEnabled && <span className="strategy-badge off">已停用</span>}
                 </div>
                 {toggleOpt && (
                   <label className="switch-inline" onClick={(e) => e.stopPropagation()}>
@@ -814,12 +712,12 @@ export default function OptionForm({
                       checked={isEnabled}
                       onChange={(e) => setVal(toggleOpt.key, e.target.checked)}
                     />
-                    <span className={`enable-chip ${isEnabled ? 'on' : 'off'}`}>{isEnabled ? '开启生产' : '已跳过'}</span>
+                    <span className={`enable-chip ${isEnabled ? 'on' : 'off'}`}>{isEnabled ? '已启用' : '已跳过'}</span>
                   </label>
                 )}
               </div>
               {isOpen && (
-                <div className="building-card-body">
+                <div className="strategy-card-body">
                   {sgItems.filter((o) => o !== toggleOpt).map((opt) => (
                     <div key={opt.key} className="option-item full-width">
                       {opt.type !== 'strategy_list' && (
@@ -832,7 +730,7 @@ export default function OptionForm({
                     </div>
                   ))}
                   {!isEnabled && (
-                    <div className="muted-sm">该建筑当前未启用，打开右上角开关即可配置产物生产策略。</div>
+                    <div className="muted-sm">该分组未启用，打开右上角开关即可配置策略。</div>
                   )}
                 </div>
               )}
@@ -868,7 +766,7 @@ export default function OptionForm({
           </button>
           {autoSaveStatus && (
             <span className="muted-sm" style={{ fontSize: 11 }}>
-              {autoSaveStatus === 'saving' ? '自动保存中…' : '已自动保存'}
+              {autoSaveStatus === 'error' ? '自动保存失败，请重试' : autoSaveStatus === 'saving' ? '自动保存中…' : '已自动保存'}
             </span>
           )}
           {onSaveDefault && (
@@ -879,6 +777,7 @@ export default function OptionForm({
         </div>
       </div>
 
+      {catalogBar && <CatalogBar key={catalogBar.project + '/' + catalogBar.flowId} {...catalogBar} />}
       {useTabs && (
         <div className="option-tabs">
           {groups.map(([gName]) => (

@@ -204,7 +204,7 @@ const HAS_LOCAL_AP_FIXTURES = fs.existsSync(path.resolve(process.cwd(), 'data/fl
 test('Azur Promilia suite: all flows (>=14), icon templates, and static CSV catalog validate cleanly', { skip: !HAS_LOCAL_AP_FIXTURES && 'Local data/ fixtures not present' }, async () => {
   const { createStorage } = require('../src/backend/storage');
   const { createProjectStore } = require('../src/backend/projects');
-  const { loadApCatalog, mergeCatalogIntoStrategy } = require('../src/shared/ap-catalog');
+  const { loadApCatalog, mergeCatalogIntoStrategy } = require('../adapters/catalog');
   const prodDataDir = path.resolve(process.cwd(), 'data');
   const projectStore = createProjectStore(prodDataDir);
   const storage = createStorage(prodDataDir, { projectStore });
@@ -473,7 +473,7 @@ test('Flow option_values persistence: PUT /api/flows/:id/option-values persists 
 test('AP Fix #1: one-shot multi-queue planning ignores post-MAX multiplied costs & honors maxProductStock', { skip: !HAS_LOCAL_AP_FIXTURES && 'Local data/ fixtures not present' }, async () => {
   const { createStorage } = require('../src/backend/storage');
   const { createProjectStore } = require('../src/backend/projects');
-  const { loadApCatalog } = require('../src/shared/ap-catalog');
+  const { loadApCatalog } = require('../adapters/catalog');
   const prodDataDir = path.resolve(process.cwd(), 'data');
   const storage = createStorage(prodDataDir, { projectStore: createProjectStore(prodDataDir) });
   const flow = await storage.loadFlow('flow_db294af1dd');
@@ -753,7 +753,7 @@ test('AP Fix #2: farm seeding OCR empty-slot fallback & reverse-priority (派派
 test('AP Fix #3: ensureBuildingMgmt recovers from ESC menu & Layer 4 4-per-row geometric fallback enters occluded NO.15', { skip: !HAS_LOCAL_AP_FIXTURES && 'Local data/ fixtures not present' }, async () => {
   const { createStorage } = require('../src/backend/storage');
   const { createProjectStore } = require('../src/backend/projects');
-  const { loadApCatalog } = require('../src/shared/ap-catalog');
+  const { loadApCatalog } = require('../adapters/catalog');
   const prodDataDir = path.resolve(process.cwd(), 'data');
   const storage = createStorage(prodDataDir, { projectStore: createProjectStore(prodDataDir) });
   const flow = await storage.loadFlow('flow_db294af1dd');
@@ -1070,7 +1070,7 @@ test('AP Fix #2c: farm seeding strictly drags from card centers, probes right-en
 test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, and catalog neighbor fallback (盐)', { skip: !HAS_LOCAL_AP_FIXTURES && 'Local data/ fixtures not present' }, async () => {
   const { createStorage } = require('../src/backend/storage');
   const { createProjectStore } = require('../src/backend/projects');
-  const { loadApCatalog } = require('../src/shared/ap-catalog');
+  const { loadApCatalog } = require('../adapters/catalog');
   const prodDataDir = path.resolve(process.cwd(), 'data');
   const storage = createStorage(prodDataDir, { projectStore: createProjectStore(prodDataDir) });
   const cat = loadApCatalog(prodDataDir);
@@ -1296,7 +1296,7 @@ test('AP Fix #4: per-column scale=2 OCR, 2-line join, fuzzy match, auto-rewind, 
 test('AP Fix #5: material fullwidth-dot + MAX preview cross-check, anti-double-click 开始生产, and catalog sync pruning', { skip: !HAS_LOCAL_AP_FIXTURES && 'Local data/ fixtures not present' }, async () => {
   const { createStorage } = require('../src/backend/storage');
   const { createProjectStore } = require('../src/backend/projects');
-  const { loadApCatalog, mergeCatalogIntoStrategy } = require('../src/shared/ap-catalog');
+  const { loadApCatalog, mergeCatalogIntoStrategy } = require('../adapters/catalog');
   const prodDataDir = path.resolve(process.cwd(), 'data');
   const storage = createStorage(prodDataDir, { projectStore: createProjectStore(prodDataDir) });
   const cat = loadApCatalog(prodDataDir);

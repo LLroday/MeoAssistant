@@ -1,10 +1,21 @@
 'use strict';
 
-const vm = require('node:vm');
-const { exec, spawn } = require('node:child_process');
-const { NodeError, StopRun } = require('./primitives');
+const { validateUserCode } = require('../shared/script-syntax');
+// A script runs in a disposable worker. Leave optional engines unloaded until
+// their first call. Keep constructors and native classes as direct imports.
+function lazyFunctions(load) {
+  return new Proxy(Object.create(null), {
+    get(_target, name) {
+      let fn;
+      return (...args) => (fn ||= load()[name])(...args);
+    },
+  });
+}
+
+const { exec, spawn } = lazyFunctions(() => require('node:child_process'));
+const { NodeError, StopRun, isStopError } = require('./primitives');
 const { num, integer, boolean, text } = require('../shared/util');
-const { buildScanChecks, evalWhen, scaleScanResults } = require('./scan-utils');
+const { buildScanChecks, evalWhen, scanFrame } = lazyFunctions(() => require('./scan-utils'));
 const {
   normalizeOcrProfile,
   extractNumber,
@@ -16,7 +27,7 @@ const {
   fuzzySubstringSimilarity,
   parseRegionRect,
   sliceLinesByRegions,
-} = require('./ocr');
+} = lazyFunctions(() => require('./ocr'));
 const {
   toPhysicalPoint,
   toLogicalPoint,
@@ -26,56 +37,56 @@ const {
   adaptScalesParam,
   toLogicalBoxResult,
 } = require('./coord-space');
-const { createMapTracker } = require('./map-tracker');
-const { findEmptyRegion } = require('./vision-utils');
-const { findIconVerified, findRingVerifiedBlob } = require('./vision-verify');
-const { readKeyHint } = require('./vision-key-hint');
-const { countSlots } = require('./slot-bar');
-const { panAndFind } = require('./ui-canvas');
-const { runStateMachine, clickUntilChanged, reachState } = require('./ui-state-machine');
-const { createGridBoard } = require('./ui-grid-board');
-const { scanPaginatedList } = require('./ui-paginated-list');
-const { selectNearestMapPin } = require('./ui-map-pin');
-const { inspectSelectableCards } = require('./ui-card-shelf');
-const { sweepGridShop } = require('./ui-grid-sweeper');
-const { selectDropdown } = require('./ui-dropdown');
-const { navigateTo } = require('./ui-navigator');
-const { evaluateGraphFrame } = require('./ui-graph-runtime');
-const { createTickFrame } = require('./ui-state-machine');
-const { beamSearch, anneal, optimizePolyomino, rankCandidates } = require('./solver');
-const { createCheckpoint } = require('./checkpoint');
-const { runPipeline, runUntilQuota } = require('./pipeline');
-const { runTargetFarm } = require('./target-farm');
-const { createActuator } = require('./locomotion');
-const { projectTarget, createSpatialDeduplicator } = require('./nav/spatial-targets');
-const { createCoverageLedger } = require('./nav/coverage-ledger');
-const { createRecoveryPlanner } = require('./nav/recovery-planner');
-const { createNoGoField, optimizeRouteWithAvoidZones } = require('./nav/route-planner');
+const { createMapTracker } = lazyFunctions(() => require('./map-tracker'));
+const { findEmptyRegion } = lazyFunctions(() => require('./vision-utils'));
+const { findIconVerified, findRingVerifiedBlob } = lazyFunctions(() => require('./vision-verify'));
+const { readKeyHint } = lazyFunctions(() => require('./vision-key-hint'));
+const { countSlots } = lazyFunctions(() => require('./slot-bar'));
+const { panAndFind } = lazyFunctions(() => require('./ui-canvas'));
+const { runStateMachine, clickUntilChanged, reachState } = lazyFunctions(() => require('./ui-state-machine'));
+const { createGridBoard } = lazyFunctions(() => require('./ui-grid-board'));
+const { scanPaginatedList } = lazyFunctions(() => require('./ui-paginated-list'));
+const { selectNearestMapPin } = lazyFunctions(() => require('./ui-map-pin'));
+const { inspectSelectableCards } = lazyFunctions(() => require('./ui-card-shelf'));
+const { sweepGridShop } = lazyFunctions(() => require('./ui-grid-sweeper'));
+const { selectDropdown } = lazyFunctions(() => require('./ui-dropdown'));
+const { navigateTo } = lazyFunctions(() => require('./ui-navigator'));
+const { evaluateGraphFrame } = lazyFunctions(() => require('./ui-graph-runtime'));
+const { createTickFrame } = lazyFunctions(() => require('./ui-state-machine'));
+const { beamSearch, anneal, optimizePolyomino, rankCandidates } = lazyFunctions(() => require('./solver'));
+const { createCheckpoint } = lazyFunctions(() => require('./checkpoint'));
+const { runPipeline, runUntilQuota } = lazyFunctions(() => require('./pipeline'));
+const { runTargetFarm } = lazyFunctions(() => require('./target-farm'));
+const { createActuator } = lazyFunctions(() => require('./locomotion'));
+const { projectTarget, createSpatialDeduplicator } = lazyFunctions(() => require('./nav/spatial-targets'));
+const { createCoverageLedger } = lazyFunctions(() => require('./nav/coverage-ledger'));
+const { createRecoveryPlanner } = lazyFunctions(() => require('./nav/recovery-planner'));
+const { createNoGoField, optimizeRouteWithAvoidZones } = lazyFunctions(() => require('./nav/route-planner'));
 const {
   buildTerrainGrid,
   planFlatCoverageRoute,
   evaluateRouteTerrain,
   planTerrainPath,
   pickCheapestAnchor,
-} = require('./nav/coverage-planner');
-const { createElevationSampler } = require('./nav/terrain-grid');
-const { teleportToCoord } = require('./nav/map-teleport');
-const { focusMapCoord } = require('./nav/map-focus');
-const { createTargetTracker } = require('./nav/visual-tracker');
-const { createOutlierFilter, extractMinimapHeading, scanOpenCorridor, followBeacon } = require('./nav/beacon-navigator');
-const { analyzeGuideGrid, analyzeOdometryShift, resetGuideOdometry, traceGuidePath } = require('./nav/guide-path-tracer');
-const { createPathSteerer } = require('./nav/path-steering');
-const { createHeadingEstimator } = require('./nav/heading-estimator');
-const { planMinimapPath, buildOccupancyRules, occupancyFromResults, planFromOccupancy, renderOccupancyAscii } = require('./nav/minimap-planner');
-const { ensureYawCalibration, loadYawProfile, saveYawProfile, probeYawProfile } = require('./nav/yaw-calibrator');
-const { createRealtimeController } = require('./realtime-controller');
-const { createSlotTracker } = require('./realtime-slot-tracker');
-const { runOnDemand } = require('./realtime-standby');
+} = lazyFunctions(() => require('./nav/coverage-planner'));
+const { createElevationSampler } = lazyFunctions(() => require('./nav/terrain-grid'));
+const { teleportToCoord } = lazyFunctions(() => require('./nav/map-teleport'));
+const { focusMapCoord } = lazyFunctions(() => require('./nav/map-focus'));
+const { createTargetTracker } = lazyFunctions(() => require('./nav/visual-tracker'));
+const { createOutlierFilter, extractMinimapHeading, scanOpenCorridor, followBeacon } = lazyFunctions(() => require('./nav/beacon-navigator'));
+const { analyzeGuideGrid, analyzeOdometryShift, resetGuideOdometry, traceGuidePath } = lazyFunctions(() => require('./nav/guide-path-tracer'));
+const { createPathSteerer } = lazyFunctions(() => require('./nav/path-steering'));
+const { createHeadingEstimator } = lazyFunctions(() => require('./nav/heading-estimator'));
+const { planMinimapPath, buildOccupancyRules, occupancyFromResults, planFromOccupancy, renderOccupancyAscii } = lazyFunctions(() => require('./nav/minimap-planner'));
+const { ensureYawCalibration, loadYawProfile, saveYawProfile, probeYawProfile } = lazyFunctions(() => require('./nav/yaw-calibrator'));
+const { createRealtimeController } = lazyFunctions(() => require('./realtime-controller'));
+const { createSlotTracker } = lazyFunctions(() => require('./realtime-slot-tracker'));
+const { runOnDemand } = lazyFunctions(() => require('./realtime-standby'));
 const { Box, createBox, computeAssetScaleForFrame } = require('./box');
-const { createDeviceBackend, probeAvailableBackends } = require('./device-backends');
+const { createDeviceBackend, probeAvailableBackends } = lazyFunctions(() => require('./device-backends'));
 const {
   dist2d, bearingDeg, angleDiffDeg, smoothRoutePoints, findLookaheadTarget, followRoute, calibrateTurnSensitivity,
-} = require('./route-follower');
+} = lazyFunctions(() => require('./route-follower'));
 
 const DEFAULT_SCRIPT_TEMPLATE = [
   '// MeoScript 代码块：可使用 async/await 与 meo.* SDK',
@@ -93,73 +104,29 @@ const DEFAULT_FLOW_SCRIPT_TEMPLATE = [
   'meo.log("脚本任务流执行完成", "success");',
 ].join('\n');
 
-function wrapSource(code, mode = 'async') {
-  const src = String(code || '');
-  if (mode === 'dsl') {
-    return `(function(b) { "use strict";\n${src}\n})`;
-  }
-  return `(async function(meo, inputs, props) { "use strict";\n${src}\n})`;
-}
-
-function validateUserCode(code, mode = 'async') {
-  try {
-    // eslint-disable-next-line no-new
-    new vm.Script(wrapSource(code, mode), { filename: 'meoscript.js' });
-    return { ok: true };
-  } catch (e) {
-    let line = null;
-    const m = /meoscript\.js:(\d+)/.exec(String(e.stack || ''));
-    if (m) line = Math.max(1, Number(m[1]) - 1);
-    return { ok: false, error: e.message || String(e), line };
-  }
-}
+const { createInputOwner } = require('./input-owner');
 
 function createMeoSdk(ctx, nodeId = null) {
-  const heldKeys = new Map(); // key -> timer
-  const heldMouseButtons = new Map(); // button -> timer
-  const useScancode = boolean(ctx.settings?.use_scancode, true);
+  const { press, release, cleanup } = ctx.scriptInputs || createInputOwner(ctx);
 
+  const requireHost = key => {
+    if (typeof ctx.host[key] !== 'function') throw new NodeError('当前宿主未提供 ' + key);
+  };
+  const feedbackError = e => {
+    if (isStopError(e)) throw e;
+    ctx.log?.(e.message, 'warn', nodeId);
+    return { ok: false, error: e.message };
+  };
   const guard = async () => {
     ctx.checkStop();
     await ctx.gate();
+    ctx.checkStop();
     if (typeof ctx.touchActivity === 'function') ctx.touchActivity('sdk');
   };
 
   const recordMetric = (category, startMs, phaseName = '') => {
     if (typeof ctx.recordScriptMetric === 'function') {
       ctx.recordScriptMetric(category, Math.max(0, Date.now() - startMs), phaseName);
-    }
-  };
-
-  const releaseKeyNow = async (k) => {
-    const t = heldKeys.get(k);
-    if (t) { clearTimeout(t); heldKeys.delete(k); }
-    if (!ctx.dryRun && (typeof ctx.dispatchKey === 'function' || typeof ctx.host.key === 'function')) {
-      try {
-        if (typeof ctx.dispatchKey === 'function') await ctx.dispatchKey(k, 'up', 0, 1);
-        else await ctx.host.key(k, 'up', 0, 1, useScancode);
-      } catch { /* ignore */ }
-    }
-  };
-
-  const releaseMouseNow = async (b) => {
-    const t = heldMouseButtons.get(b);
-    if (t) { clearTimeout(t); heldMouseButtons.delete(b); }
-    if (!ctx.dryRun && typeof ctx.dispatchMouseButton === 'function') {
-      try {
-        await ctx.dispatchMouseButton(b, 'up');
-      } catch { /* ignore */ }
-    }
-  };
-
-  const cleanup = async () => {
-    const keys = [...heldKeys.keys()];
-    for (const k of keys) {
-      await releaseKeyNow(k);
-    }
-    const btns = [...heldMouseButtons.keys()];
-    for (const b of btns) {
-      await releaseMouseNow(b);
     }
   };
 
@@ -231,21 +198,25 @@ function createMeoSdk(ctx, nodeId = null) {
       ctx.log(typeof msg === 'object' ? JSON.stringify(msg) : String(msg ?? ''), text(level, 'info'), nodeId);
     },
     beep: async () => {
-      if (ctx.dryRun || typeof ctx.host.beep !== 'function') return { ok: true };
-      return ctx.host.beep().catch(() => ({ ok: false }));
+      if (ctx.dryRun) return { ok: true, dryRun: true };
+      requireHost('beep');
+      return ctx.host.beep().catch(feedbackError);
     },
     setClipboard: async (str = '') => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.setClipboard !== 'function') return { ok: true };
+      if (ctx.dryRun) return { ok: true, dryRun: true };
+      requireHost('setClipboard');
       return ctx.host.setClipboard(String(str ?? ''));
     },
     getClipboard: async () => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.getClipboard !== 'function') return '';
+      if (ctx.dryRun) return '';
+      requireHost('getClipboard');
       return ctx.host.getClipboard();
     },
     hud: async (message = '', opts = {}) => {
-      if (ctx.dryRun || typeof ctx.host.hudUpdate !== 'function') return { ok: true };
+      if (ctx.dryRun) return { ok: true, dryRun: true };
+      requireHost('hudUpdate');
       let hudText = '';
       let o = (typeof opts === 'object' && opts) ? opts : {};
       if (message && typeof message === 'object') {
@@ -261,11 +232,12 @@ function createMeoSdk(ctx, nodeId = null) {
         color: text(o.accent || o.color, '#22c55e'),
         ttlMs: integer(o.ttlMs, 6000),
         anchor: normAnchor,
-      }).catch(() => ({ ok: false }));
+      }).catch(feedbackError);
     },
     hudHide: async () => {
-      if (ctx.dryRun || typeof ctx.host.hudHide !== 'function') return { ok: true };
-      return ctx.host.hudHide().catch(() => ({ ok: false }));
+      if (ctx.dryRun) return { ok: true, dryRun: true };
+      requireHost('hudHide');
+      return ctx.host.hudHide().catch(feedbackError);
     },
     notify: async (titleOrMsg = '', bodyOrOpts = {}, levelArg = '') => {
       let title = '';
@@ -283,7 +255,7 @@ function createMeoSdk(ctx, nodeId = null) {
       const fullMsg = title ? `${title}：${msg}` : msg;
       const lvl = text(o.level, 'success');
       ctx.log(fullMsg, lvl, nodeId);
-      if (typeof ctx.host.notify === 'function') {
+      if (!ctx.dryRun && typeof ctx.host.notify === 'function') {
         ctx.host.notify({
           title: title || '通知',
           message: msg,
@@ -293,14 +265,14 @@ function createMeoSdk(ctx, nodeId = null) {
         });
       }
       if (o.beep && !ctx.dryRun && typeof ctx.host.beep === 'function') {
-        await ctx.host.beep().catch(() => {});
+        await ctx.host.beep().catch(feedbackError);
       }
       if (o.hud && !ctx.dryRun && typeof ctx.host.hudUpdate === 'function') {
         await ctx.host.hudUpdate(fullMsg, {
           color: text(o.color, '#f59e0b'),
           ttlMs: integer(o.ttlMs, 8000),
           anchor: text(o.anchor, 'top-center').replace(/_/g, '-'),
-        }).catch(() => {});
+        }).catch(feedbackError);
       }
       return { ok: true };
     },
@@ -310,7 +282,7 @@ function createMeoSdk(ctx, nodeId = null) {
       ctx.log(`⏸ ${msg}`, 'warn', nodeId);
       if (ctx.dryRun) return { ok: true, dryRun: true };
       if (typeof ctx.host.hudUpdate === 'function') {
-        await ctx.host.hudUpdate(`⏸ ${msg}`, { color: '#f59e0b', ttlMs: 0, anchor: 'top-center' }).catch(() => {});
+        await ctx.host.hudUpdate(`⏸ ${msg}`, { color: '#f59e0b', ttlMs: 0, anchor: 'top-center' }).catch(feedbackError);
       }
       if (typeof ctx.host.pauseSelf === 'function') {
         ctx.host.pauseSelf(msg);
@@ -465,42 +437,32 @@ function createMeoSdk(ctx, nodeId = null) {
       );
     },
     mouseButton: async (button = 'left', mode = 'tap', opts = {}) => {
-      await guard();
       const b = text(button, 'left').trim().toLowerCase() || 'left';
       const m = text(mode, 'tap').trim().toLowerCase() || 'tap';
       const o = (opts && typeof opts === 'object') ? opts : {};
-      if (m === 'down') heldMouseButtons.set(b, null);
-      if (m === 'up') { await releaseMouseNow(b); return { ok: true, button: b, mode: 'up' }; }
-      if (ctx.dryRun) return { ok: true, dryRun: true, button: b, mode: m };
-      if (typeof ctx.dispatchMouseButton === 'function') {
-        return ctx.dispatchMouseButton(b, m, {
-          hold: o.holdMs !== undefined ? num(o.holdMs, 35) / 1000 : num(o.hold, 0.035),
-          x: o.x,
-          y: o.y,
-        });
+      if (m === 'up') {
+        await release('mouse', b, { inputMode: o.inputMode });
+        return { ok: true, button: b, mode: 'up' };
       }
-      return { ok: false };
+      await guard();
+      if (ctx.dryRun) return { ok: true, dryRun: true, button: b, mode: m };
+      const args = {
+        hold: o.holdMs !== undefined ? num(o.holdMs, 35) / 1000 : num(o.hold, 0.035),
+        x: o.x, y: o.y, inputMode: o.inputMode,
+      };
+      if (m === 'down') return press('mouse', b, args);
+      if (m !== 'tap' && m !== 'press') throw new NodeError('未知鼠标动作：' + m);
+      return ctx.dispatchMouseButton(b, 'tap', args);
     },
     holdMouse: async (button = 'left', holdMs = 300) => {
       await guard();
       const b = text(button, 'left').trim().toLowerCase() || 'left';
       const ms = Math.max(20, num(holdMs, 300));
-      if (ctx.dryRun) {
-        heldMouseButtons.set(b, null);
-        return { ok: true, dryRun: true };
-      }
-      if (heldMouseButtons.has(b)) {
-        const prev = heldMouseButtons.get(b);
-        if (prev) clearTimeout(prev);
-      } else if (typeof ctx.dispatchMouseButton === 'function') {
-        await ctx.dispatchMouseButton(b, 'down');
-      }
-      const timer = setTimeout(() => { void releaseMouseNow(b); }, ms);
-      heldMouseButtons.set(b, timer);
+      if (ctx.dryRun) return { ok: true, dryRun: true };
+      await press('mouse', b, {}, ms);
       return { ok: true, button: b, holdMs: ms };
     },
     key: async (key, modeOrOpts = 'press', holdMs = 40, opts = {}) => {
-      await guard();
       const k = text(key, '').trim();
       if (!k) return { ok: false };
       let m = 'press';
@@ -525,14 +487,14 @@ function createMeoSdk(ctx, nodeId = null) {
           afterSec = Math.max(0, num(opts.after, 0));
         }
       }
-      if (m === 'down') heldKeys.set(k, null);
       if (m === 'up') {
-        await releaseKeyNow(k);
+        await release('key', k, { inputMode });
         if (afterSec > 0 && !ctx.dryRun) await ctx.sleep(Math.min(60, afterSec));
         return { ok: true };
       }
+      await guard();
       if (ctx.dryRun) return { ok: true, dryRun: true };
-      const res = await ctx.dispatchKey(k, m, holdSec, times, inputMode);
+      const res = m === 'down' ? await press('key', k, { inputMode }) : await ctx.dispatchKey(k, m, holdSec, times, inputMode);
       if (afterSec > 0) await ctx.sleep(Math.min(60, afterSec));
       return res;
     },
@@ -541,18 +503,8 @@ function createMeoSdk(ctx, nodeId = null) {
       const k = text(key, '').trim();
       if (!k) return { ok: false };
       const ms = Math.max(20, num(holdMs, 200));
-      if (ctx.dryRun) {
-        heldKeys.set(k, null);
-        return { ok: true, dryRun: true };
-      }
-      if (heldKeys.has(k)) {
-        const prev = heldKeys.get(k);
-        if (prev) clearTimeout(prev);
-      } else {
-        await ctx.dispatchKey(k, 'down', 0, 1);
-      }
-      const timer = setTimeout(() => { void releaseKeyNow(k); }, ms);
-      heldKeys.set(k, timer);
+      if (ctx.dryRun) return { ok: true, dryRun: true };
+      await press('key', k, {}, ms);
       return { ok: true };
     },
     combo: async (combo, holdMs = 40) => {
@@ -584,46 +536,10 @@ function createMeoSdk(ctx, nodeId = null) {
     scan: async (checks = [], opts = {}) => {
       await guard();
       const t0 = Date.now();
-      if (typeof ctx.host.scan !== 'function') return { results: {}, capture_ms: 0, total_ms: 0, width: 0, height: 0 };
       const { nativeChecks, specList } = await buildScanChecks(ctx, checks);
-      let rawResults = {};
-      let meta = { capture_ms: 0, total_ms: 0, width: 0, height: 0, roi_width: 0, roi_height: 0 };
-      if (nativeChecks.length > 0) {
-        if (ctx.effectiveInputMode() === 'cdp' && typeof ctx.host.cdpScan === 'function') {
-          const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(ctx.window) : null;
-          const res = await ctx.host.cdpScan(ctx.cdpConfig(), { region: toPhysicalRegion(text(opts.region, ''), sc), checks: nativeChecks });
-          rawResults = scaleScanResults((res && res.results) ? res.results : {}, sc);
-          meta = {
-            capture_ms: Number(res?.capture_ms || 0),
-            total_ms: Number(res?.total_ms || 0),
-            width: Number(res?.width || 0),
-            height: Number(res?.height || 0),
-            roi_width: Number(res?.roi_width || res?.width || 0),
-            roi_height: Number(res?.roi_height || res?.height || 0),
-          };
-        } else {
-          const win = await ctx.resolveWindow();
-          const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(win) : null;
-          let mode = text(opts.mode || opts.captureMode, ctx.flow.settings?.capture_mode || ctx.settings.capture_mode || 'auto');
-          if (ctx.effectiveInputMode() === 'background_msg' && mode === 'auto') mode = 'background';
-          const res = await ctx.host.scan({
-            hwnd: win?.hwnd || 0,
-            mode,
-            ephemeral: opts.ephemeral !== false,
-            region: toPhysicalRegion(text(opts.region, ''), sc),
-            checks: nativeChecks,
-          });
-          rawResults = scaleScanResults((res && res.results) ? res.results : {}, sc);
-          meta = {
-            capture_ms: Number(res?.capture_ms || 0),
-            total_ms: Number(res?.total_ms || 0),
-            width: Number(sc?.active ? sc.refW : (res?.width || win?.client_width || 0)),
-            height: Number(sc?.active ? sc.refH : (res?.height || win?.client_height || 0)),
-            roi_width: Number(res?.roi_width || res?.width || 0),
-            roi_height: Number(res?.roi_height || res?.height || 0),
-          };
-        }
-      }
+      const { results: rawResults, ...meta } = await scanFrame(ctx, nativeChecks, {
+        ...opts, ephemeral: opts.ephemeral !== false,
+      });
       const scope = ctx.evalScope({ scan: rawResults });
       const results = {};
       for (const spec of specList) {
@@ -670,6 +586,7 @@ function createMeoSdk(ctx, nodeId = null) {
     },
     saveCapture: async (name = '', opts = {}) => {
       await guard();
+      if (ctx.dryRun) return { ok: true, dryRun: true, name: '', path: '', url: '' };
       const o = (typeof opts === 'object' && opts) ? opts : {};
       const cap = o.fullWindow ? await ctx.captureFull() : await ctx.capture(o.fresh !== false);
       if (!cap) return { ok: false, name: '', path: '', url: '' };
@@ -912,8 +829,8 @@ function createMeoSdk(ctx, nodeId = null) {
       const profile = text(o.profile || o.ocrProfile, '').trim().toLowerCase();
       const prompt = text(o.prompt || o.vlmPrompt, '').trim();
       const strictProfile = Boolean(o.strictProfile);
-      const baseExtra = (profile || prompt || strictProfile)
-        ? { ...(profile ? { profile } : {}), ...(prompt ? { prompt } : {}), ...(strictProfile ? { strictProfile: true } : {}) }
+      const baseExtra = (profile || prompt || strictProfile || o.singleLine)
+        ? { singleLine: Boolean(o.singleLine), ...(profile ? { profile } : {}), ...(prompt ? { prompt } : {}), ...(strictProfile ? { strictProfile: true } : {}) }
         : null;
       try {
         if (pp === 'auto' && profile !== 'vlm') {
@@ -1272,22 +1189,25 @@ function createMeoSdk(ctx, nodeId = null) {
     },
     regionDiff: async (capId1, capId2, region = '') => {
       await guard();
-      if (typeof ctx.host.regionDiff !== 'function') return { meanDiff: 0 };
+      if (ctx.dryRun && !ctx.host.regionDiff) return { dryRun: true, meanDiff: 0 };
+      requireHost('regionDiff');
       const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(ctx.captureCache || ctx.window) : null;
       return ctx.host.regionDiff(integer(capId1, 0), integer(capId2, 0), toPhysicalRegion(text(region, ''), sc));
     },
     getKeyStates: async (keys = []) => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.getKeyStates !== 'function') {
+      if (ctx.dryRun) {
         const states = {};
         for (const k of (Array.isArray(keys) ? keys : [])) states[String(k)] = false;
         return { ok: true, states };
       }
+      requireHost('getKeyStates');
       return ctx.host.getKeyStates(Array.isArray(keys) ? keys : []);
     },
     scheduleRun: async (opts = {}) => {
       await guard();
       const o = (opts && typeof opts === 'object') ? opts : {};
+      require('../shared/auto-task-contract').conflictSettings(o);
       const now = Date.now();
       const bufferSec = Math.max(0, num(o.bufferSeconds, 15));
       const minDelaySec = Math.max(5, num(o.minDelaySeconds, 30));
@@ -1307,12 +1227,15 @@ function createMeoSdk(ctx, nodeId = null) {
         runAt: Math.round(targetMs),
         minDelaySeconds: minDelaySec,
         replaceExisting: o.replaceExisting !== false,
+        conflict_policy: o.conflict_policy, wait_limit_sec: o.wait_limit_sec,
+        options: o.options, params: o.params,
         reason: text(o.reason, '生产队列完成自动复跑'),
       });
       return { ok: true, ...res };
     },
     cancelSchedule: (flowId = '') => {
-      if (typeof ctx.host.cancelSchedule !== 'function') return false;
+      if (ctx.dryRun) return false;
+      requireHost('cancelSchedule');
       return ctx.host.cancelSchedule(text(flowId, ''));
     },
     readDataFile: (relPath = '') => {
@@ -1348,6 +1271,7 @@ function createMeoSdk(ctx, nodeId = null) {
       status: (id) => (ctx.host.sidecar?.get ? ctx.host.sidecar.get(text(id, '')) : null),
       health: async (idOrSpec, overrides = null) => {
         await guard();
+        if (ctx.dryRun) return { ok: true, dryRun: true };
         if (!ctx.host.sidecar?.health) return { ok: false, error: 'Sidecar 管理器未启用' };
         return ctx.host.sidecar.health(idOrSpec, overrides);
       },
@@ -1371,10 +1295,7 @@ function createMeoSdk(ctx, nodeId = null) {
       },
       logs: (id, limit = 100) => (ctx.host.sidecar?.logs ? ctx.host.sidecar.logs(text(id, ''), integer(limit, 100)) : []),
     },
-    loadApCatalog: () => {
-      if (typeof ctx.host.loadApCatalog !== 'function') return { buildingsByType: {}, productsByType: {} };
-      return ctx.host.loadApCatalog();
-    },
+    ...require('../shared/catalog-extension').bindCatalogSdk(ctx),
     runProgram: async (command, opts = {}) => {
       await guard();
       const cmd = text(command, '').trim();
@@ -1416,7 +1337,7 @@ function createMeoSdk(ctx, nodeId = null) {
         res = await ctx.runSubflow(String(flowId || ''), optionOverrides, opts);
       } catch (err) {
         recordMetric('subflow', t0);
-        if (err instanceof StopRun || throwOnFail) throw err;
+        if (isStopError(err) || throwOnFail) throw err;
         return { ok: false, status: 'failed', error: String(err?.message || err), result: null, vars: ctx.vars };
       }
       recordMetric('subflow', t0);
@@ -1479,12 +1400,18 @@ function createMeoSdk(ctx, nodeId = null) {
     resizeWindow: async (w, h) => {
       await guard();
       if (ctx.dryRun) return { ok: true, dryRun: true };
+      const mode = ctx.effectiveInputMode?.() || 'foreground';
+      if (mode === 'cdp') throw new NodeError('CDP 页面不支持调整 Windows 客户区');
+      requireHost('resizeWindow');
       const win = await ctx.requireWindow();
       const targetW = integer(w, 1280);
       const targetH = integer(h, 720);
-      const res = await ctx.host.resizeWindow(win.hwnd, targetW, targetH, true);
-      const fresh = (typeof ctx.host.windowInfo === 'function' ? await ctx.host.windowInfo(win.hwnd) : null) || win;
-      ctx.setTargetWindow(fresh);
+      if (mode === 'foreground') await ctx.host.claimForeground?.();
+      ctx.checkStop();
+      const res = await ctx.host.resizeWindow(win.hwnd, targetW, targetH, true, mode === 'background_msg');
+      ctx.checkStop();
+      if (res?.ok !== true) throw new NodeError(res?.error || '窗口缩放未确认');
+      const fresh = await ctx.requireWindow();
       if (typeof ctx.setCoordReference === 'function') {
         ctx.setCoordReference(targetW, targetH, fresh.hwnd, 'resize');
       }
@@ -1586,7 +1513,7 @@ function createMeoSdk(ctx, nodeId = null) {
         }
         return { ok: true, status: resp.status, events: count, reason };
       } catch (e) {
-        if (e instanceof StopRun || e instanceof NodeError) throw e;
+        if (isStopError(e) || e instanceof NodeError) throw e;
         if (e && e.name === 'AbortError') return { ok: true, events: count, reason: 'timeout' };
         throw new NodeError(`SSE 连接失败: ${e.message || e}`);
       } finally {
@@ -1605,7 +1532,8 @@ function createMeoSdk(ctx, nodeId = null) {
     forwardProbe: async (opts = {}) => {
       await guard();
       const o = (opts && typeof opts === 'object') ? opts : {};
-      if (ctx.dryRun || typeof ctx.host.forwardProbe !== 'function') {
+      if (!ctx.dryRun) requireHost('forwardProbe');
+      if (ctx.dryRun) {
         return {
           ok: true,
           hasPrev: false,
@@ -1654,13 +1582,15 @@ function createMeoSdk(ctx, nodeId = null) {
     },
     forwardProbeReset: async (slot = '') => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.forwardProbeReset !== 'function') return { ok: true, cleared: slot || 'all' };
+      if (ctx.dryRun) return { ok: true, dryRun: true, cleared: slot || 'all' };
+      requireHost('forwardProbeReset');
       return ctx.host.forwardProbeReset(text(slot, ''));
     },
     estimateGroundHeight: async (opts = {}) => {
       await guard();
       const o = (opts && typeof opts === 'object') ? opts : {};
-      if (ctx.dryRun || typeof ctx.host.estimateGroundHeight !== 'function') {
+      if (!ctx.dryRun) requireHost('estimateGroundHeight');
+      if (ctx.dryRun) {
         return { ok: true, hasPrev: false, valid: false, reason: 'dry_run' };
       }
       const params = {
@@ -1684,7 +1614,8 @@ function createMeoSdk(ctx, nodeId = null) {
     verticalMotionProbe: async (opts = {}) => {
       await guard();
       const o = (opts && typeof opts === 'object') ? opts : {};
-      if (ctx.dryRun || typeof ctx.host.verticalMotionProbe !== 'function') {
+      if (!ctx.dryRun) requireHost('verticalMotionProbe');
+      if (ctx.dryRun) {
         return { ok: true, hasPrev: false, valid: false, isStill: false, direction: 'still' };
       }
       const params = {
@@ -1831,64 +1762,84 @@ function createMeoSdk(ctx, nodeId = null) {
     },
     flashSpikeReset: async (slot = '') => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.flashSpikeReset !== 'function') return { ok: true, slot: text(slot, '') };
+      if (ctx.dryRun) return { ok: true, dryRun: true, slot: text(slot, '') };
+      requireHost('flashSpikeReset');
       return ctx.host.flashSpikeReset(text(slot, ''));
     },
     roiDiffReset: async (slot = '') => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.roiDiffReset !== 'function') return { ok: true, slot: text(slot, '') };
+      if (ctx.dryRun) return { ok: true, dryRun: true, slot: text(slot, '') };
+      requireHost('roiDiffReset');
       return ctx.host.roiDiffReset(text(slot, ''));
     },
-    status: () => (typeof ctx.host.visionStatus === 'function' ? ctx.host.visionStatus() : Promise.resolve({ mode: 'builtin', effective_backend: 'builtin' })),
+    status: async () => {
+      await guard();
+      requireHost('visionStatus');
+      return ctx.host.visionStatus();
+    },
   };
   sdk.cursorState = async (opts = {}) => {
     await guard();
     const o = (opts && typeof opts === 'object') ? opts : {};
-    if (ctx.dryRun || typeof ctx.host.cursorState !== 'function') {
+    if (ctx.dryRun) {
       return { ok: true, showing: true, pointerLocked: false, cursorHash: '0x0', matched: true };
     }
-    return ctx.host.cursorState({ hwnd: Number(o.hwnd || ctx.window?.hwnd || 0), ...o });
+    if (ctx.effectiveInputMode?.() === 'cdp') {
+      if (!ctx.host.cdpCursorState) throw new NodeError('当前浏览器宿主没有页面光标信号');
+      return ctx.host.cdpCursorState(ctx.cdpConfig(), o);
+    }
+    if (typeof ctx.host.cursorState !== 'function') throw new NodeError('当前宿主未提供光标信号');
+    const win = o.hwnd || ctx.window?.hwnd ? ctx.window : await ctx.resolveWindow?.();
+    return ctx.host.cursorState({ ...o, hwnd: Number(o.hwnd || win?.hwnd || 0) });
   };
   sdk.audio = {
     start: async (opts = {}) => {
       await guard();
       const o = (opts && typeof opts === 'object') ? opts : {};
-      if (ctx.dryRun || typeof ctx.host.audioStart !== 'function') return { ok: true, dryRun: true, mode: 'dry_run' };
+      if (ctx.dryRun) return { ok: true, dryRun: true, mode: 'dry_run' };
+      requireHost('audioStart');
       return ctx.host.audioStart({ hwnd: Number(o.hwnd || ctx.window?.hwnd || 0), ...o });
     },
     stop: async (opts = {}) => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.audioStop !== 'function') return { ok: true, dryRun: true };
+      if (ctx.dryRun) return { ok: true, dryRun: true };
+      requireHost('audioStop');
       return ctx.host.audioStop(opts || {});
     },
     status: async () => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.audioStatus !== 'function') return { ok: true, running: false };
+      if (ctx.dryRun) return { ok: true, dryRun: true, running: false };
+      requireHost('audioStatus');
       return ctx.host.audioStatus();
     },
     reset: async (slot = '') => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.audioReset !== 'function') return { ok: true, slot: text(slot, '') };
+      if (ctx.dryRun) return { ok: true, dryRun: true, slot: text(slot, '') };
+      requireHost('audioReset');
       return ctx.host.audioReset(text(slot, ''));
     },
     registerTemplate: async (opts = {}) => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.audioRegisterTemplate !== 'function') return { ok: true, dryRun: true };
+      if (ctx.dryRun) return { ok: true, dryRun: true };
+      requireHost('audioRegisterTemplate');
       return ctx.host.audioRegisterTemplate(opts || {});
     },
     rmsSpike: async (opts = {}) => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.audioCheck !== 'function') return { ok: true, matched: false, rms: 0 };
+      if (ctx.dryRun) return { ok: true, dryRun: true, matched: false, rms: 0 };
+      requireHost('audioCheck');
       return ctx.host.audioCheck('audio_rms_spike', opts || {});
     },
     bandEnergy: async (opts = {}) => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.audioCheck !== 'function') return { ok: true, matched: false, bandEnergy: 0 };
+      if (ctx.dryRun) return { ok: true, dryRun: true, matched: false, bandEnergy: 0 };
+      requireHost('audioCheck');
       return ctx.host.audioCheck('audio_band_energy', opts || {});
     },
     templateMatch: async (opts = {}) => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.audioCheck !== 'function') return { ok: true, matched: false, score: 0 };
+      if (ctx.dryRun) return { ok: true, dryRun: true, matched: false, score: 0 };
+      requireHost('audioCheck');
       return ctx.host.audioCheck('audio_template_match', opts || {});
     },
   };
@@ -1972,6 +1923,7 @@ function createMeoSdk(ctx, nodeId = null) {
   Object.defineProperty(sdk, '_restoreCoordRef', {
     value: (snap) => {
       ctx.coordRef = snap ? { ...snap, ...(snap.inset ? { inset: { ...snap.inset } } : {}) } : null;
+      ctx.restoreCoord?.(ctx.coordRef);
     },
     enumerable: false,
     configurable: true,
@@ -2015,13 +1967,14 @@ function createMeoSdk(ctx, nodeId = null) {
   sdk.debug = {
     drawBoxes: async (boxes = [], opts = {}) => {
       await guard();
-      if (typeof ctx.host.drawOverlay !== 'function') return { ok: false };
+      if (ctx.dryRun) return { ok: true, dryRun: true };
+      requireHost('drawOverlay');
       const o = (opts && typeof opts === 'object') ? opts : {};
       const normBoxes = (Array.isArray(boxes) ? boxes : []).map((b) => (
         typeof b?.toOverlayBox === 'function' ? b.toOverlayBox(o.color) : b
       ));
       return ctx.host.drawOverlay({
-        hwnd: Number(o.hwnd || ctx.hwnd || 0),
+        hwnd: Number(o.hwnd || ctx.window?.hwnd || 0),
         boxes: normBoxes,
         points: Array.isArray(o.points) ? o.points : [],
         ttlMs: Math.max(200, integer(o.ttlMs, 2500)),
@@ -2029,13 +1982,22 @@ function createMeoSdk(ctx, nodeId = null) {
     },
     clearOverlay: async () => {
       await guard();
-      if (typeof ctx.host.clearOverlay !== 'function') return { ok: true };
+      if (ctx.dryRun) return { ok: true, dryRun: true };
+      requireHost('clearOverlay');
       return ctx.host.clearOverlay();
     },
   };
   sdk.device = {
-    createBackend: (kind, opts = {}) => createDeviceBackend(kind, opts),
-    probeBackends: (opts = {}) => probeAvailableBackends(opts),
+    createBackend: (kind, opts = {}) => {
+      ctx.checkStop?.();
+      if (ctx.dryRun) throw new NodeError('干跑与只读沙盒禁止直接创建设备后端');
+      return createDeviceBackend(kind, opts);
+    },
+    probeBackends: async (opts = {}) => {
+      await guard();
+      if (ctx.dryRun) throw new NodeError('干跑与只读沙盒禁止探测外部设备');
+      return probeAvailableBackends(opts);
+    },
   };
   sdk.window = {
     getGameViewport: async (opts = {}) => {
@@ -2044,7 +2006,7 @@ function createMeoSdk(ctx, nodeId = null) {
       const cap = await ctx.capture(o.fresh === true);
       const w = Number(cap?.width || 1920);
       const h = Number(cap?.height || 1080);
-      if (ctx.dryRun || !cap?.captureId || typeof ctx.host.detectGameViewport !== 'function') {
+      if (ctx.dryRun) {
         return {
           ok: true, width: w, height: h,
           topOffset: 0, bottomOffset: 0, leftOffset: 0, rightOffset: 0,
@@ -2053,6 +2015,8 @@ function createMeoSdk(ctx, nodeId = null) {
           isEmbeddedTitlebar: false,
         };
       }
+      requireHost('detectGameViewport');
+      if (!cap?.captureId) throw new NodeError('没有可用于检测客户区的截图');
       return ctx.host.detectGameViewport(cap.captureId);
     },
     engagePointerLock: async (opts = {}) => {
@@ -2082,13 +2046,21 @@ function createMeoSdk(ctx, nodeId = null) {
     },
     ensureUnblocked: async (pt = null, opts = {}) => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.ensureForegroundUnblocked !== 'function') return { ok: true, unblocked: true };
+      if (ctx.dryRun) return { ok: true, unblocked: false, dryRun: true };
+      requireHost('ensureForegroundUnblocked');
+      if (ctx.effectiveInputMode?.() === 'cdp') throw new NodeError('CDP 页面不支持系统窗口遮挡处理');
       const o = (opts && typeof opts === 'object') ? opts : {};
-      return ctx.host.ensureForegroundUnblocked(Number(o.hwnd || ctx.hwnd || 0), pt, o);
+      const win = await ctx.requireWindow();
+      if (!win?.hwnd || (o.hwnd != null && Number(o.hwnd) !== Number(win.hwnd))) throw new NodeError('遮挡处理的目标窗口与当前绑定不一致');
+      if (pt != null && (!Number.isFinite(pt.x) || !Number.isFinite(pt.y))) throw new NodeError('遮挡检测点需要有效的 x、y');
+      const point = pt == null ? null : toPhysicalPoint(pt.x, pt.y, ctx.getCoordScale?.(win));
+      ctx.checkStop();
+      return ctx.host.ensureForegroundUnblocked(win.hwnd, point, o);
     },
     setKeepAwake: async (enabled = true) => {
       await guard();
-      if (ctx.dryRun || typeof ctx.host.setKeepAwake !== 'function') return { ok: true };
+      if (ctx.dryRun) return { ok: true, dryRun: true };
+      requireHost('setKeepAwake');
       return ctx.host.setKeepAwake(Boolean(enabled));
     },
     setCoordReference: (refW, refH, opts = null) => (
@@ -2119,12 +2091,12 @@ function createMeoSdk(ctx, nodeId = null) {
     focusMapCoord: async (opts = {}) => {
       await guard();
       const o = (opts && typeof opts === 'object') ? opts : {};
-      return focusMapCoord(sdk, { dryRun: Boolean(ctx.dryRun), ...o });
+      return focusMapCoord(sdk, { ...o, dryRun: Boolean(ctx.dryRun || o.dryRun) });
     },
     teleportToCoord: async (opts = {}) => {
       await guard();
       const o = (opts && typeof opts === 'object') ? opts : {};
-      return teleportToCoord(sdk, { dryRun: Boolean(ctx.dryRun), ...o });
+      return teleportToCoord(sdk, { ...o, dryRun: Boolean(ctx.dryRun || o.dryRun) });
     },
     createActuator: (spec = {}) => createActuator(sdk, spec),
     followRoute: (points, opts = {}) => {
@@ -2166,27 +2138,14 @@ function createMeoSdk(ctx, nodeId = null) {
   return { sdk, cleanup };
 }
 
-async function runScriptBody(ctx, code, { inputs = {}, props = {}, nodeId = null, allowedPorts = null } = {}) {
+async function runScriptBody(ctx, code, { inputs = {}, props = {}, nodeId = null, allowedPorts = null, timeoutMs } = {}) {
   const check = validateUserCode(code, 'async');
   if (!check.ok) {
     throw new NodeError(`脚本语法错误${check.line ? ` (第 ${check.line} 行)` : ''}：${check.error}`);
   }
-  const { sdk, cleanup } = createMeoSdk(ctx, nodeId);
-  const vmConsole = {
-    log: (...a) => sdk.log(a.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(' '), 'info'),
-    warn: (...a) => sdk.log(a.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(' '), 'warn'),
-    error: (...a) => sdk.log(a.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(' '), 'error'),
-  };
-  const sandbox = vm.createContext({
-    Math, JSON, Number, String, Boolean, Array, Object, RegExp, Date, Map, Set, Promise,
-    parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
-    console: vmConsole,
-  });
-
   try {
-    const script = new vm.Script(wrapSource(code, 'async'), { filename: 'meoscript.js' });
-    const fn = script.runInContext(sandbox, { timeout: 3000 });
-    const ret = await fn(sdk, { ...(inputs || {}) }, { ...(props || {}) });
+    const { runScriptWorker } = require('./script-host');
+    const ret = await runScriptWorker(ctx, code, { inputs, props, nodeId, timeoutMs });
 
     let port = 'then';
     let outputs = { result: null, data: null };
@@ -2206,10 +2165,8 @@ async function runScriptBody(ctx, code, { inputs = {}, props = {}, nodeId = null
     }
     return { port, outputs };
   } catch (e) {
-    if (e instanceof StopRun || e instanceof NodeError) throw e;
+    if (isStopError(e) || e instanceof NodeError) throw e;
     throw new NodeError(`脚本执行出错：${e.message || String(e)}`);
-  } finally {
-    await cleanup();
   }
 }
 

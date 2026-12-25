@@ -54,7 +54,7 @@ const DEFAULT_PROP_HELP = {
   double: '开启后执行双击',
   jitterPx: '点击随机偏移半径(px)：-1=跟随流程拟人策略，0=精准像素不偏移，>0=自定义半径',
   focus: '动作前是否先激活目标窗口（本机前台穿透与子会话通常保持默认即可）',
-  inputMode: '单节点覆写输入通道：留空跟随流程（推荐 foreground）',
+  inputMode: '留空跟随流程。目标失效或通道不支持时停止派发。释放随按下时的通道和窗口。',
   key: '英文小写键名，如 space / enter / esc / tab / f1 / w / 1 / up',
   combo: '加号分隔组合快捷键，如 ctrl+a / alt+tab',
   text: '待输入文本，支持 {变量名} / {opt.key} / {param.key} 模板插值',
@@ -62,7 +62,7 @@ const DEFAULT_PROP_HELP = {
   amount: '滚轮格数（正数向上，负数向下）或变量累加增量',
   maxIterations: '循环最大次数上限（0 表示无限循环，建议设合理上限防死循环）',
   maxAttempts: '失败重试最大次数上限',
-  hz: '反应器扫描频率（帧/秒，常规 15 ~ 30Hz）',
+  hz: '反应器扫描频率（帧/秒，常规 15 ~ 30Hz）。cursor_state 查询来源桌面，CDP 仅支持 expectPointerLocked，导航后请重新采样。音频传感器先启动采集，声纹用 meo.audio.registerTemplate 注册，键名与 slot 不超过 128 字符。',
   maxDuration: '反应器最长运行秒数（0 表示不限，建议设置保护上限）',
   rules: 'JSON 数组格式的判定规则列表（支持 pixels / color_ratio / template / text）',
   flowId: '要调用的目标子流程 ID',
@@ -80,7 +80,7 @@ const DEFAULT_PROP_HELP = {
   status: '任务结束状态：success / failed / stopped',
   prompt: '给 AI 模型的清晰中文判定或提问指令',
   attachScreenshot: '开启后自动附带当前窗口截图给多模态视觉模型查看',
-  code: '异步 JS 代码体，可使用 meo.* SDK（支持 search_sdk 查询精确接口）',
+  code: '异步 JS 代码体，按完整名称 search_sdk（区分 meo.Box 与 meo.box）。脚本在独立线程执行，超时终止，退出时释放所持按键和鼠标。干跑禁止直连设备，setInputMode 仅接受 foreground、background_msg、cdp 或空字符串。',
   x: '目标窗口客户区参考 X 坐标（像素，自动按参考分辨率等比缩放）',
   y: '目标窗口客户区参考 Y 坐标（像素，自动按参考分辨率等比缩放）',
   value: '常量值或初始值（支持 =opt.key / =param.key 表达式）',
@@ -163,6 +163,15 @@ const DEFAULT_PROP_HELP = {
 for (const meta of Object.values(NODE_TYPES)) {
   if (!Array.isArray(meta.props)) continue;
   for (const p of meta.props) {
+      if (meta.type === 'vision.ui_control') p.help = (p.help || '') + '。本机窗口先用 inspect_ui_controls 唯一定位，未命中或歧义不得使用坐标。';
+      if (meta.type === 'system.schedule_run') p.help = (p.help || '') + '。在调度中心预览未来 24 小时冲突。wait 只在受理前限时等候。';
+      if (meta.type === 'vision.multi_check' && p.id === 'checks') p.help = (p.help || '') + '。compare_flow_offline 可用正负样本对照历史版本的静态分支。';
+    if (meta.type === 'control.reactor' && p.id === 'rules') p.help = (p.help || '') + '。可从示教片段提取候选规则。先检查正负样本与动作回执，触发次数不代表目标已完成。';
+    if (meta.type === 'data.emit_artifact' || meta.type === 'control.set_var') p.help = (p.help || '') + '。可在流程属性的成果验收中引用变量或产出类型，结果见运行报告。';
+    if (['vision.multi_check', 'control.reactor'].includes(meta.type) && ['checks', 'rules'].includes(p.id)) {
+      p.help = (p.help || '') + '。规则 id 需唯一，kind、模板和实际结果必须完整。roi_diff 按运行、目标、区域和步长隔离。请先用 test_vision_offline 评估静态规则。';
+    }
+    if (p.id === 'ocrProfile') p.help = (p.help || '') + '。用 get_ocr_status 确认检测模型与识别模型均可用。';
     if (!p.help && DEFAULT_PROP_HELP[p.id]) {
       p.help = DEFAULT_PROP_HELP[p.id];
     }

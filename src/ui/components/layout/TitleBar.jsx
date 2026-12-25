@@ -9,6 +9,7 @@ import { Select } from '../common/Select.jsx';
 import brandIcon from '../../assets/meo-assistant.png';
 
 export default function TitleBar({
+  engineVersion,
   projects,
   selectedProjectId,
   onSelectProject,
@@ -83,7 +84,7 @@ export default function TitleBar({
           <img src={brandIcon} alt="妙妙助手" className="brand-mark-img" />
           <div className="brand-text">
             <span className="brand-name">妙妙助手</span>
-            <span className="brand-ver">v2</span>
+            {engineVersion && <span className="brand-ver">v{engineVersion}</span>}
           </div>
         </div>
 
@@ -252,8 +253,8 @@ export default function TitleBar({
             <span className="tb-btn-label">外置协作</span>
           </button>
 
-          <button className="icon-btn" onClick={onOpenGuide} title="引擎能力手册、meo.* SDK 词典与经典配方库">
-            <BookOpen size={15} />
+          <button className="btn small ghost tb-tool-btn" onClick={onOpenGuide} title="快速上手、功能指南、Agent 实战与引擎手册">
+            <BookOpen size={15} /> 帮助
           </button>
 
           <button className="icon-btn" onClick={onToggleTheme} title={theme === 'dark' ? '切换浅色主题' : '切换暗色主题'}>

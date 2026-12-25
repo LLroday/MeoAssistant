@@ -78,6 +78,7 @@ test('GAP-50 RealtimeController: rule efficacy verification & maturity audit fla
         width: 1920,
         height: 1080,
         results: {
+          __meo_fg_guard: { matched: true, isForeground: true },
           skill_ready: { matched: skillReady, fillRatio: skillReady ? 1 : 0 },
           fake_cue: { matched: true, ratio: 0.2 },
         },

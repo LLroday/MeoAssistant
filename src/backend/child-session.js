@@ -396,15 +396,18 @@ function createChildSessionAgentServer({
   handlers = null,
 } = {}) {
   const heldKeys = new Set();
+  const heldButtons = new Set();
   let lastActivityAt = Date.now();
   let watchdogTimer = null;
   let server = null;
 
-  const trackKeyState = (params = {}) => {
-    const k = String(params?.key || '').trim();
+  const trackInput = (method, params = {}) => {
+    const mouse = method === 'mouseButton' || method === 'mouse_button';
+    const held = mouse ? heldButtons : heldKeys;
+    const k = String(mouse ? (params.button || 'left') : (params.key || '')).trim();
     const act = String(params?.action || params?.mode || 'press').toLowerCase();
-    if (k && act === 'down') heldKeys.add(k);
-    if (k && act === 'up') heldKeys.delete(k);
+    if (k && act === 'down') held.add(k);
+    if (k && act === 'up') held.delete(k);
   };
 
   const defaultOps = {
@@ -423,6 +426,7 @@ function createChildSessionAgentServer({
         encode: true,
         format: 'png',
       }, 20000);
+      if (res?.captureId) await winhelper.call('release_capture', { captureId: res.captureId }, 3000);
       return {
         ok: true,
         image: res?.png || '',
@@ -438,6 +442,7 @@ function createChildSessionAgentServer({
         encode: true,
         format: 'png',
       }, 20000);
+      if (res?.captureId) await winhelper.call('release_capture', { captureId: res.captureId }, 3000);
       return {
         ok: true,
         image: res?.png || '',
@@ -468,7 +473,6 @@ function createChildSessionAgentServer({
     bgCombo: async (params) => winhelper.call('bg_combo', params || {}, 5000),
     bgText: async (params) => winhelper.call('bg_text', params || {}, 8000),
     key: async (params) => {
-      trackKeyState(params);
       const payload = { ...(params || {}) };
       if (!payload.mode && payload.action) payload.mode = payload.action;
       return winhelper.call('key', payload, 5000);
@@ -559,15 +563,18 @@ function createChildSessionAgentServer({
     winhelperCall: async (params) => {
       const cmd = String(params?.cmd || '').trim();
       if (!cmd) throw new Error('winhelperCall 缺少 cmd');
-      if (cmd === 'key') trackKeyState(params?.params || {});
-      return winhelper.call(cmd, params?.params || {}, Number(params?.timeoutMs || 15000));
+      const result = await winhelper.call(cmd, params?.params || {}, Number(params?.timeoutMs || 15000));
+      if ((cmd === 'key' || cmd === 'mouse_button') && result?.ok !== false) trackInput(cmd, params.params);
+      return result;
     },
     releaseAll: async () => {
       const released = [...heldKeys];
-      heldKeys.clear();
-      for (const k of released) {
-        await winhelper.call('key', { key: k, mode: 'up', action: 'up' }, 2000).catch(() => {});
-      }
+      const results = await Promise.allSettled([
+        ...released.map(key => ops.key({ key, mode: 'up', action: 'up' })),
+        ...Array.from(heldButtons, button => ops.mouseButton({ button, mode: 'up' })),
+      ]);
+      const failure = results.find(r => r.status === 'rejected' || r.value?.ok === false);
+      if (failure) throw failure.reason || new Error('子会话输入释放失败');
       return { ok: true, released };
     },
   };
@@ -575,9 +582,10 @@ function createChildSessionAgentServer({
   const ops = handlers ? { ...defaultOps, ...handlers } : defaultOps;
 
   async function releaseHeldKeys() {
-    if (!heldKeys.size) return [];
-    const res = await ops.releaseAll?.();
+    const res = await ops.releaseAll();
+    if (res?.ok === false) throw new Error(res.error || '子会话输入释放失败');
     heldKeys.clear();
+    heldButtons.clear();
     return res?.released || [];
   }
 
@@ -627,9 +635,9 @@ function createChildSessionAgentServer({
             } else if (method === 'releaseAll') {
               const released = await releaseHeldKeys();
               result = { ok: true, released };
-            } else if (method === 'key') {
-              trackKeyState(params);
-              result = await ops.key(params);
+            } else if (method === 'key' || method === 'mouseButton') {
+              result = await ops[method](params);
+              if (result?.ok !== false) trackInput(method, params);
             } else if (typeof ops[method] === 'function') {
               result = await ops[method](params);
             } else {
@@ -651,7 +659,7 @@ function createChildSessionAgentServer({
       server.listen(port, host, () => {
         const addr = server.address();
         watchdogTimer = setInterval(() => {
-          if (heldKeys.size > 0 && (Date.now() - lastActivityAt) >= watchdogTimeoutMs) {
+          if ((heldKeys.size || heldButtons.size) && (Date.now() - lastActivityAt) >= watchdogTimeoutMs) {
             releaseHeldKeys().catch(() => {});
           }
         }, Math.max(200, Math.min(1000, Math.floor(watchdogTimeoutMs / 3))));
@@ -1595,6 +1603,9 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
           };
         return rpc('findWindow', q, 8000);
       },
+      cursorState: params => rpc('winhelperCall', { cmd: 'cursor_state', params, timeoutMs: 4000 }, 5000),
+      scan: params => rpc('winhelperCall', { cmd: 'scan', params: { ...params, ephemeral: true }, timeoutMs: 20000 }, 22000),
+      resetScan: params => rpc('winhelperCall', { cmd: 'roi_diff_reset', params, timeoutMs: 4000 }, 5000),
       windowInfo: (hwnd) => rpc('windowInfo', { hwnd: Number(hwnd || 0) }, 5000),
       focusWindow: async (hwnd) => {
         const r = await rpc('focusWindow', { hwnd: Number(hwnd || 0) }, 5000);
@@ -1649,7 +1660,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       drag: (x1, y1, x2, y2, duration, button, opts = {}) => rpc('drag', {
         x1, y1, x2, y2, duration, button, ...(opts || {}),
       }, 10000),
-      scroll: (amount, horizontal = false) => rpc('scroll', { amount, horizontal }, 5000),
+      scroll: (amount, horizontal = false, hwnd = 0) => rpc('scroll', { amount, horizontal, hwnd }, 5000),
       bgClick: (hwnd, x, y, button, double, hold, opts = {}) => rpc('bgClick', {
         hwnd, x, y, button, double, hold, activate: true, ...(opts || {}),
       }, 8000),
@@ -1661,16 +1672,16 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       bgKey: (hwnd, key, mode, hold, times) => rpc('bgKey', { hwnd, key, mode, hold, times }, 5000),
       bgCombo: (hwnd, combo, hold) => rpc('bgCombo', { hwnd, combo, hold }, 5000),
       bgText: (hwnd, text, interval) => rpc('bgText', { hwnd, text, interval }, 8000),
-      key: (key, actionOrMode = 'press', hold = 0.05, times = 1, useScancode = true) => rpc('key', {
-        key,
+      key: (key, actionOrMode = 'press', hold = 0.05, times = 1, useScancode = true, hwnd = 0) => rpc('key', {
+        key, hwnd,
         action: actionOrMode,
         mode: actionOrMode,
         hold,
         times,
         useScancode,
       }, 5000),
-      combo: (combo, hold = 0.06, useScancode = true) => rpc('combo', { combo, hold, useScancode }, 5000),
-      typeText: (text, interval = 0.01, useScancode = true) => rpc('typeText', { text, interval, useScancode }, 8000),
+      combo: (combo, hold = 0.06, useScancode = true, hwnd = 0) => rpc('combo', { combo, hold, useScancode, hwnd }, 5000),
+      typeText: (text, interval = 0.01, useScancode = true, hwnd = 0) => rpc('typeText', { text, interval, useScancode, hwnd }, 8000),
       getKeyStates: (keys) => rpc('getKeyStates', { keys: Array.isArray(keys) ? keys : [] }, 3000),
       ensureForegroundUnblocked: (params = {}) => rpc('ensureForegroundUnblocked', params, 5000),
       setClipboard: (text) => rpc('setClipboard', { text }, 4000),

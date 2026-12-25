@@ -15,6 +15,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { nowIso, newId } = require('../shared/util');
+const { assertCheckResults } = require('../shared/scan-contract');
+const { buildScanChecks } = require('../engine/scan-utils');
+const { randomUUID } = require('node:crypto');
+const { createDemoLabels, classifyFrame } = require('./demo-labels');
+const { PRACTICE_ID, practiceDemo, practicePng, practiceAnalysis } = require('./demo-practice');
 
 const DEFAULT_TRACK_KEYS = [
   'mouse_left', 'mouse_right', 'shift', 'space',
@@ -23,8 +28,8 @@ const DEFAULT_TRACK_KEYS = [
 ];
 
 function safeDemoId(raw) {
-  const s = String(raw || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
-  if (!s || s.includes('..')) return '';
+  const s = String(raw || '').trim();
+  if (!/^[a-zA-Z0-9_-]+$/.test(s)) return '';
   return s;
 }
 
@@ -48,6 +53,9 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
   fs.mkdirSync(demosRoot, { recursive: true });
 
   let active = null;
+  let starting = null;
+  let stopping = null;
+  let lastError = '';
 
   function demoDirOf(demoId) {
     const clean = safeDemoId(demoId);
@@ -61,6 +69,9 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     if (!active) {
       return {
         recording: false,
+        error: lastError,
+        starting: Boolean(starting),
+        stopping: Boolean(stopping),
         demo_id: '',
         name: '',
         project: '',
@@ -87,6 +98,8 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
       audio_enabled: active.audioEnabled,
       audio_mode: active.audioMode,
       audio_sample_rate: active.audioSampleRate,
+      warning: active.warning,
+      dropped_frames: active.dropped,
     };
   }
 
@@ -97,7 +110,13 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
   }
 
   async function start(opts = {}) {
-    if (active) throw new Error(`已有进行中的示教录帧会话（${active.id}），请先停止`);
+    if (active || starting || stopping) throw new Error('示教录帧正在启动、录制或保存，请先完成本次录制');
+    lastError = '';
+    starting = begin(opts);
+    try { return await starting; } finally { starting = null; }
+  }
+
+  async function begin(opts) {
     if (!winhelper) throw new Error('winhelper 未初始化');
 
     const title = String(opts.window_title || opts.windowTitle || '').trim();
@@ -108,10 +127,10 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
       const listRes = await winhelper.call('list_windows', {}, 8000);
       const wins = Array.isArray(listRes) ? listRes : (Array.isArray(listRes?.windows) ? listRes.windows : []);
       const notSelf = (w) => w && w.hwnd && w.title && !/妙妙助手|Meo Assistant/i.test(String(w.title));
-      win = wins.find((w) => notSelf(w) && w.foreground) || wins.find(notSelf) || wins[0] || null;
+      win = wins.find((w) => notSelf(w) && w.foreground === true) || null;
     }
     if (!win || !win.hwnd) {
-      throw new Error(`未找到目标窗口「${title || '(前台窗口)'}」`);
+      throw new Error(title ? `未找到目标窗口「${title}」` : '未找到前台目标，请选择录制窗口，或在目标窗口置前时按录制热键');
     }
 
     const id = newId('demo_');
@@ -123,6 +142,10 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     const postMs = Math.max(50, Math.min(2000, Number(opts.post_ms ?? opts.postMs ?? 300)));
     const captureMode = String(opts.capture_mode || opts.captureMode || 'fast_screen').trim().toLowerCase();
     const quality = Math.max(55, Math.min(98, Math.round(Number(opts.quality ?? 88))));
+    if (![fps, maxDurationSec, preMs, postMs, quality].every(Number.isFinite)) throw new Error('示教帧率、时长与画质必须为有效数值');
+    if (!['fast_screen', 'fast', 'dxgi', 'screen', 'auto', 'background', 'printwindow', 'bitblt'].includes(captureMode)) {
+      throw new Error('未知的示教 capture_mode ' + captureMode);
+    }
     const recordAudio = opts.record_audio !== false && opts.recordAudio !== false;
     const audioModeReq = String(opts.audio_mode || opts.audioMode || 'auto').trim().toLowerCase();
     const trackKeys = Array.isArray(opts.track_keys) && opts.track_keys.length
@@ -149,8 +172,8 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
       }
     }
 
-    const cw = Number(win.client_width || win.width || 1920);
-    const ch = Number(win.client_height || win.height || 1080);
+    const cw = Number(win.client_width || 0);
+    const ch = Number(win.client_height || 0);
 
     active = {
       id,
@@ -169,6 +192,8 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
       audioEnabled,
       audioMode,
       audioSampleRate,
+      warning: recordAudio && !audioEnabled ? '音轨启动失败，本次仅录制画面和按键' : '',
+      dropped: 0,
       trackKeys,
       dir,
       framesDir,
@@ -191,17 +216,28 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     // High-frequency key/mouse transition listener (25Hz)
     active.keyTimer = setInterval(async () => {
       const s = active;
-      if (!s || s.stopping || s.pollingKeys) return;
+      if (s?.id !== id || s.stopping || s.pollingKeys) return;
       s.pollingKeys = true;
       try {
         const res = await winhelper.call('get_key_states', { keys: s.trackKeys }, 1500);
+        if (s.closed) return;
         const st = res?.states || {};
         const now = Date.now();
         const tMs = now - s.startedAtMs;
+        // Read coordinates in the same client coordinate space as capture_client.
+        // A missing or locked cursor is never guessed from a later frame.
+        const down = s.trackKeys.some(k => st[k] && !s.prevStates[k]);
+        const cursor = down ? await winhelper.call('cursor_state', { hwnd: s.hwnd }, 1500).catch(() => null) : null;
+        if (s.closed) return;
         for (const k of s.trackKeys) {
           const isDown = Boolean(st[k]);
           const wasDown = Boolean(s.prevStates[k]);
           if (isDown && !wasDown) {
+            if (cursor?.isForeground !== true) {
+              s.warning = '目标不在前台或光标状态不可用，已忽略该次操作';
+              s.prevStates[k] = true;
+              continue;
+            }
             const ev = {
               idx: s.events.length,
               key: k,
@@ -209,6 +245,10 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
               hold_ms: 0,
               _downAt: now,
             };
+            if (k.startsWith('mouse_') && cursor.insideClient && cursor.showing && !cursor.pointerLocked
+                && Number.isInteger(cursor.x) && Number.isInteger(cursor.y)) {
+              ev.point = { x: cursor.x, y: cursor.y };
+            }
             s.events.push(ev);
             s.keyDownSince.set(k, ev);
           } else if (!isDown && wasDown) {
@@ -220,7 +260,7 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
           }
           s.prevStates[k] = isDown;
         }
-      } catch { /* ignore transient poll errors */ } finally {
+      } catch (e) { s.warning = '按键采样不完整 ' + e.message; } finally {
         if (s) s.pollingKeys = false;
       }
     }, 40);
@@ -230,7 +270,7 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     const frameIntervalMs = Math.max(33, Math.round(1000 / fps));
     active.frameTimer = setInterval(async () => {
       const s = active;
-      if (!s || s.stopping || s.pollingFrame) return;
+      if (s?.id !== id || s.stopping || s.pollingFrame) return;
       s.pollingFrame = true;
       let capId = 0;
       try {
@@ -238,6 +278,18 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
         const cap = await winhelper.call('capture_client', { hwnd: s.hwnd, mode: s.captureMode }, 4000);
         if (cap && cap.captureId) {
           capId = Number(cap.captureId);
+          if (s.closed) return;
+          // auto may fall back to screen capture when PrintWindow returns a blank image.
+          if (['fast_screen', 'fast', 'dxgi', 'screen', 'auto'].includes(s.captureMode) && cap.foreground !== true) {
+            throw new Error('无法确认目标在前台，已暂停画面采样，请将目标窗口置前');
+          }
+          if (!s.referenceWidth || !s.referenceHeight) {
+            s.referenceWidth = Number(cap.width);
+            s.referenceHeight = Number(cap.height);
+          }
+          if (cap.width !== s.referenceWidth || cap.height !== s.referenceHeight) {
+            throw new Error('客户区尺寸变化，已忽略不一致的画面');
+          }
           const enc = await winhelper.call('encode', {
             captureId: capId,
             format: 'jpeg',
@@ -245,16 +297,21 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
             quality: s.quality,
           }, 5000);
           const b64 = enc?.png || enc?.jpeg || enc?.image || '';
+          if (s.closed) return;
           if (b64) {
             const idx = s.frames.length;
             const fileName = `f_${String(idx).padStart(4, '0')}.jpg`;
             fs.writeFileSync(path.join(s.framesDir, fileName), Buffer.from(b64, 'base64'));
             s.frames.push({ idx, t_ms: tMs, file: `frames/${fileName}` });
-          }
-        }
-      } catch { /* non-fatal frame drop */ } finally {
+          } else throw new Error('未返回有效画面');
+        } else throw new Error('截图失败');
+      } catch (e) {
+        s.dropped++;
+        s.warning = e.message;
+      } finally {
         if (capId > 0) {
-          void winhelper.call('release_capture', { captureId: capId }, 2000).catch(() => {});
+          await winhelper.call('release_capture', { captureId: capId }, 2000)
+            .catch(e => { s.warning = '录制画面释放失败 ' + e.message; });
         }
         if (s) s.pollingFrame = false;
       }
@@ -263,7 +320,7 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
 
     active.hudTimer = setInterval(() => {
       const s = active;
-      if (!s || s.stopping) return;
+      if (s?.id !== id || s.stopping) return;
       const sec = Math.round((Date.now() - s.startedAtMs) / 1000);
       void winhelper.call('hud_update', {
         title: `🔴 示教录帧中 · ${s.name}`,
@@ -276,7 +333,7 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     active.hudTimer.unref?.();
 
     active.autoStopTimer = setTimeout(() => {
-      void stop().catch(() => {});
+      if (active?.id === id) void stop().catch(() => {});
     }, maxDurationSec * 1000);
     active.autoStopTimer.unref?.();
 
@@ -297,7 +354,20 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
   }
 
   async function stop() {
+    if (starting) await starting;
+    if (stopping) return stopping;
     if (!active) return { ok: true, recording: false, message: '当前没有进行中的示教录帧会话' };
+    stopping = finalize();
+    try { return await stopping; }
+    catch (e) { lastError = e.message; throw e; }
+    finally {
+      stopping = null;
+      void winhelper.call('hud_hide', {}, 1500).catch(() => {});
+      emitStatus();
+    }
+  }
+
+  async function finalize() {
     const s = active;
     s.stopping = true;
     active = null;
@@ -312,10 +382,13 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
       await new Promise((r) => setTimeout(r, 40));
     }
 
+    s.closed = true;
+    if (s.pollingFrame || s.pollingKeys) s.warning = '录制结束时仍有未完成采样，已排除超时数据';
     const finishedMs = Date.now();
     // Finalize any keys still held at stop time
     for (const ev of s.keyDownSince.values()) {
       ev.hold_ms = Math.max(10, finishedMs - ev._downAt);
+      ev.incomplete = true;
     }
     s.keyDownSince.clear();
 
@@ -323,12 +396,13 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     let audioDurationMs = 0;
     if (s.audioEnabled) {
       const wavAbs = path.join(s.dir, 'audio.wav');
-      const aStop = await winhelper.call('audio_stop', { saveWavPath: wavAbs }, 6000).catch(() => null);
+      const aStop = await winhelper.call('audio_stop', { saveWavPath: s.frames.length ? wavAbs : '' }, 6000).catch(() => null);
       if (aStop && aStop.wavPath && fs.existsSync(wavAbs)) {
         audioFile = 'audio.wav';
         audioDurationMs = Number(aStop.durationMs || 0);
-      }
+      } else s.warning = '音轨未保存，仅可评估画面';
     }
+    if (!s.frames.length) throw new Error('示教录制为 0 帧，未保存。' + (s.warning || '请检查目标窗口与录制模式'));
 
     // Link each event to its nearest pre / at / post keyframes
     const cleanEvents = s.events.map((ev) => {
@@ -340,6 +414,8 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
         key: ev.key,
         t_ms: ev.t_ms,
         hold_ms: ev.hold_ms || 0,
+        ...(ev.point && { point: ev.point }),
+        ...(ev.incomplete && { incomplete: true }),
         pre_frame: preIdx >= 0 ? preIdx : null,
         at_frame: atIdx >= 0 ? atIdx : null,
         post_frame: postIdx >= 0 ? postIdx : null,
@@ -370,6 +446,9 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
       started_at: s.startedAt,
       finished_at: nowIso(),
       duration_ms: finishedMs - s.startedAtMs,
+      dropped_frames: s.dropped,
+      warning: s.warning,
+      measured_fps: Math.round(10000 * s.frames.length / Math.max(1, finishedMs - s.startedAtMs)) / 10,
       track_keys: s.trackKeys,
       frames_count: s.frames.length,
       events_count: cleanEvents.length,
@@ -379,8 +458,6 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     };
 
     fs.writeFileSync(path.join(s.dir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
-    void winhelper.call('hud_hide', {}, 1500).catch(() => {});
-    emitStatus();
     return {
       ok: true,
       demo: {
@@ -391,6 +468,7 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
         reference_width: manifest.reference_width,
         reference_height: manifest.reference_height,
         duration_ms: manifest.duration_ms,
+        warning: manifest.warning,
         frames_count: manifest.frames_count,
         events_count: manifest.events_count,
         audio_file: manifest.audio_file || '',
@@ -434,6 +512,7 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
   }
 
   function loadManifest(demoId) {
+    if (demoId === PRACTICE_ID) return { dir: null, manifest: practiceDemo() };
     const dir = demoDirOf(demoId);
     if (!dir) return null;
     const mf = path.join(dir, 'manifest.json');
@@ -445,6 +524,13 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     }
   }
 
+  function frameFile(dir, file) {
+    if (!dir || !file) return '';
+    const fp = path.resolve(dir, file);
+    if (!fp.startsWith(dir + path.sep) || !/\.(?:jpg|jpeg|png)$/i.test(fp)) throw new Error('无效的示教画面路径');
+    return fs.existsSync(fp) ? fp : '';
+  }
+
   function getDemo(demoId, opts = {}) {
     const loaded = loadManifest(demoId);
     if (!loaded) return null;
@@ -452,13 +538,32 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     const includeEventFrames = Boolean(opts.include_event_frames || opts.includeEventFrames);
     const maxFrames = Math.max(1, Math.min(24, Number(opts.max_frames ?? 12)));
     let eventKeyframes = undefined;
+    const image = idx => {
+      const frame = manifest.frames?.find(f => f.idx === idx);
+      if (!frame) return null;
+      if (demoId === PRACTICE_ID) return { frame_idx: idx, t_ms: frame.t_ms, mime: 'image/png', image_base64: practicePng(idx) };
+      const fp = frameFile(dir, frame.file);
+      if (!fp) return null;
+      return {
+        frame_idx: idx, t_ms: frame.t_ms,
+        mime: path.extname(fp).toLowerCase() === '.png' ? 'image/png' : 'image/jpeg',
+        image_base64: fs.readFileSync(fp).toString('base64'),
+      };
+    };
+    let samples;
+    if (opts.frame_indices !== undefined) {
+      if (!Array.isArray(opts.frame_indices) || opts.frame_indices.length > maxFrames || !opts.frame_indices.every(Number.isSafeInteger)) {
+        throw new Error('frame_indices 需要整数帧索引数组，最多 ' + maxFrames + ' 帧');
+      }
+      samples = opts.frame_indices.map(idx => image(idx) || { frame_idx: idx, error: '画面缺失或索引无效' });
+    }
 
     if (includeEventFrames) {
       const wantedEventIdxs = Array.isArray(opts.event_indices) && opts.event_indices.length
         ? opts.event_indices.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0)
         : (manifest.events || []).slice(0, Math.floor(maxFrames / 3) || 1).map((e) => e.idx);
       eventKeyframes = [];
-      let loadedCount = 0;
+      let loadedCount = samples?.length || 0;
       for (const eIdx of wantedEventIdxs) {
         const ev = (manifest.events || []).find((e) => e.idx === eIdx);
         if (!ev) continue;
@@ -466,17 +571,9 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
         for (const role of ['pre_frame', 'at_frame', 'post_frame']) {
           if (loadedCount >= maxFrames) break;
           const fIdx = ev[role];
-          const fMeta = (manifest.frames || [])[fIdx];
-          if (!fMeta) continue;
-          const fp = path.join(dir, fMeta.file);
-          if (!fs.existsSync(fp)) continue;
-          const ext = path.extname(fp).toLowerCase();
-          bundle.frames[role] = {
-            frame_idx: fIdx,
-            t_ms: fMeta.t_ms,
-            mime: ext === '.png' ? 'image/png' : 'image/jpeg',
-            image_base64: fs.readFileSync(fp).toString('base64'),
-          };
+          const sample = image(fIdx);
+          if (!sample) continue;
+          bundle.frames[role] = sample;
           loadedCount += 1;
         }
         eventKeyframes.push(bundle);
@@ -486,11 +583,13 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
 
     return {
       ...manifest,
+      ...(samples && { sample_frames: samples }),
       ...(eventKeyframes ? { event_keyframes: eventKeyframes } : {}),
     };
   }
 
   function deleteDemo(demoId) {
+    if (demoId === PRACTICE_ID) throw new Error('合成练习样本无需删除');
     if (active && active.id === demoId) {
       throw new Error('不能删除正在录制中的示教片段，请先停止录制');
     }
@@ -514,6 +613,12 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     const rawSensors = Array.isArray(opts.sensors) ? opts.sensors : [];
     if (!rawSensors.length) return { ok: false, error: '缺少 sensors 传感器数组' };
     const sensors = rawSensors.map((s, i) => ({ ...(s || {}), id: String(s?.id || `sensor_${i + 1}`) }));
+    const unsupported = sensors.find(s => s.enabled === false || ![
+      'bar_fill', 'radial_fill', 'hsv_ratio', 'hsv_blobs', 'pixels', 'color_ratio', 'find_color',
+      'flash_spike', 'roi_diff', 'audio_rms_spike', 'audio_band_energy',
+    ].includes(s.kind) || s.when);
+    if (unsupported) return { ok: false, error: '离线示教不支持该传感器 ' + unsupported.id + ' ' + unsupported.kind };
+    const { nativeChecks } = await buildScanChecks({}, sensors, { requireId: true });
 
     const frames = Array.isArray(manifest.frames) ? manifest.frames : [];
     if (!frames.length) return { ok: false, error: '示教片段中没有任何画面帧' };
@@ -535,16 +640,15 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
       for (const k of ks) allTrackedKeySet.add(k);
     }
 
-    // Reset stateful visual slots before offline replay so evaluation is 100% deterministic
+    // Never clear another consumer's temporal baseline when starting a replay.
     const visualSensors = [];
     const audioSensors = [];
-    for (const s of sensors) {
+    const flashSlots = [];
+    for (const s of nativeChecks) {
       const k = String(s.kind || '').toLowerCase();
       if (k === 'flash_spike') {
-        await winhelper.call('flash_spike_reset', { slot: String(s.slot || s.id || 'default') }, 3000).catch(() => {});
-        visualSensors.push(s);
-      } else if (k === 'roi_diff') {
-        await winhelper.call('roi_diff_reset', { slot: String(s.slot || s.id || 'default') }, 3000).catch(() => {});
+        s.slot = randomUUID();
+        flashSlots.push(s.slot);
         visualSensors.push(s);
       } else if (k === 'audio_rms_spike' || k === 'audio_band_energy') {
         audioSensors.push(s);
@@ -567,8 +671,19 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
           positiveKeys: ks,
         };
       });
+    const seenIds = new Set(sensors.map(s => s.id));
+    if (opts.fusions && opts.fusions.length !== fusionSpecs.length) throw new Error('融合规则需要 id 和 sensors');
+    for (const f of fusionSpecs) {
+      if (seenIds.has(f.id) || ['__proto__', 'constructor', 'prototype'].includes(f.id)
+        || !['all', 'any', 'sequence', 'coincide'].includes(f.mode)
+        || new Set(f.sensors).size !== f.sensors.length || f.sensors.some(id => !sensorKeyMap.has(id))) {
+        throw new Error('无效或重复的融合规则 ' + f.id);
+      }
+      seenIds.add(f.id);
+    }
 
-    // Build selected frame list: strided background + ALL positive event window frames when includePosFrames is true
+    const labels = createDemoLabels(opts.frame_labels === undefined ? [] : opts.frame_labels, frames, seenIds);
+    // Build selected frame list: strided background, manual labels and optional event windows.
     const trackedEvents = allTrackedKeySet.size > 0
       ? allEvents.filter((e) => allTrackedKeySet.has(String(e.key || '').toLowerCase()))
       : [];
@@ -578,35 +693,46 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
       const onStride = (i % stride) === 0;
       const inAnyPos = includePosFrames && trackedEvents.length > 0
         && trackedEvents.some((ev) => f.t_ms >= ev.t_ms - preWindowMs && f.t_ms <= ev.t_ms + postWindowMs);
-      if (onStride || inAnyPos) selectedFrames.push(f);
+      if (onStride || inAnyPos || labels.marked.has(f.idx)) selectedFrames.push(f);
     }
 
     // Pre-analyze saved audio.wav at selected frame timestamps when audio sensors are present
     const audioTimelineByFrame = new Map();
     const audioEmaState = new Map();
-    const wavPath = manifest.audio_file ? path.join(dir, manifest.audio_file) : path.join(dir, 'audio.wav');
-    if (audioSensors.length > 0 && fs.existsSync(wavPath)) {
+    const wavPath = dir ? path.join(dir, manifest.audio_file || 'audio.wav') : '';
+    const audioWindow = s => Math.min(1000, Math.max(s.kind === 'audio_band_energy' ? 25 : 20,
+      Number(s.windowMs ?? (s.kind === 'audio_band_energy' ? 80 : 60))));
+    for (const windowMs of new Set(audioSensors.map(audioWindow))) {
+      if (!fs.existsSync(wavPath)) return { ok: false, error: '示教缺少音轨，无法评测音频规则', evaluated_frames: 0 };
       const tsArr = selectedFrames.map((f) => f.t_ms);
       const aRes = await winhelper.call('audio_analyze_wav', {
         wavPath,
         timestampsMs: tsArr,
-        windowMs: Number(audioSensors[0]?.windowMs || 80),
-      }, 15000).catch(() => null);
-      if (aRes && Array.isArray(aRes.frames)) {
+        windowMs,
+      }, 15000);
+      if (!Array.isArray(aRes?.frames) || aRes.frames.length !== tsArr.length) {
+        return { ok: false, error: '音频分析返回帧数与请求不一致', evaluated_frames: 0 };
+      }
+      {
         const edges = Array.isArray(aRes.bandEdgesHz) ? aRes.bandEdgesHz : [60, 250, 500, 1000, 2000, 4000, 6000, 10000, 16000];
         for (let k = 0; k < Math.min(selectedFrames.length, aRes.frames.length); k += 1) {
-          audioTimelineByFrame.set(selectedFrames[k].idx, { frame: aRes.frames[k], edges });
+          const frame = aRes.frames[k];
+          if (!frame || !Number.isFinite(frame.rms) || tsArr[k] > (aRes.durationMs ?? Infinity)
+            || (frame.t_ms != null && Math.abs(frame.t_ms - tsArr[k]) > 1)) {
+            return { ok: false, error: '音轨未覆盖画面或时间戳错位，帧 ' + selectedFrames[k].idx, evaluated_frames: 0 };
+          }
+          audioTimelineByFrame.set(windowMs + ':' + selectedFrames[k].idx, { frame, edges });
         }
       }
     }
 
     function evalOfflineAudioSensor(s, fIdx) {
-      const entry = audioTimelineByFrame.get(fIdx);
-      if (!entry) return { matched: false, rms: 0, bandEnergy: 0 };
+      const entry = audioTimelineByFrame.get(audioWindow(s) + ':' + fIdx);
+      if (!entry) throw new Error('音轨未覆盖画面帧 ' + fIdx);
       const af = entry.frame;
       const k = String(s.kind || '').toLowerCase();
       const emaAlpha = Math.max(0.01, Math.min(0.8, Number(s.emaAlpha ?? 0.15)));
-      const warmup = Math.max(1, Number(s.warmupFrames ?? 3));
+      const warmup = Math.min(40, Math.max(1, Number(s.warmupFrames ?? 4)));
       let st = audioEmaState.get(s.id);
       if (k === 'audio_rms_spike') {
         const rms = Number(af.rms || 0);
@@ -631,6 +757,9 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
       const edges = entry.edges;
       let bandEnergy = 0;
       const bArr = af.bandsEnergy || [];
+      if (bArr.length !== edges.length - 1 || !bArr.every(Number.isFinite) || !Number.isFinite(af.totalEnergy)) {
+        throw new Error('音频分带结果不完整，帧 ' + fIdx);
+      }
       for (let b = 0; b < bArr.length && b + 1 < edges.length; b += 1) {
         if (edges[b + 1] > fMin && edges[b] < fMax) bandEnergy += Number(bArr[b] || 0);
       }
@@ -664,6 +793,10 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
       tn: 0,
       fn: 0,
       matchedEventSet: new Set(),
+      scoredEvents: new Set(),
+      unknownFrames: 0,
+      manualFrames: 0,
+      manualFalsePositives: 0,
       falsePositives: [],
       valueMin: Infinity,
       valueMax: -Infinity,
@@ -684,123 +817,102 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     const sensorLastActiveAt = new Map();
 
     let evaluatedCount = 0;
-    for (const f of selectedFrames) {
-      const fp = path.join(dir, f.file);
-      if (!fs.existsSync(fp)) continue;
+    const invalidFrames = [];
+    const invalid = (frame, reason) => invalidFrames.push({ frame_idx: frame.idx, t_ms: frame.t_ms, reason });
+    const eventChecks = Array.isArray(opts.eventChecks) ? opts.eventChecks : [];
+    const targets = eventChecks.map(({ id, event_idx }) => {
+      const ev = allEvents.find(e => e.idx === event_idx);
+      if (!ev || !sensorKeyMap.has(id)) throw new Error('缺少目标事件或规则');
+      const release = ev.t_ms + Number(ev.hold_ms || 0);
+      const next = allEvents.find(e => e.t_ms > ev.t_ms);
+      return { id, event_idx, at: ev.t_ms, release, next_at: next?.t_ms ?? null, post: ev.post_frame, before_match: false, after_match: null };
+    });
+    const scanScope = require('../engine/scan-scope').createScanScope(winhelper);
+    try {
+      for (const f of selectedFrames) {
+        const fp = frameFile(dir, f.file);
+        if (demoId !== PRACTICE_ID && !fp) { invalid(f, '缺少画面帧'); continue; }
 
-      let capId = 0;
-      try {
-        let results = {};
-        if (visualSensors.length > 0) {
-          const imp = await winhelper.call('import_capture', { filePath: fp }, 8000);
-          capId = Number(imp?.captureId || 0);
-          if (!capId) continue;
-          const scanRes = await winhelper.call('scan', { captureId: capId, checks: visualSensors }, 8000);
-          results = { ...(scanRes?.results || {}) };
-        }
-        for (const as of audioSensors) {
-          results[as.id] = evalOfflineAudioSensor(as, f.idx);
-        }
-        evaluatedCount += 1;
-
-        for (const s of sensors) {
-          const st = perSensor[s.id];
-          const r = results[s.id] || {};
-          const matched = Boolean(r.matched ?? r.found ?? r.spiked);
-          if (matched) sensorLastActiveAt.set(s.id, f.t_ms);
-          st.evaluatedFrames += 1;
-          if (matched) st.matchedFrames += 1;
-
-          const v = Number(r.fillRatio ?? r.ratio ?? r.delta ?? r.meanDiff);
-          if (Number.isFinite(v)) {
-            if (v < st.valueMin) st.valueMin = v;
-            if (v > st.valueMax) st.valueMax = v;
-            st.valueSum += v;
-            st.valueCount += 1;
+        let capId = 0;
+        try {
+          let results = {};
+          if (visualSensors.length > 0) {
+            const imp = await winhelper.call('import_capture', demoId === PRACTICE_ID ? { data: practicePng(f.idx) } : { filePath: fp }, 8000);
+            capId = Number(imp?.captureId || 0);
+            if (!capId) { invalid(f, '截图导入失败'); continue; }
+            if ((imp.width && manifest.reference_width && imp.width !== manifest.reference_width)
+                || (imp.height && manifest.reference_height && imp.height !== manifest.reference_height)) {
+              invalid(f, '画面尺寸与参考系不一致'); continue;
+            }
+            const scanRes = await winhelper.call('scan', scanScope.stamp({ captureId: capId, checks: visualSensors, ephemeral: true }), 8000);
+            if (scanRes?.ok === false) throw new Error(scanRes.error || '逐帧检测失败');
+            assertCheckResults(visualSensors, scanRes?.results);
+            results = { ...(scanRes?.results || {}) };
+          }
+          for (const as of audioSensors) {
+            results[as.id] = evalOfflineAudioSensor(as, f.idx);
+          }
+          evaluatedCount += 1;
+          for (const t of targets) {
+            const matched = Boolean(results[t.id].matched ?? results[t.id].found);
+            const label = labels.read(t.id, f.idx);
+            if (label === 'unknown') continue;
+            if (label !== 'negative' && f.t_ms >= t.at - preWindowMs && f.t_ms <= t.at && matched) t.before_match = true;
+            if (label !== 'positive' && t.post === f.idx && f.t_ms > t.release && (t.next_at === null || f.t_ms < t.next_at)) t.after_match = matched;
           }
 
-          if (st.positiveKeys.length > 0) {
-            const coveringEvents = [];
-            for (const ev of st.posEvents) {
-              if (f.t_ms >= ev.t_ms - preWindowMs && f.t_ms <= ev.t_ms + postWindowMs) coveringEvents.push(ev.idx);
-            }
-            const isPosFrame = coveringEvents.length > 0;
+          for (const s of sensors) {
+            const st = perSensor[s.id];
+            const r = results[s.id] || {};
+            const matched = Boolean(r.matched ?? r.found ?? r.spiked);
+            if (matched) sensorLastActiveAt.set(s.id, f.t_ms);
+            st.evaluatedFrames += 1;
+            if (matched) st.matchedFrames += 1;
+
+            const v = Number(r.fillRatio ?? r.ratio ?? r.delta ?? r.meanDiff);
             if (Number.isFinite(v)) {
-              if (isPosFrame) {
-                if (v < st.posValMin) st.posValMin = v;
-                if (v > st.posValMax) st.posValMax = v;
-                st.posValSum += v;
-                st.posValCount += 1;
-              } else {
-                if (v < st.negValMin) st.negValMin = v;
-                if (v > st.negValMax) st.negValMax = v;
-                st.negValSum += v;
-                st.negValCount += 1;
-              }
+              if (v < st.valueMin) st.valueMin = v;
+              if (v > st.valueMax) st.valueMax = v;
+              st.valueSum += v;
+              st.valueCount += 1;
             }
-            if (isPosFrame && matched) {
-              st.tp += 1;
-              for (const evIdx of coveringEvents) st.matchedEventSet.add(evIdx);
-            } else if (!isPosFrame && matched) {
-              st.fp += 1;
-              if (st.falsePositives.length < 8) {
-                st.falsePositives.push({ frame_idx: f.idx, t_ms: f.t_ms, value: Number.isFinite(v) ? Math.round(v * 1000) / 1000 : null });
-              }
-            } else if (isPosFrame && !matched) {
-              st.fn += 1;
-            } else {
-              st.tn += 1;
-            }
-          }
-        }
 
-        // Evaluate cross-modal temporal fusions on this frame
-        for (const fus of fusionSpecs) {
-          const st = perFusion[fus.id];
-          const times = [];
-          let allNow = true;
-          let anyNow = false;
-          for (const sid of fus.sensors) {
-            const lat = sensorLastActiveAt.get(sid);
-            if (lat !== undefined && (f.t_ms - lat) <= fus.windowMs) times.push(lat);
-            const curOn = Boolean(results[sid]?.matched ?? results[sid]?.found ?? results[sid]?.spiked);
-            if (curOn) anyNow = true;
-            else allNow = false;
+            classifyFrame(st, f, matched, labels, preWindowMs, postWindowMs, v);
           }
-          let matched = false;
-          if (fus.mode === 'all') matched = allNow;
-          else if (fus.mode === 'any') matched = times.length >= 1;
-          else if (fus.mode === 'sequence') {
-            matched = anyNow && times.length === fus.sensors.length && times.every((t, idx) => idx === 0 || t >= times[idx - 1]) && (times[times.length - 1] - times[0]) <= fus.windowMs;
-          } else {
-            matched = anyNow && times.length >= fus.minCount;
-          }
-          st.evaluatedFrames += 1;
-          if (matched) st.matchedFrames += 1;
-          if (st.positiveKeys.length > 0) {
-            const coveringEvents = [];
-            for (const ev of st.posEvents) {
-              if (f.t_ms >= ev.t_ms - preWindowMs && f.t_ms <= ev.t_ms + postWindowMs) coveringEvents.push(ev.idx);
+
+          // Evaluate cross-modal temporal fusions on this frame
+          for (const fus of fusionSpecs) {
+            const st = perFusion[fus.id];
+            const times = [];
+            let allNow = true;
+            let anyNow = false;
+            for (const sid of fus.sensors) {
+              const lat = sensorLastActiveAt.get(sid);
+              if (lat !== undefined && (f.t_ms - lat) <= fus.windowMs) times.push(lat);
+              const curOn = Boolean(results[sid]?.matched ?? results[sid]?.found ?? results[sid]?.spiked);
+              if (curOn) anyNow = true;
+              else allNow = false;
             }
-            const isPosFrame = coveringEvents.length > 0;
-            if (isPosFrame && matched) {
-              st.tp += 1;
-              for (const evIdx of coveringEvents) st.matchedEventSet.add(evIdx);
-            } else if (!isPosFrame && matched) {
-              st.fp += 1;
-              if (st.falsePositives.length < 8) st.falsePositives.push({ frame_idx: f.idx, t_ms: f.t_ms });
-            } else if (isPosFrame && !matched) {
-              st.fn += 1;
+            let matched = false;
+            if (fus.mode === 'all') matched = allNow;
+            else if (fus.mode === 'any') matched = times.length >= 1;
+            else if (fus.mode === 'sequence') {
+              matched = anyNow && times.length === fus.sensors.length && times.every((t, idx) => idx === 0 || t >= times[idx - 1]) && (times[times.length - 1] - times[0]) <= fus.windowMs;
             } else {
-              st.tn += 1;
+              matched = anyNow && times.length >= fus.minCount;
             }
+            st.evaluatedFrames += 1;
+            if (matched) st.matchedFrames += 1;
+            classifyFrame(st, f, matched, labels, preWindowMs, postWindowMs);
           }
-        }
-      } finally {
-        if (capId > 0) {
-          await winhelper.call('release_capture', { captureId: capId }, 3000).catch(() => {});
+        } finally {
+          if (capId > 0) {
+            await winhelper.call('release_capture', { captureId: capId }, 3000);
+          }
         }
       }
+    } finally {
+      await Promise.all([scanScope.reset(), ...flashSlots.map(slot => winhelper.call('flash_spike_reset', { slot }, 3000))]);
     }
 
     const formatReportItem = (st) => {
@@ -817,15 +929,15 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
           max: Math.round(st.valueMax * 1000) / 1000,
         } : null,
       };
-      if (st.positiveKeys.length > 0) {
+      if (st.positiveKeys.length > 0 || labels.enabled(st.id)) {
         const precision = (st.tp + st.fp) > 0 ? Math.round((st.tp / (st.tp + st.fp)) * 1000) / 1000 : 0;
         const recall = (st.tp + st.fn) > 0 ? Math.round((st.tp / (st.tp + st.fn)) * 1000) / 1000 : 0;
         const f1 = (precision + recall) > 0 ? Math.round(((2 * precision * recall) / (precision + recall)) * 1000) / 1000 : 0;
-        const eventRecall = st.posEvents.length > 0
-          ? Math.round((st.matchedEventSet.size / st.posEvents.length) * 1000) / 1000
-          : 0;
+        const eventRecall = st.scoredEvents.size > 0
+          ? Math.round((st.matchedEventSet.size / st.scoredEvents.size) * 1000) / 1000
+          : null;
         const missedEvents = st.posEvents
-          .filter((ev) => !st.matchedEventSet.has(ev.idx))
+          .filter((ev) => st.scoredEvents.has(ev.idx) && !st.matchedEventSet.has(ev.idx))
           .slice(0, 8)
           .map((ev) => ({ idx: ev.idx, key: ev.key, t_ms: ev.t_ms }));
         out.positive_keys = st.positiveKeys;
@@ -851,7 +963,12 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
           precision,
           recall,
           f1,
-          positive_events: st.posEvents.length,
+          positive_events: st.scoredEvents.size,
+          unscored_events: st.posEvents.length - st.scoredEvents.size,
+          scored_frames: st.tp + st.fp + st.tn + st.fn,
+          unknown_frames: st.unknownFrames,
+          manual_frames: st.manualFrames,
+          manual_false_positives: st.manualFalsePositives,
           matched_events: st.matchedEventSet.size,
           event_recall: eventRecall,
           sample_false_positives: st.falsePositives,
@@ -865,7 +982,15 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     const fusionReport = Object.values(perFusion).map(formatReportItem);
 
     return {
-      ok: true,
+      ok: evaluatedCount > 0 && !invalidFrames.length,
+      requested_frames: selectedFrames.length,
+      invalid_frames: invalidFrames.length,
+      invalid_samples: invalidFrames.slice(0, 8),
+      ...(!evaluatedCount || invalidFrames.length ? { error: '示教画面不完整，缺失或无效帧 ' + invalidFrames.length } : {}),
+      ...(targets.length ? { event_checks: targets } : {}),
+      ...(audioSensors.some(s => s.kind === 'audio_band_energy') ? {
+        audio_note: '离线分带按覆盖频段累计，边界不重合时仅供估算，需实机复核。',
+      } : {}),
       demo_id: manifest.id,
       demo_name: manifest.name,
       reference_width: manifest.reference_width,
@@ -892,6 +1017,7 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     const { dir, manifest } = loaded;
 
     const targetKey = String(opts.target_key || opts.key || '').trim().toLowerCase();
+    if (demoId === PRACTICE_ID) return targetKey === 'space' ? practiceAnalysis() : { ok: false, error: '练习仅含模拟 space 事件' };
     if (!targetKey) return { ok: false, error: '缺少 target_key（要反向归因分析的人类按键，如 "shift"）' };
 
     const preWindowMs = Math.max(50, Math.min(2500, Number(opts.pre_window_ms ?? 350)));
@@ -951,8 +1077,8 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     async function accumFrames(frameList, statsArr, trackHue) {
       for (const f of frameList) {
         if (!f.file) continue;
-        const fp = path.join(dir, f.file);
-        if (!fs.existsSync(fp)) continue;
+        const fp = frameFile(dir, f.file);
+        if (!fp) throw new Error('示教分析缺少画面帧 ' + f.idx);
         let capId = 0;
         try {
           const imp = await winhelper.call('import_capture', { filePath: fp }, 8000);
@@ -979,7 +1105,7 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
             }
           }
         } finally {
-          if (capId > 0) await winhelper.call('release_capture', { captureId: capId }, 3000).catch(() => {});
+          if (capId > 0) await winhelper.call('release_capture', { captureId: capId }, 3000);
         }
       }
     }
@@ -1097,7 +1223,7 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
   }
 
   async function shutdown() {
-    if (active) {
+    if (active || starting || stopping) {
       try { await stop(); } catch { /* ignore */ }
     }
   }

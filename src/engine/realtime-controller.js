@@ -75,6 +75,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
       const hint = s.type ? `（检测到写了 type:"${s.type}"，请改为 kind:"${s.type}"）` : '';
       throw new Error(`createRealtimeController: sensors[${i}] ("${s.id}") 缺少必填字段 kind${hint}`);
     }
+    if (sensorIdSet.has(String(s.id)) || String(s.id) === '__meo_fg_guard') throw new Error('传感器 id 重复或保留 ' + s.id);
     sensorIdSet.add(String(s.id));
   }
   const signalSpecs = (config.signals && typeof config.signals === 'object') ? config.signals : {};
@@ -105,7 +106,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
   }
   const requireForeground = config.requireForeground !== undefined
     ? Boolean(config.requireForeground)
-    : (captureMode === 'fast_screen');
+    : ['fast_screen', 'fast', 'dxgi'].includes(captureMode);
   const autoRefocus = config.autoRefocus !== false;
   const maxOccludedMs = Math.max(1000, Number(config.maxOccludedMs ?? 8000));
   const existingCursorSensor = sensors.find((s) => String(s.kind || '').toLowerCase() === 'cursor_state');
@@ -686,7 +687,14 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
         const scanResults = scanOut?.results || {};
         if (requireForeground && !sdk.dryRun) {
           const fgInfo = scanResults[fgGuardSensorId];
-          if (fgInfo && fgInfo.isForeground === false) {
+          const cdpPage = fgInfo?.source === 'cdp';
+          if (cdpPage && !(fgInfo.targetVerified === true && fgInfo.targetId && fgInfo.frameId && fgInfo.loaderId)) {
+            throw new Error('CDP 目标页面或主帧身份缺失，停止实时控制');
+          }
+          if (!cdpPage && typeof fgInfo?.isForeground !== 'boolean') {
+            throw new Error('前景遮挡守卫缺少来源窗口的 isForeground 信号，停止实时控制');
+          }
+          if (!cdpPage && !fgInfo.isForeground) {
             occludedTicks += 1;
             occludedSince ??= tickStartMs;
             lastState = { ...lastState, nowMs: tickStartMs, scan: {}, signals: {}, fusions: {}, occluded: true };

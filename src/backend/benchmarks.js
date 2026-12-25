@@ -66,7 +66,6 @@ function createBenchmarkStore({ dataDir } = {}) {
       notes: String(payload.notes || '').trim(),
       metrics: {
         duration_sec: Number.isFinite(Number(metrics.duration_sec)) ? Number(metrics.duration_sec) : null,
-        success: metrics.success !== undefined ? Boolean(metrics.success) : true,
         actions_per_min: Number.isFinite(Number(metrics.actions_per_min)) ? Number(metrics.actions_per_min) : null,
         efficacy_rate: Number.isFinite(Number(metrics.efficacy_rate)) ? Number(metrics.efficacy_rate) : null,
         ...metrics,
@@ -108,9 +107,11 @@ function createBenchmarkStore({ dataDir } = {}) {
     let worseCount = 0;
 
     for (const k of allKeys) {
+      if (['success', 'dry_run', 'acceptance_status'].includes(k)) continue;
       const bv = bM[k];
       const cv = cM[k];
       if (typeof bv !== 'number' || typeof cv !== 'number' || !Number.isFinite(bv) || !Number.isFinite(cv)) continue;
+      if (['elapsed_sec', 'duration_sec'].includes(k) && (bv <= 0 || cv <= 0)) continue;
       const delta = Math.round((cv - bv) * 1000) / 1000;
       const pct = Math.abs(bv) > 1e-9 ? Math.round(((cv - bv) / Math.abs(bv)) * 1000) / 10 : null;
       const lowerGood = lowerIsBetter.has(k);
@@ -132,6 +133,26 @@ function createBenchmarkStore({ dataDir } = {}) {
       });
     }
 
+    // An interrupted task often looks deceptively fast. Retain the measurements
+    // for diagnosis without claiming a win or a speedup for an unverified run.
+    const baseline = { id: base.id, label: base.label, source: base.source, project: base.project };
+    const blockers = [];
+    const quality = diffs.some(d => ['score', 'efficacy_rate', 'throughput'].includes(d.metric));
+    if (!diffs.length) blockers.push('没有双方共同的有效数值指标');
+    for (const [label, metrics] of [['基准', bM], ['候选', cM]]) {
+      if (metrics.dry_run) blockers.push(label + '为试运行');
+      if (metrics.success !== undefined && metrics.success !== true) blockers.push(label + '未成功完成');
+      if (metrics.acceptance_status !== undefined && metrics.acceptance_status !== 'passed') blockers.push(label + '缺少通过目标验收的证据');
+      else if (!quality && metrics.success !== true && metrics.acceptance_status !== 'passed') blockers.push(label + '缺少完成状态或共同质量指标');
+    }
+    if (blockers.length) {
+      return {
+        ok: true, baseline, comparable: false, verdict: 'inconclusive', speedup_pct: null,
+        better_metrics: 0, worse_metrics: 0, diffs: diffs.map(d => ({ ...d, status: 'unchecked' })),
+        summary: blockers.join('；'), reasons: blockers,
+      };
+    }
+
     let verdict = 'comparable';
     if (betterCount > worseCount && worseCount === 0) verdict = 'outperforms';
     else if (worseCount > betterCount) verdict = 'behind_baseline';
@@ -140,7 +161,7 @@ function createBenchmarkStore({ dataDir } = {}) {
     const durDiff = diffs.find((d) => d.metric === 'duration_sec');
     return {
       ok: true,
-      baseline: { id: base.id, label: base.label, source: base.source, project: base.project },
+      baseline, comparable: true,
       verdict,
       better_metrics: betterCount,
       worse_metrics: worseCount,

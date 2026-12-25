@@ -2621,3 +2621,10 @@
   border-top: 1px solid var(--border);
   background: var(--panel-2);
 }
+
+.catalog-preview { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 12px; }
+.catalog-changes { max-height: 220px; overflow: auto; overflow-wrap: anywhere; line-height: 1.7; margin: 6px 0 10px; }
+.catalog-changes > div + div { margin-top: 6px; }
+.catalog-added, .catalog-removed { margin-top: 3px; padding: 2px 8px; border-inline-start: 3px solid var(--mark); background: color-mix(in srgb, var(--mark) 7%, transparent); }
+.catalog-added { --mark: var(--success); }
+.catalog-removed { --mark: var(--danger); }

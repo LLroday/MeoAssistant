@@ -208,7 +208,7 @@ function inferMapAssetsForRoute(userDataDir, relPath, route) {
   let fineDataPath = route?.map?.fineDataPath || '';
 
   if (!coarseDataPath && (relPath || route?.region || route?.meta?.region)) {
-    // Match by shared stem tokens + explicit route region (e.g. "ap_flat_xysg_full" / region="xysg" -> "xysg_z7_d8.png")
+    // Match by shared stem tokens + explicit route region (e.g. "area_north_full" / region="north" -> "north_z7_d8.png")
     const base = path.posix.basename(relPath || '').toLowerCase().replace(/[^a-z0-9]+/g, '_');
     const tokens = base.split('_').filter((t) => t.length >= 2 && !/^(full|json|route|smooth|[a-z0-9_-]*route)$/i.test(t));
     const regionTok = String(route?.region || route?.meta?.region || '').trim().toLowerCase();

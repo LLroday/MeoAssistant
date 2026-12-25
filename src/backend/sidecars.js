@@ -435,6 +435,7 @@ function createSidecarStore({ dataDir, broadcast = null } = {}) {
 
   return {
     FILE,
+    reloadAfterImport: loadDisk,
     list,
     get,
     save,

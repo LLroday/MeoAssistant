@@ -81,8 +81,8 @@ test('Flow schema defaults to foreground click-through, local mode, and supports
 
 test('Native Child Session Host --check-env returns structured Windows environment diagnostics', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meo-cs-env-'));
+  const mgr = createChildSessionManager({ dataDir: tmp, projectRoot: process.cwd() });
   try {
-    const mgr = createChildSessionManager({ dataDir: tmp, projectRoot: process.cwd() });
     const env = await mgr.checkEnvironment();
     assert.equal(typeof env.osVersion, 'string');
     assert.equal(typeof env.is64Bit, 'boolean');
@@ -107,6 +107,7 @@ test('Native Child Session Host --check-env returns structured Windows environme
     assert.equal(defCfg.suppressCrossDevicePopup, true);
     assert.ok(defCfg.closeApps.includes('CrossDeviceResume.exe'));
   } finally {
+    await mgr.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -138,14 +139,15 @@ test('Runner child_session mode proxies window/capture/input via Child Session A
     },
   });
 
+  let runner, csMgr;
   try {
     const addr = await agent.start();
     const storage = createStorage(tmp);
     const configStore = createConfigStore(tmp);
-    const csMgr = createChildSessionManager({ dataDir: tmp, projectRoot: process.cwd() });
+    csMgr = createChildSessionManager({ dataDir: tmp, projectRoot: process.cwd() });
     csMgr.saveConfig({ host: '127.0.0.1', port: addr.port, token: 'cs_test_secret' });
 
-    const runner = createRunner({
+    runner = createRunner({
       storage,
       configStore,
       llm: { providerReady: () => false },
@@ -218,7 +220,9 @@ test('Runner child_session mode proxies window/capture/input via Child Session A
       /子会话代理未连接/,
     );
   } finally {
-    await agent.stop().catch(() => {});
+    await runner?.shutdown();
+    await csMgr?.shutdown();
+    await agent.stop();
     winhelper.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -373,13 +377,14 @@ test('GAP-23 & GAP-24: child_session routes runProgram to agent, promotes legacy
     },
   });
 
+  let runner, csMgr;
   try {
     const addr = await agent.start();
     const storage = createStorage(tmp);
     const configStore = createConfigStore(tmp);
-    const csMgr = createChildSessionManager({ dataDir: tmp, projectRoot: process.cwd() });
+    csMgr = createChildSessionManager({ dataDir: tmp, projectRoot: process.cwd() });
     csMgr.saveConfig({ host: '127.0.0.1', port: addr.port, token: 'gap2324_tok' });
-    const runner = createRunner({
+    runner = createRunner({
       storage,
       configStore,
       llm: { providerReady: () => false },
@@ -481,7 +486,9 @@ test('GAP-23 & GAP-24: child_session routes runProgram to agent, promotes legacy
     assert.equal(fin3.status, 'failed');
     assert.match(String(fin3.error || ''), /模拟子流具体失败原因/, 'parent failed run must preserve real subflow root error instead of generic failed-end message');
   } finally {
-    await agent.stop().catch(() => {});
+    await runner?.shutdown();
+    await csMgr?.shutdown();
+    await agent.stop();
     winhelper.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -510,6 +517,7 @@ test('GAP-30: AutoTasks auto-connect on demand, mixed per-step local+child_sessi
     },
   });
 
+  let runner, realCs, autoMgr;
   try {
     const addr = await agent.start();
     const storage = createStorage(tmp);
@@ -518,7 +526,7 @@ test('GAP-30: AutoTasks auto-connect on demand, mixed per-step local+child_sessi
     // Mock ChildSessionManager that starts disconnected and auto-connects when ensureConnected() is called
     let connected = false;
     let ensureCalls = 0;
-    const realCs = createChildSessionManager({ dataDir: tmp, projectRoot: process.cwd() });
+    realCs = createChildSessionManager({ dataDir: tmp, projectRoot: process.cwd() });
     realCs.saveConfig({ host: '127.0.0.1', port: addr.port, token: 'gap30_tok', autoConnectOnRun: true });
     const mockCs = {
       getConfig: () => realCs.getConfig(),
@@ -536,7 +544,7 @@ test('GAP-30: AutoTasks auto-connect on demand, mixed per-step local+child_sessi
       notifyRunFinished: () => {},
     };
 
-    const runner = createRunner({
+    runner = createRunner({
       storage,
       configStore,
       llm: { providerReady: () => false },
@@ -544,7 +552,7 @@ test('GAP-30: AutoTasks auto-connect on demand, mixed per-step local+child_sessi
       childSessionManager: mockCs,
     });
 
-    const autoMgr = createAutoTaskManager({
+    autoMgr = createAutoTaskManager({
       dataDir: tmp,
       runner,
       storage,
@@ -658,7 +666,10 @@ test('GAP-30: AutoTasks auto-connect on demand, mixed per-step local+child_sessi
     assert.ok(childCalls.some((c) => c[0] === 'runProgram' && c[1] === 'echo cross-sub'));
     assert.ok(childCalls.some((c) => c[0] === 'click' && c[1] === 10 && c[2] === 15));
   } finally {
-    await agent.stop().catch(() => {});
+    autoMgr?.shutdown();
+    await runner?.shutdown();
+    await realCs?.shutdown();
+    await agent.stop();
     winhelper.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
   }

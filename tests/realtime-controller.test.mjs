@@ -134,6 +134,7 @@ test('GAP-43/47 RealtimeController: preemptive interrupt cancels mid-hold action
         width: 1920,
         height: 1080,
         results: {
+          __meo_fg_guard: { matched: true, isForeground: true },
           urgent: { matched: tickNum === 3, spiked: tickNum === 3 },
           ready: { matched: true, fillRatio: 1.0 },
         },

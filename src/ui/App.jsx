@@ -36,6 +36,7 @@ const RunReportsModal = lazy(() => import('./components/modals/RunReportsModal.j
 const EngineGuideModal = lazy(() => import('./components/modals/EngineGuideModal.jsx'));
 const BundleExportModal = lazy(() => import('./components/modals/BundleExportModal.jsx'));
 const BundleImportReportModal = lazy(() => import('./components/modals/BundleImportReportModal.jsx'));
+const BundleChangeModal = lazy(() => import('./components/modals/BundleChangeModal.jsx'));
 
 function LazyFallback() {
   return (
@@ -85,6 +86,14 @@ function AppShell() {
   const [windows, setWindows] = useState([]);
   const [config, setConfig] = useState(null);
   const [health, setHealth] = useState(null);
+  useEffect(() => {
+    if (health?.mcp_config || !(showSettings || showGuide)) return;
+    let active = true;
+    api.health().then(h => { if (active) setHealth(h); }).catch(() => {
+      // The tutorial and settings keep working and display an explicit configuration error.
+    });
+    return () => { active = false; };
+  }, [health?.mcp_config, showSettings, showGuide]);
   const [toasts, setToasts] = useState([]);
 
   const toast = useCallback((message, type = 'info') => {
@@ -100,6 +109,15 @@ function AppShell() {
 
   const lib = useLibrary({ toast });
   const editor = useFlowEditor({ metaMap, toast, onLibraryRefresh: lib.refreshLibrary });
+
+  useEffect(() => window.meoDesktop?.onOpenGuide?.(() => {
+    if (showGuide) return;
+    if (document.querySelector('.modal-backdrop, dialog[open]')) {
+      toast('请先关闭当前弹窗，再打开帮助。', 'info');
+      return;
+    }
+    setShowGuide(true);
+  }), [showGuide, toast]);
 
   const refreshNodeTypes = useCallback(async () => {
     try {
@@ -418,8 +436,11 @@ function AppShell() {
 
   const handleRunFlow = useCallback(async (flowId, { dryRun = false, options = {}, params = {}, inputMode = '', executionMode = '' } = {}) => {
     try {
-      if (editor.flow?.id === flowId && editor.dirty) await editor.saveFlow();
+      const active = editor.flow?.id === flowId;
+      const ready = active ? await editor.prepareAction(flowId) : null;
+      if (active && !ready) return;
       await api.runFlow(flowId, {
+        expected_revision: ready?.revision,
         dry_run: dryRun,
         options,
         params,
@@ -428,6 +449,7 @@ function AppShell() {
       });
       setBottomCollapsed(false);
     } catch (e) {
+      if (e.status === 409 && editor.flow?.id === flowId) void editor.reloadCurrentFlow();
       toast(e.message, 'error');
     }
   }, [editor, toast]);
@@ -464,8 +486,9 @@ function AppShell() {
   const handleDeleteFlow = useCallback(async (id, name) => {
     if (!window.confirm(`确定删除任务流「${name}」？此操作不可撤销。`)) return;
     try {
+      if (editor.flow?.id === id && !await editor.prepareAction(id)) return;
       await api.deleteFlow(id);
-      if (editor.flow?.id === id) editor.closeTab(id);
+      await editor.closeTab(id, { deleted: true });
       await lib.refreshLibrary();
       toast('已删除任务流', 'info');
     } catch (e) { toast(e.message, 'error'); }
@@ -498,87 +521,26 @@ function AppShell() {
     toast(`已取消全部 ${pend.length} 个定时任务`, 'info');
   }, [runEv, toast]);
 
-  const handleSyncApCatalog = useCallback(async (productsPath = '') => {
-    try {
-      const r = await api.syncApCatalog(productsPath ? { products_path: productsPath } : {});
-      await lib.refreshLibrary();
-      await refreshConfig();
-      toast(`已从静态表同步产物清单（更新 ${r.updated_flows || 0} 条任务流）`, 'success');
-      return r;
-    } catch (e) {
-      toast(e.message, 'error');
-      return null;
-    }
-  }, [lib, refreshConfig, toast]);
-
-  const handleOpenApCatalog = useCallback(async (productsPath = '') => {
-    try {
-      const r = await api.openApCatalog(productsPath ? { products_path: productsPath } : {});
-      toast(r?.exists ? `已打开文件位置：${r.path}` : `未找到该文件，已打开所在目录`, r?.exists ? 'info' : 'warn');
-    } catch (e) { toast(e.message, 'error'); }
-  }, [toast]);
-
-  const handleSaveApCatalogPath = useCallback(async (productsPath = '') => {
-    const clean = String(productsPath || '').trim() || 'ap_products_catalog.csv';
-    try {
-      await api.saveConfig({ settings: { ap_products_catalog_path: clean } });
-      await refreshConfig();
-      toast(`已保存静态产物表路径：${clean}`, 'success');
-    } catch (e) { toast(e.message, 'error'); }
-  }, [refreshConfig, toast]);
-
   const handleExportBundle = useCallback(({ flow_id = '', project_id = '', auto_task_id = '', name = '' } = {}) => {
     setBundleExportTarget({ flow_id, project_id, auto_task_id, name });
   }, []);
 
-  const handleImportBundle = useCallback(() => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.json,.meobundle.json,.meoauto.json';
-    input.onchange = async () => {
-      const file = input.files?.[0];
-      if (!file) return;
-      try {
-        const text = await file.text();
-        const doc = JSON.parse(text);
-        if (doc?.format === 'meo-auto-task' || (doc?.task && !doc?.flows && doc?.format !== 'meo-flow-bundle')) {
-          const atRes = await api.importAutoTask(doc);
-          if (atRes?.tasks) {
-            runEv.setAutoTasksSnapshot({
-              tasks: atRes.tasks,
-              active_executions: atRes.active_executions || [],
-              pending_shutdown: atRes.pending_shutdown || null,
-            });
-          }
-          toast(`已导入轻量自动任务「${atRes?.task?.name || ''}」`, 'success');
-          return;
-        }
-        const res = await api.importBundle({
-          bundle: doc,
-          conflict: 'upgrade_preserve_user',
-          run_env_check: true,
-        });
-        await lib.refreshLibrary();
-        await refreshNodeTypes();
-        await refreshAssets();
-        try {
-          const snap = await api.autoTasks();
-          if (snap?.tasks) runEv.setAutoTasksSnapshot(snap);
-        } catch { /* ignore */ }
-        if (res?.project_id) lib.setSelectedProjectId(res.project_id);
-        setBundleImportReport(res);
-        const imp = res.imported || {};
-        toast(
-          `已导入资源包：${(imp.flows || []).length} 流 / ${(imp.auto_tasks || []).length} 自动任务 / ${(imp.assets || []).length} 素材 / ${(imp.data_files || []).length} 数据`,
-          res.env_check?.overall === 'error' ? 'warn' : 'success',
-        );
-      } catch (e) {
-        toast(`导入资源包失败：${e.message}`, 'error');
-      }
-    };
-    input.click();
-  }, [lib, refreshNodeTypes, refreshAssets, runEv, toast]);
-
+  const [showBundleChange, setShowBundleChange] = useState(false);
+  const handleImportBundle = useCallback(() => setShowBundleChange(true), []);
+  const onBundleChanged = async (res) => {
+    setShowBundleChange(false);
+    if (res.imported) setBundleImportReport(res);
+    if (res.rolled_back) toast('已撤销最近一次导入', 'success');
+    for (const warning of res.warnings || []) toast(warning, 'warn');
+    try {
+      await Promise.all([lib.refreshLibrary(), refreshNodeTypes(), refreshAssets()]);
+      runEv.setAutoTasksSnapshot(await api.autoTasks());
+      if (res.project_id) lib.setSelectedProjectId(res.project_id);
+      if (editor.flow?.id) await editor.reloadCurrentFlow();
+    } catch (e) {
+      toast('版本已保存，刷新任务库失败 ' + e.message, 'error');
+    }
+  };
   const pendingSchedulesCount = useMemo(() => {
     const legacyPending = (runEv.schedules || []).filter((s) => s.status === 'pending').length;
     const autoEnabled = (runEv.autoTasksSnapshot?.tasks || []).filter((t) => t.enabled).length;
@@ -594,6 +556,7 @@ function AppShell() {
   return (
     <div className="app-shell">
       <TitleBar
+        engineVersion={health?.version}
         projects={lib.projects}
         selectedProjectId={lib.selectedProjectId}
         onSelectProject={(id) => lib.setSelectedProjectId(id)}
@@ -691,8 +654,9 @@ function AppShell() {
             {sideTab === 'nodes' && (
               <NodePalette
                 nodeTypes={nodeTypes}
-                onAddNode={(type) => {
+                onAddNode={async (type) => {
                   if (!editor.flow) { toast('请先在编辑器打开一个任务流', 'warn'); return; }
+                  if (editor.dslDraft && !await editor.prepareAction(editor.flow.id)) return;
                   setMode('editor');
                   setEditorView('canvas');
                   editor.addNodeAt(type, { x: 280, y: 200 });
@@ -741,10 +705,6 @@ function AppShell() {
                 onCancelSchedule={handleCancelSchedule}
                 onCancelAllSchedules={handleCancelAllSchedules}
                 onOpenSchedulesTab={() => { setMode('autotasks'); setSideCollapsed(true); }}
-                config={config}
-                onSyncApCatalog={handleSyncApCatalog}
-                onOpenApCatalog={handleOpenApCatalog}
-                onSaveApCatalogPath={handleSaveApCatalogPath}
                 onRunFlow={handleRunFlow}
                 onPause={(rid) => api.pauseRun(rid || runEv.run?.run_id)}
                 onResume={(rid) => api.resumeRun(rid || runEv.run?.run_id)}
@@ -862,12 +822,17 @@ function AppShell() {
                   flow={editor.flow}
                   openTabs={editor.openTabs}
                   editorView={editorView}
-                  onChangeEditorView={setEditorView}
+                  onChangeEditorView={async view => {
+                    if (view === editorView || !await editor.prepareAction(editor.flow?.id)) return;
+                    setEditorView(view);
+                  }}
                   dirty={editor.dirty}
                   saving={editor.saving}
                   savedAt={editor.savedAt}
                   validation={editor.validation}
-                  onSelectTab={(id) => { setEditorView('canvas'); editor.openFlow(id); }}
+                  onSelectTab={async id => {
+                    if (id !== editor.flow?.id && await editor.openFlow(id)) setEditorView('canvas');
+                  }}
                   onCloseTab={editor.closeTab}
                   onSave={() => editor.saveFlow({ force: true })}
                   onAutoLayout={editor.runAutoLayout}
@@ -877,22 +842,36 @@ function AppShell() {
                   onRun={(id, opts) => handleRunFlow(id, opts)}
                   childSessionStatus={runEv.childSessionStatus}
                 />
+                {editor.conflict && (
+                  <div className="row gap-6" role="alert" style={{ padding: '8px 12px', flexWrap: 'wrap' }}>
+                    <span>磁盘版本已变更，当前草稿已保留。</span>
+                    <button className="btn small" disabled={editor.saving} onClick={() => editor.resolveConflict(true)}>备份磁盘版本并保存草稿</button>
+                    <button className="btn small ghost" disabled={editor.saving} onClick={() => editor.resolveConflict(false)}>放弃草稿并重载</button>
+                  </div>
+                )}
                 <div className="editor-body">
                   {editor.flow ? (
                     editor.flow.mode === 'script' ? (
                       <CodeEditorPane
                         flow={editor.flow}
                         mode="script"
-                        onChangeScript={(script) => editor.updateFlowFields({ script })}
+                        onChangeScript={(script, patch = {}) => editor.updateFlowFields({ ...patch, script })}
                         toast={toast}
                       />
                     ) : editorView === 'dsl' ? (
                       <CodeEditorPane
                         flow={editor.flow}
+                        key={editor.flow.id}
                         mode="dsl"
-                        onAppliedDsl={(f) => {
+                        revision={editor.revision}
+                        dslDraft={editor.dslDraft}
+                        onChangeDsl={editor.updateDsl}
+                        onDiscardDsl={editor.discardDsl}
+                        onAppliedDsl={async id => {
+                          if (!await editor.prepareAction(id)) return false;
                           setEditorView('canvas');
-                          void editor.openFlow(f.id, { skipSave: true, shouldFit: true });
+                          editor.fitSoon();
+                          return true;
                         }}
                         toast={toast}
                       />
@@ -921,7 +900,7 @@ function AppShell() {
                     <div className="empty-canvas">请从左侧任务库选择一个任务流，或新建任务流开始编排。</div>
                   )}
 
-                  <Inspector
+                  {!(editorView === 'dsl' && editor.flow?.mode === 'blueprint') && <Inspector
                     tab={inspectorTab}
                     onChangeTab={setInspectorTab}
                     selectedNode={editor.selectedNode}
@@ -937,12 +916,13 @@ function AppShell() {
                     onDeleteNode={editor.deleteSelected}
                     onUpdateFlow={editor.updateFlowFields}
                     onRefreshWindows={refreshWindows}
-                    onRestoredFlow={(f, v) => { void editor.openFlow(f.id, { skipSave: true, shouldFit: false }); }}
+                    prepareRestore={editor.prepareAction}
+                    onRestoredFlow={() => { void editor.reloadCurrentFlow(); }}
                     onFocusNode={editor.focusNode}
                     onPickRegion={(cb) => setShotState({ onPickRegion: cb })}
                     onOpenKnowledge={openKnowledgeCenter}
                     toast={toast}
-                  />
+                  />}
                 </div>
               </div>
             )}
@@ -1095,6 +1075,7 @@ function AppShell() {
 
         {showDemoStudio && (
           <DemoStudioModal
+            onOpenFlow={handleOpenFlow}
             windows={windows}
             projects={lib.projects}
             selectedProjectId={lib.selectedProjectId}
@@ -1115,6 +1096,10 @@ function AppShell() {
           />
         )}
 
+        {showBundleChange && (
+          <BundleChangeModal onClose={() => setShowBundleChange(false)} onChanged={onBundleChanged}
+            dirty={editor.dirty || editor.saving} currentFlowId={editor.flow?.id} />
+        )}
         {bundleImportReport && (
           <BundleImportReportModal
             report={bundleImportReport}
@@ -1130,6 +1115,8 @@ function AppShell() {
         {showGuide && (
           <EngineGuideModal
             onClose={() => setShowGuide(false)}
+            health={health}
+            onOpenMcpSettings={() => { setShowGuide(false); openSettings('mcp'); }}
             onCreateFromRecipe={(rid) => setCreateFlowModal({
               project: lib.selectedProjectId || 'global',
               folder: '',

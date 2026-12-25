@@ -1,0 +1,14 @@
+.modal.at-plan-modal { width: min(840px, 94vw); max-height: 88vh; }
+.at-plan-stats { display:flex; flex-wrap:wrap; gap:12px 24px; padding:12px; color:var(--text); border-radius:var(--radius); background:var(--panel-3); }
+.at-plan-row { display:grid; gap:8px; padding:12px 14px; margin-top:8px; border:1px solid var(--border); border-radius:var(--radius); background:var(--panel); font-size:13px; overflow-wrap:anywhere; }
+.at-plan-row.needs-review { border-left:3px solid var(--warn); }
+.at-plan-row summary, .at-attempts summary { cursor:pointer; color:var(--muted); font-size:12px; }
+.at-plan-row select.input { max-width:100%; width:auto; }
+.at-plan-attempt { display:flex; gap:8px; flex-wrap:wrap; align-items:center; border-top:1px solid var(--border); padding:6px 0; font-size:12px; overflow-wrap:anywhere; }
+.at-plan-attempt .link-btn { font:11px var(--mono); color:var(--accent); background:none; border:0; cursor:pointer; }
+.at-attempts { flex-basis:100%; }
+.at-table-form { display:grid; gap:12px; min-width:0; padding:0; margin:0; border:0; font-size:13px; }
+.at-table-form > label { display:grid; grid-template-columns:minmax(110px, 35%) 1fr; align-items:center; gap:8px; overflow-wrap:anywhere; }
+.at-table-form .input { min-width:0; width:100%; }
+.at-table-form textarea.input { height:auto; font-family:var(--mono); }
+.at-plan-row pre { white-space:pre-wrap; overflow-wrap:anywhere; }

@@ -231,6 +231,7 @@ function toLogicalBoxResult(res, sc) {
   if (out.w !== undefined && Number.isFinite(Number(out.w))) out.w = Math.round(Number(out.w) / sc.sx);
   if (out.h !== undefined && Number.isFinite(Number(out.h))) out.h = Math.round(Number(out.h) / sc.sy);
   if (out.area !== undefined && Number.isFinite(Number(out.area))) out.area = Math.round(Number(out.area) / (sc.sx * sc.sy));
+  if (Array.isArray(out.all)) out.all = out.all.map(m => toLogicalBoxResult(m, sc));
   if (Array.isArray(out.matches)) out.matches = out.matches.map((m) => toLogicalBoxResult(m, sc));
   if (Array.isArray(out.boxes)) out.boxes = out.boxes.map((b) => toLogicalBoxResult(b, sc));
   if (Array.isArray(out.blobs)) out.blobs = out.blobs.map((b) => toLogicalBoxResult(b, sc));

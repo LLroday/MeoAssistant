@@ -18,6 +18,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { setTimeout: delay } = require('node:timers/promises');
 
 const DEFAULT_CONFIG = {
   enabled: false,
@@ -91,7 +92,7 @@ function sendWindowsToast(title, message) {
 
 function createNotificationService({ dataDir, fetchImpl = null, toastImpl = null, log = null } = {}) {
   const cfgPath = dataDir ? path.join(dataDir, 'notifications.json') : '';
-  const httpFetch = fetchImpl || globalThis.fetch;
+  const request = fetchImpl || globalThis.fetch;
   const systemToast = toastImpl || sendWindowsToast;
 
   let config = { ...DEFAULT_CONFIG };
@@ -103,6 +104,8 @@ function createNotificationService({ dataDir, fetchImpl = null, toastImpl = null
 
   const queue = [];
   let draining = false;
+  let closed = false;
+  let sending = null;
   let lastSentAt = 0;
   let sentCount = 0;
   let failedCount = 0;
@@ -126,8 +129,10 @@ function createNotificationService({ dataDir, fetchImpl = null, toastImpl = null
     const message = String(item.message || '').trim();
     const imageBase64 = String(item.imageBase64 || '').replace(/^data:image\/[a-z]+;base64,/i, '');
     const results = [];
+    const httpFetch = request && ((url, opts) => request(url, { ...opts, signal: AbortSignal.any([item.controller.signal, AbortSignal.timeout(10000)]) }));
 
     const runChannel = async (name, fn) => {
+      item.controller.signal.throwIfAborted();
       try {
         const res = await fn();
         results.push({ channel: name, ok: true, detail: res });
@@ -237,13 +242,20 @@ function createNotificationService({ dataDir, fetchImpl = null, toastImpl = null
     try {
       while (queue.length > 0) {
         const item = queue.shift();
+        sending = item;
         const waitMs = Math.max(0, (config.min_interval_sec * 1000) - (Date.now() - lastSentAt));
-        if (waitMs > 0 && !item.immediate) {
-          await new Promise((r) => setTimeout(r, waitMs));
+        try {
+          if (waitMs > 0 && !item.immediate) await delay(waitMs, undefined, { signal: item.controller.signal });
+          item.controller.signal.throwIfAborted();
+          const result = await dispatchItem(item);
+          lastSentAt = Date.now();
+          item.resolve(result);
+        } catch (error) {
+          failedCount++;
+          item.resolve({ ok: false, error: error?.message || String(error), results: [] });
+        } finally {
+          sending = null;
         }
-        const res = await dispatchItem(item);
-        lastSentAt = Date.now();
-        item.resolve?.(res);
       }
     } finally {
       draining = false;
@@ -252,12 +264,17 @@ function createNotificationService({ dataDir, fetchImpl = null, toastImpl = null
 
   function send(title, message, opts = {}) {
     const o = opts && typeof opts === 'object' ? opts : {};
+    if (closed || o.signal?.aborted) return Promise.resolve({ ok: false, error: '通知已取消', results: [] });
     if (!o.force && !config.enabled) {
       return Promise.resolve({ ok: true, skipped: true, reason: 'notifications_disabled', results: [] });
     }
     return new Promise((resolve) => {
-      if (queue.length >= 50) queue.shift(); // bounded backpressure
-      queue.push({
+      if (queue.length >= 50) {
+        failedCount++;
+        queue.shift().resolve({ ok: false, error: '通知队列已满', results: [] });
+      }
+      const controller = new AbortController();
+      const item = {
         title,
         message,
         level: o.level || 'info',
@@ -266,9 +283,17 @@ function createNotificationService({ dataDir, fetchImpl = null, toastImpl = null
         immediate: Boolean(o.immediate),
         forceConfig: o.force ? (o.configOverride || null) : null,
         ts: Date.now(),
-        resolve,
+        controller,
+        resolve(result) { item.off?.(); resolve(result); },
+      };
+      item.off = o.signal?.onAbort?.(() => {
+        controller.abort();
+        const index = queue.indexOf(item);
+        if (index >= 0) queue.splice(index, 1);
+        item.resolve({ ok: false, error: '通知已取消', results: [] });
       });
-      drainQueue();
+      if (!controller.signal.aborted) queue.push(item);
+      void drainQueue();
     });
   }
 
@@ -276,6 +301,11 @@ function createNotificationService({ dataDir, fetchImpl = null, toastImpl = null
     getConfig,
     saveConfig,
     send,
+    shutdown() {
+      closed = true;
+      sending?.controller.abort();
+      for (const item of queue.splice(0)) item.resolve({ ok: false, error: '服务已关闭', results: [] });
+    },
     getStats: () => ({ queued: queue.length, sentCount, failedCount, enabled: config.enabled }),
   };
 }

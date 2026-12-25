@@ -29,10 +29,12 @@ internal static partial class Program
 
     private static Dictionary<string, object> CursorStateCheck(Dictionary<string, object> p, IntPtr hwnd)
     {
+        if (hwnd != IntPtr.Zero && !IsWindow(hwnd)) throw new Exception("cursor_state: 目标窗口已失效");
         var ci = new CURSORINFO();
         ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
         bool okInfo = GetCursorInfo(ref ci);
-        bool showing = okInfo && ((ci.flags & CURSOR_SHOWING) != 0);
+        if (!okInfo) throw new Exception("cursor_state: 无法读取来源桌面光标");
+        bool showing = (ci.flags & CURSOR_SHOWING) != 0;
         long hCursor = okInfo ? ci.hCursor.ToInt64() : 0L;
         string cursorHash = okInfo ? ("0x" + hCursor.ToString("X")) : "0x0";
         int sx = okInfo ? ci.ptScreenPos.X : 0;
@@ -41,20 +43,16 @@ internal static partial class Program
         bool insideClient = false;
         bool isForeground = false;
         int cx = sx, cy = sy;
-        if (hwnd != IntPtr.Zero && IsWindow(hwnd))
+        if (hwnd != IntPtr.Zero)
         {
             isForeground = (GetForegroundWindow() == hwnd);
-            var info = WindowInfoOf(hwnd);
-            if (info != null)
-            {
-                int left = Convert.ToInt32(info["client_x"]);
-                int top = Convert.ToInt32(info["client_y"]);
-                int w = Convert.ToInt32(info["client_width"]);
-                int h = Convert.ToInt32(info["client_height"]);
-                cx = sx - left;
-                cy = sy - top;
-                insideClient = (cx >= 0 && cy >= 0 && cx < w && cy < h);
-            }
+            RECT client;
+            var origin = new POINT { X = 0, Y = 0 };
+            if (!GetClientRect(hwnd, out client) || !ClientToScreen(hwnd, ref origin))
+                throw new Exception("cursor_state: 无法读取来源客户区");
+            cx = sx - origin.X;
+            cy = sy - origin.Y;
+            insideClient = cx >= 0 && cy >= 0 && cx < client.Right - client.Left && cy < client.Bottom - client.Top;
         }
 
         // PointerLock heuristic: cursor is hidden (or clipped inside active client) while window is foreground
@@ -99,14 +97,18 @@ internal static partial class Program
 
     private sealed class RoiDiffSlotState
     {
-        public int W;
-        public int H;
+        public string Scope, Slot, Target, Mode;
+        public int X, Y, W, H, Step;
+        public long LastUse;
         public float[] BaselineRgb; // downsampled RGB triplets
         public int Frames;
     }
 
+    private const int MaxRoiDiffSlots = 64;
+    private const long MaxRoiDiffBytes = 64L * 1024L * 1024L;
+    private static long _roiDiffBytes, _roiDiffTick;
     private static readonly object RoiDiffLock = new object();
-    private static readonly Dictionary<string, RoiDiffSlotState> RoiDiffSlots = new Dictionary<string, RoiDiffSlotState>(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, RoiDiffSlotState> RoiDiffSlots = new Dictionary<string, RoiDiffSlotState>(StringComparer.Ordinal);
     private static float[] _roiDiffScratchBuf = null;
 
     private static void ReleaseRoiDiffScratch(bool clearSlots)
@@ -114,22 +116,33 @@ internal static partial class Program
         lock (RoiDiffLock)
         {
             _roiDiffScratchBuf = null;
-            if (clearSlots) RoiDiffSlots.Clear();
+            if (clearSlots) { RoiDiffSlots.Clear(); _roiDiffBytes = 0; }
         }
+    }
+
+    private static float[] DropRoiBaseline(string key)
+    {
+        RoiDiffSlotState old;
+        if (!RoiDiffSlots.TryGetValue(key, out old)) return null;
+        RoiDiffSlots.Remove(key);
+        _roiDiffBytes -= old.BaselineRgb.LongLength * sizeof(float);
+        return old.BaselineRgb;
     }
 
     private static Dictionary<string, object> RoiDiffReset(Dictionary<string, object> p)
     {
-        string slot = GetString(p, "slot").Trim();
+        string slot = GetString(p, "slot").Trim(), scope = GetString(p, "roiScope");
+        var keys = new List<string>();
         lock (RoiDiffLock)
         {
-            if (slot.Length == 0) RoiDiffSlots.Clear();
-            else RoiDiffSlots.Remove(slot);
+            foreach (var kv in RoiDiffSlots)
+                if (kv.Value.Scope == scope && (slot == "" || slot == kv.Value.Slot)) keys.Add(kv.Key);
+            foreach (string key in keys) DropRoiBaseline(key);
         }
-        return Ok("ok", true, "slot", slot);
+        return Ok("ok", true, "slot", slot, "cleared", keys.Count);
     }
 
-    private static Dictionary<string, object> RoiDiffData(ImageData data, Dictionary<string, object> p, int ox, int oy)
+    private static Dictionary<string, object> RoiDiffData(ImageData data, Dictionary<string, object> p, int ox, int oy, string scope, string target)
     {
         var region = RegionOfOffset(p, data.W, data.H, ox, oy);
         int step = Math.Max(1, Math.Min(12, GetInt(p, "step", 2)));
@@ -148,6 +161,10 @@ internal static partial class Program
 
         int gw = Math.Max(1, (region.Width + step - 1) / step);
         int gh = Math.Max(1, (region.Height + step - 1) / step);
+        if (slot.Length > 512 || scope.Length > 512 || target.Length > 2048) throw new Exception("roi_diff: identifier too long");
+        string key = scope.Length + ":" + scope + slot;
+        if ((long)gw * gh * 3 * sizeof(float) > MaxRoiDiffBytes)
+            throw new Exception("roi_diff: baseline exceeds byte budget, reduce region or increase step");
         int sampleCount = gw * gh;
         int curLen = sampleCount * 3;
 
@@ -177,12 +194,28 @@ internal static partial class Program
             }
 
             RoiDiffSlotState st;
-            if (reset || !RoiDiffSlots.TryGetValue(slot, out st) || st.W != gw || st.H != gh || st.BaselineRgb == null || st.BaselineRgb.Length != curLen)
+            if (reset || !RoiDiffSlots.TryGetValue(key, out st) ||
+                st.X != region.X + ox || st.Y != region.Y + oy || st.W != region.Width || st.H != region.Height ||
+                st.Step != step || st.Target != target || st.Mode != mode)
             {
-                float[] baseCopy = new float[curLen];
-                Buffer.BlockCopy(cur, 0, baseCopy, 0, curLen * sizeof(float));
-                st = new RoiDiffSlotState { W = gw, H = gh, BaselineRgb = baseCopy, Frames = 1 };
-                RoiDiffSlots[slot] = st;
+                float[] buffer = DropRoiBaseline(key);
+                long needed = (long)curLen * sizeof(float);
+                while (RoiDiffSlots.Count >= MaxRoiDiffSlots || _roiDiffBytes + needed > MaxRoiDiffBytes)
+                {
+                    string oldest = null;
+                    long minTick = long.MaxValue;
+                    foreach (var pair in RoiDiffSlots)
+                        if (pair.Value.LastUse < minTick) { oldest = pair.Key; minTick = pair.Value.LastUse; }
+                    float[] evicted = DropRoiBaseline(oldest);
+                    if (evicted.Length >= curLen) buffer = evicted;
+                }
+                if (buffer == null || buffer.Length < curLen || _roiDiffBytes + buffer.LongLength * sizeof(float) > MaxRoiDiffBytes)
+                    buffer = new float[curLen];
+                Buffer.BlockCopy(cur, 0, buffer, 0, curLen * sizeof(float));
+                st = new RoiDiffSlotState { X = region.X + ox, Y = region.Y + oy, W = region.Width, H = region.Height,
+                    Scope = scope, Slot = slot, Target = target, Step = step, Mode = mode, BaselineRgb = buffer, Frames = 1 };
+                RoiDiffSlots[key] = st;
+                _roiDiffBytes += buffer.LongLength * sizeof(float);
                 frames = 1;
             }
             else
@@ -219,6 +252,7 @@ internal static partial class Program
                 }
                 st.Frames = frames;
             }
+            st.LastUse = ++_roiDiffTick;
         }
 
         return Ok(

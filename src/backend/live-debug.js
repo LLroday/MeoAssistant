@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { nowIso, newId } = require('../shared/util');
 const { normalizeFlowSpec, hasFlowSpec } = require('../shared/flow');
+const { validateAcceptanceRules } = require('../shared/acceptance');
 
 const MAX_SESSIONS = 100;
 const DEFAULT_STALE_ACTIVE_MS = 2 * 60 * 60 * 1000; // 2 hours idle without running flow/agent => auto-reap zombie active sessions
@@ -27,11 +28,13 @@ function compactPerfFromProfile(prof) {
   if (!prof || !prof.ok) return null;
   const status = String(prof.status || '').toLowerCase();
   const failedSteps = Number(prof.failed_steps || 0);
-  const healthy = failedSteps === 0 && !['failed', 'error', 'stopped'].includes(status);
   return {
     run_id: prof.run_id || '',
+    flow_id: prof.flow_id || '',
     status,
-    healthy,
+    healthy: isPerfHealthy(prof),
+    dry_run: Boolean(prof.dry_run),
+    acceptance_status: prof.acceptance_status || 'unchecked',
     elapsed_ms: Number(prof.elapsed_ms || 0),
     total_steps: Number(prof.total_steps || 0),
     total_node_ms: Number(prof.total_node_ms || 0),
@@ -52,29 +55,30 @@ function isPerfHealthy(perf, outcome = '') {
   if (!perf) return false;
   const out = String(outcome || '').trim().toLowerCase();
   if (['failed', 'error', 'stalled', 'stopped'].includes(out)) return false;
-  if (perf.healthy === false) return false;
-  if (Number(perf.failed_steps || 0) > 0) return false;
-  if (['failed', 'error', 'stopped'].includes(String(perf.status || '').toLowerCase())) return false;
-  return true;
+  if (perf.healthy === false || perf.dry_run || Number(perf.failed_steps || 0) !== 0) return false;
+  if (['pending', 'failed'].includes(perf.acceptance_status)) return false;
+  if (!Number.isFinite(perf.elapsed_ms) || perf.elapsed_ms <= 0) return false;
+  return ['success', 'completed'].includes(String(perf.status || '').toLowerCase());
 }
 
 function normalizeDimensionResults(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const keys = ['intent_alignment', 'live_correctness', 'performance', 'robustness'];
+  if (Object.keys(raw).some(key => !keys.includes(key))) return null;
   const allowed = new Set(['pass', 'warn', 'fail', 'skipped']);
   const out = {};
   let hasAny = false;
   for (const k of keys) {
     const item = raw[k];
-    if (!item) continue;
+    if (!Object.hasOwn(raw, k)) continue;
     if (typeof item === 'string') {
-      out[k] = { status: allowed.has(item) ? item : 'pass', note: '' };
+      out[k] = { status: allowed.has(item) ? item : 'fail', note: '' };
       hasAny = true;
-    } else if (typeof item === 'object') {
-      const st = String(item.status || 'pass').trim().toLowerCase();
+    } else {
+      const st = typeof item?.status === 'string' ? item.status.trim().toLowerCase() : '';
       out[k] = {
-        status: allowed.has(st) ? st : 'pass',
-        note: String(item.note || item.summary || '').trim(),
+        status: allowed.has(st) ? st : 'fail',
+        note: String(item?.note || item?.summary || '').trim(),
       };
       hasAny = true;
     }
@@ -83,38 +87,61 @@ function normalizeDimensionResults(raw) {
 }
 
 function normalizeCriteriaChecks(raw) {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((x) => x && typeof x === 'object')
-    .map((x) => ({
-      criterion: String(x.criterion || x.name || '').trim(),
-      passed: Boolean(x.passed),
-      evidence: String(x.evidence || x.note || '').trim(),
-    }))
-    .filter((x) => x.criterion);
+  const clean = value => typeof value === 'string' ? value.trim() : '';
+  if (raw == null) return [];
+  return (Array.isArray(raw) ? raw : [null]).map(x => ({
+    criterion: clean(x?.criterion || x?.name),
+    passed: x?.passed === true,
+    evidence: clean(x?.evidence || x?.note),
+  }));
 }
 
-function computePerfComparison(baseline, finalPerf, custom = null) {
-  if (custom && typeof custom === 'object' && !Array.isArray(custom)) {
-    return {
-      baseline_elapsed_ms: Number(custom.baseline_elapsed_ms ?? baseline?.elapsed_ms ?? 0),
-      final_elapsed_ms: Number(custom.final_elapsed_ms ?? finalPerf?.elapsed_ms ?? 0),
-      delta_ms: Number(custom.delta_ms ?? ((Number(custom.final_elapsed_ms ?? finalPerf?.elapsed_ms ?? 0)) - (Number(custom.baseline_elapsed_ms ?? baseline?.elapsed_ms ?? 0)))),
-      speedup_pct: Number(custom.speedup_pct ?? 0),
-      note: String(custom.note || '').trim(),
-    };
+function verificationIssues(session, run) {
+  const spec = session.spec_snapshot || {};
+  const issues = validateAcceptanceRules(spec.acceptance_rules);
+  if (!run || run.run_id !== session.last_run_id || run.flow_id !== session.flow_id) {
+    issues.push('缺少当前任务流的运行记录');
+  } else if (run.status !== 'success' || run.dry_run || run.replay) {
+    issues.push('需要一次成功完成的实跑，试运行、回放或未完成的运行不能结案');
+  } else if (run.started_at && run.started_at < Date.parse(session.created_at)) {
+    issues.push('这次运行早于当前调试会话，请重新运行');
+  } else {
+    const acceptance = run.acceptance;
+    if (['pending', 'failed'].includes(acceptance?.status)) issues.push('目标验收未通过或仍待人工核实');
+    // A changed or removed rule must not retroactively validate the original contract.
+    if (!issues.length && spec.acceptance_rules?.length) {
+      for (const rule of spec.acceptance_rules) {
+        const check = acceptance?.checks?.find(c => c.id === rule.id);
+        if (acceptance?.status !== 'passed' || check?.status !== 'passed' || !check.evidence ||
+          !Object.entries(rule).every(([key, value]) => check[key] === value)) {
+          issues.push('缺少匹配的验收证据 · ' + rule.label);
+        }
+      }
+    }
   }
-  if (!baseline || !finalPerf || baseline.elapsed_ms <= 0) return null;
-  const baseHealthy = isPerfHealthy(baseline);
-  const finalHealthy = isPerfHealthy(finalPerf);
-  if (!baseHealthy && finalHealthy) {
+  const checks = session.criteria_checks || [];
+  for (const criterion of spec.acceptance_criteria || []) {
+    if (!checks.some(c => c.criterion === criterion)) issues.push('缺少验收项 · ' + criterion);
+  }
+  for (const check of checks) {
+    if (!check.criterion || !check.passed || !check.evidence) issues.push('未通过或缺少证据 · ' + (check.criterion || '无效验收项'));
+  }
+  for (const [key, item] of Object.entries(session.dimension_results || {})) {
+    if (item.status === 'fail') issues.push('审查失败 · ' + key);
+  }
+  return issues;
+}
+
+function computePerfComparison(baseline, finalPerf) {
+  if (!baseline || !finalPerf) return null;
+  if (!isPerfHealthy(baseline) || !isPerfHealthy(finalPerf)) {
     return {
       comparable: false,
       baseline_elapsed_ms: baseline.elapsed_ms,
       final_elapsed_ms: finalPerf.elapsed_ms,
-      delta_ms: finalPerf.elapsed_ms - baseline.elapsed_ms,
+      delta_ms: null,
       speedup_pct: null,
-      note: `基线轮次提前异常中断（${(baseline.elapsed_ms / 1000).toFixed(1)}s, failed_steps=${baseline.failed_steps || 0}），不与完整健康运行（${(finalPerf.elapsed_ms / 1000).toFixed(1)}s）直接计算提速比`,
+      note: '基线或最终轮次未完整通过，缺少可比较的实跑耗时证据',
     };
   }
   if (baseline.run_id && baseline.run_id === finalPerf.run_id) {
@@ -308,6 +335,9 @@ function createLiveDebugManager({
     }
     if (Array.isArray(sp.acceptance_criteria) && sp.acceptance_criteria.length) {
       lines.push(`- **验收清单**：${sp.acceptance_criteria.map((c, i) => `${i + 1}) ${c}`).join('；')}`);
+    }
+    if (Array.isArray(sp.acceptance_rules) && sp.acceptance_rules.length) {
+      lines.push('- 运行报告中的目标验收应全部通过，人工项需由用户核实。请检查 ' + JSON.stringify(sp.acceptance_rules));
     }
     if (sp.target_cycle_sec > 0) {
       lines.push(`- **性能目标**：单轮期望耗时 <= ${sp.target_cycle_sec}s`);
@@ -543,15 +573,63 @@ function createLiveDebugManager({
     return { ok: true, session: getSession(session.id) || session };
   }
 
+  function updateReview(session, runId, payload) {
+    if (session.last_run_id !== runId) {
+      session.criteria_checks = [];
+      session.dimension_results = null;
+    }
+    session.last_run_id = runId;
+    if (payload.criteria_checks != null) {
+      const incoming = normalizeCriteriaChecks(payload.criteria_checks);
+      // Partial follow-up submissions must not erase failures for the same run.
+      const updated = new Set(incoming.map(c => c.criterion));
+      const unresolved = (session.criteria_checks || []).filter(c => (!c.passed || !c.evidence) && !updated.has(c.criterion));
+      session.criteria_checks = [...unresolved, ...incoming];
+    }
+    if (payload.dimension_results != null) {
+      const dimensions = normalizeDimensionResults(payload.dimension_results);
+      session.dimension_results = {
+        ...session.dimension_results,
+        ...(dimensions || { live_correctness: { status: 'fail', note: '审查维度无效' } }),
+      };
+    }
+    session.verification_issues = [];
+    if (payload.outcome === 'verified' || payload.status === 'verified') {
+      const run = runId && runner?.getRun?.(runId);
+      session.verification_issues = verificationIssues(session, run);
+    }
+  }
+
+  function updatePerformance(session, runId, outcome) {
+    const profile = runId ? compactPerfFromProfile(runner?.getRunPerfProfile?.(runId)) : null;
+    if (profile) {
+      const sameFlow = !profile.flow_id || profile.flow_id === session.flow_id;
+      const healthy = sameFlow && isPerfHealthy(profile, outcome);
+      profile.healthy = healthy;
+      if (!session.baseline_perf) {
+        session.baseline_perf = profile;
+      } else if (!isPerfHealthy(session.baseline_perf) && healthy) {
+        // GAP-72: Promote the first healthy run so an early crash never skews speedup.
+        if (!session.first_unhealthy_perf) session.first_unhealthy_perf = session.baseline_perf;
+        session.baseline_perf = profile;
+      }
+    }
+    session.final_perf = profile;
+    session.perf_comparison = computePerfComparison(session.baseline_perf, profile);
+    return profile;
+  }
+
   function recordRound(sessionId, payload = {}) {
     const session = getSession(sessionId);
     if (!session) return { ok: false, error: `实机调试会话不存在: ${sessionId}` };
+    if (payload.outcome !== undefined && !['verified', 'fixed', 'stalled', 'failed', 'no_fix'].includes(payload.outcome)) {
+      return { ok: false, error: 'outcome 必须为 verified、fixed、stalled、failed 或 no_fix' };
+    }
 
     const roundNum = (session.rounds?.length || 0) + 1;
     const runId = String(payload.run_id || '');
-    const perfProf = (runId && runner && typeof runner.getRunPerfProfile === 'function')
-      ? compactPerfFromProfile(runner.getRunPerfProfile(runId))
-      : null;
+    updateReview(session, runId, payload);
+    const blocked = session.verification_issues.length > 0;
 
     const allowedCat = new Set(['bugfix', 'strategy_alignment', 'speed_opt', 'robustness', 'verified']);
     const rawCat = String(payload.category || '').trim().toLowerCase();
@@ -562,30 +640,22 @@ function createLiveDebugManager({
     const entry = {
       round: roundNum,
       run_id: runId,
-      outcome: String(payload.outcome || 'fixed'), // 'verified' | 'fixed' | 'stalled' | 'failed' | 'no_fix'
-      category,
+      outcome: blocked ? 'no_fix' : payload.outcome || 'fixed',
+      category: blocked && category === 'verified' ? 'bugfix' : category,
+      verification_issues: session.verification_issues,
       root_cause_node: String(payload.root_cause_node || ''),
       diagnosis: String(payload.diagnosis || '').trim(),
       fix_summary: String(payload.fix_summary || '').trim(),
       touched_flows: Array.isArray(payload.touched_flows) ? payload.touched_flows.map(String) : [],
-      perf_summary: perfProf,
+      perf_summary: updatePerformance(session, runId, blocked && runner?.getRun ? 'failed' : payload.outcome),
       ts: nowIso(),
     };
     session.rounds = [...(session.rounds || []), entry];
     session.current_round = roundNum;
-    if (entry.run_id) session.last_run_id = entry.run_id;
-    if (perfProf) {
-      const curHealthy = isPerfHealthy(perfProf, entry.outcome);
-      const tagged = { ...perfProf, healthy: curHealthy };
-      if (!session.baseline_perf) {
-        session.baseline_perf = tagged;
-      } else if (!isPerfHealthy(session.baseline_perf) && curHealthy) {
-        // GAP-72: Promote the first healthy run to baseline_perf so an early crash never skews speedup metrics
-        if (!session.first_unhealthy_perf) session.first_unhealthy_perf = session.baseline_perf;
-        session.baseline_perf = tagged;
-      }
-      session.final_perf = tagged;
-      session.perf_comparison = computePerfComparison(session.baseline_perf, session.final_perf);
+    if (blocked || session.status === 'verified' || session.status === 'partial') {
+      session.status = blocked ? 'partial' : 'active';
+      session.finished_at = blocked ? nowIso() : null;
+      session.final_summary = session.verification_issues.join('；');
     }
 
     const budgetExhausted = roundNum >= session.max_rounds && entry.outcome !== 'verified';
@@ -610,36 +680,16 @@ function createLiveDebugManager({
     final_run_id = '',
     dimension_results = null,
     criteria_checks = null,
-    perf_comparison = null,
   } = {}) {
     const session = getSession(sessionId);
     if (!session) return { ok: false, error: `实机调试会话不存在: ${sessionId}` };
     const allowed = new Set(['verified', 'partial', 'stopped', 'failed']);
-    session.status = allowed.has(status) ? status : 'verified';
-    session.final_summary = String(summary || session.final_summary || '实机盯屏自愈会话已结束').trim();
-    if (final_run_id) {
-      session.last_run_id = String(final_run_id);
-      if (runner && typeof runner.getRunPerfProfile === 'function') {
-        const fp = compactPerfFromProfile(runner.getRunPerfProfile(session.last_run_id));
-        if (fp) {
-          const curHealthy = isPerfHealthy(fp, session.status);
-          const tagged = { ...fp, healthy: curHealthy };
-          if (!session.baseline_perf) {
-            session.baseline_perf = tagged;
-          } else if (!isPerfHealthy(session.baseline_perf) && curHealthy) {
-            if (!session.first_unhealthy_perf) session.first_unhealthy_perf = session.baseline_perf;
-            session.baseline_perf = tagged;
-          }
-          session.final_perf = tagged;
-        }
-      }
-    }
-    const normDims = normalizeDimensionResults(dimension_results);
-    if (normDims) session.dimension_results = normDims;
-    const normCrit = normalizeCriteriaChecks(criteria_checks);
-    if (normCrit.length) session.criteria_checks = normCrit;
-    const comp = computePerfComparison(session.baseline_perf, session.final_perf, perf_comparison);
-    if (comp) session.perf_comparison = comp;
+    updateReview(session, String(final_run_id || session.last_run_id || ''), { status, criteria_checks, dimension_results });
+    const blocked = session.verification_issues.length > 0;
+    session.status = allowed.has(status) && !blocked ? status : 'partial';
+    session.final_summary = blocked ? '验收未通过 · ' + session.verification_issues.join('；')
+      : String(summary || '实机盯屏自愈会话已结束').trim();
+    updatePerformance(session, session.last_run_id, session.status === 'verified' ? 'verified' : 'failed');
 
     session.finished_at = nowIso();
     const saved = saveSession(session);

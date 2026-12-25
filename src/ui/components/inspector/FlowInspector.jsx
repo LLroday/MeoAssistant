@@ -4,9 +4,11 @@ import {
   AlertTriangle, CheckCircle2, ShieldAlert, Eye, Sliders, Variable, Settings2, Info, Wrench,
   BookMarked, ExternalLink, Lock,
 } from 'lucide-react';
+import { reclassifyFlowConfig } from '../../../shared/config-tier.js';
 import { api } from '../../api.js';
 import { formatAgo, uid, windowLabel } from '../../helpers.js';
 import OptionSchemaEditor from './OptionSchemaEditor.jsx';
+import AcceptanceRulesEditor from './AcceptanceRulesEditor.jsx';
 import { ConditionFields } from './ReactorRulesEditor.jsx';
 import { Select, WindowSelectInput } from '../common/Select.jsx';
 
@@ -35,6 +37,7 @@ export default function FlowInspector({
   onUpdateFlow,
   onRefreshWindows,
   onRestoredFlow,
+  prepareRestore,
   onFocusNode,
   onPickRegion,
   onOpenKnowledge,
@@ -42,6 +45,7 @@ export default function FlowInspector({
 }) {
   const [openMap, setOpenMap] = useState({
     basic: true,
+    acceptance: Boolean(flow?.spec?.acceptance_rules?.length),
     options: true,
     params: false,
     vars: false,
@@ -106,76 +110,18 @@ export default function FlowInspector({
   const updateSettings = (patch) => onUpdateFlow((f) => ({ ...f, settings: { ...(f.settings || {}), ...patch } }));
   const updateSup = (patch) => onUpdateFlow((f) => ({ ...f, supervisor: { ...(f.supervisor || {}), ...patch } }));
 
-  const rewriteRefDeep = (val, rx, toPrefix) => {
-    if (typeof val === 'string') return val.replace(rx, `${toPrefix}.$1`);
-    if (Array.isArray(val)) return val.map((item) => rewriteRefDeep(item, rx, toPrefix));
-    if (val && typeof val === 'object') {
-      const out = {};
-      for (const [k, v] of Object.entries(val)) out[k] = rewriteRefDeep(v, rx, toPrefix);
-      return out;
-    }
-    return val;
-  };
-
   const moveConfigItem = (fromTier, idx) => {
-    const srcList = fromTier === 'option' ? (flow.options || []) : (flow.params || []);
-    const item = srcList[idx];
+    const item = (fromTier === 'option' ? flow.options : flow.params)?.[idx];
     if (!item?.key) return;
-    const key = String(item.key).trim();
-    const fromPrefix = fromTier === 'option' ? 'opt' : 'param';
-    const toPrefix = fromTier === 'option' ? 'param' : 'opt';
-    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const rx = new RegExp(`(?<![A-Za-z0-9_$\\u4e00-\\u9fa5.])${fromPrefix}\\.(${escaped})(?![A-Za-z0-9_$\\u4e00-\\u9fa5])`, 'gu');
-
-    onUpdateFlow((f) => {
-      const next = {
-        ...f,
-        options: [...(f.options || [])],
-        params: [...(f.params || [])],
-        option_values: { ...(f.option_values || {}) },
-        param_values: { ...(f.param_values || {}) },
-      };
-      if (fromTier === 'option') {
-        next.options = next.options.filter((_, i) => i !== idx);
-        next.params = [...next.params.filter((p) => p?.key !== key), item];
-        if (Object.prototype.hasOwnProperty.call(next.option_values, key)) {
-          next.param_values[key] = next.option_values[key];
-          delete next.option_values[key];
-        }
-      } else {
-        next.params = next.params.filter((_, i) => i !== idx);
-        next.options = [...next.options.filter((o) => o?.key !== key), item];
-        if (Object.prototype.hasOwnProperty.call(next.param_values, key)) {
-          next.option_values[key] = next.param_values[key];
-          delete next.param_values[key];
-        }
-      }
-      if (Array.isArray(next.nodes)) {
-        next.nodes = next.nodes.map((n) => {
-          const nv = n.values ? rewriteRefDeep(n.values, rx, toPrefix) : n.values;
-          let nt = n.type;
-          if (fromTier === 'option' && nt === 'var.option' && String(nv?.key || '').trim() === key) nt = 'var.param';
-          else if (fromTier === 'param' && nt === 'var.param' && String(nv?.key || '').trim() === key) nt = 'var.option';
-          return { ...n, type: nt, values: nv };
-        });
-      }
-      if (next.target?.window_title) {
-        next.target = { ...next.target, window_title: next.target.window_title.replace(rx, `${toPrefix}.$1`) };
-      }
-      if (typeof next.script === 'string') {
-        next.script = next.script.replace(rx, `${toPrefix}.$1`);
-      }
-      if (Array.isArray(next.watchers)) {
-        next.watchers = next.watchers.map((w) => (w?.when ? { ...w, when: rewriteRefDeep(w.when, rx, toPrefix) } : w));
-      }
-      return next;
+    const target = fromTier === 'option' ? 'param' : 'option';
+    let result;
+    const changed = onUpdateFlow(current => {
+      const next = structuredClone(current);
+      result = reclassifyFlowConfig(next, item.key, target);
+      return result.ok ? next : current;
     });
-    toast?.(
-      fromTier === 'option'
-        ? `已将「${item.label || key}」移至流程参数，并同步更新引用为 param.${key}`
-        : `已将「${item.label || key}」提升为运行策略，并同步更新引用为 opt.${key}`,
-      'success',
-    );
+    if (result?.error) return toast?.(result.error, 'error');
+    if (changed) toast?.(`已迁移「${item.label || item.key}」，同步更新 ${target === 'param' ? 'param' : 'opt'}.${item.key} 的引用。`, 'success');
   };
 
   const addVar = () => {
@@ -216,7 +162,9 @@ export default function FlowInspector({
   const restoreVersion = async (ts) => {
     if (!window.confirm(`确定恢复到历史快照 ${ts}？当前状态会自动备份为新快照。`)) return;
     try {
-      const res = await api.restoreFlowHistory(flow.id, ts);
+      const ready = await prepareRestore(flow.id);
+      if (!ready) return;
+      const res = await api.restoreFlowHistory(flow.id, ts, ready.revision);
       toast?.('已恢复历史版本', 'success');
       onRestoredFlow?.(res.flow, res.validation);
       void loadHistory();
@@ -297,7 +245,7 @@ export default function FlowInspector({
             className="textarea mono"
             rows={2}
             value={Array.isArray(flow.bundle_files) ? flow.bundle_files.join('\n') : ''}
-            placeholder={'如 ap_sweep/routes/*\nap_sweep/teleports.json\nap_sweep/maps/*_d8.png'}
+            placeholder={'如 workspace/routes/*\nworkspace/teleports.json\nworkspace/maps/*_d8.png'}
             onChange={(e) => {
               const list = e.target.value
                 .split(/\r?\n/)
@@ -307,6 +255,10 @@ export default function FlowInspector({
             }}
           />
         </div>
+      </Section>
+
+      <Section id="acceptance" title="目标验收" icon={CheckCircle2} badge={flow.spec?.acceptance_rules?.length || 0} openMap={openMap} toggle={toggle}>
+        <AcceptanceRulesEditor flow={flow} onChange={rules => onUpdateFlow(f => ({ ...f, spec: { ...f.spec, acceptance_rules: rules } }))} />
       </Section>
 
       <Section id="options" title="运行策略 (opt)" icon={Sliders} badge={(flow.options || []).length} openMap={openMap} toggle={toggle}>

@@ -4,27 +4,32 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { exec, spawn } = require('node:child_process');
 const winhelper = require('../engine/winhelper');
+const { createScanScope } = require('../engine/scan-scope');
 const visionBackend = require('../engine/vision-backend');
 const cdp = require('../engine/cdp');
-const { loadApCatalog } = require('../shared/ap-catalog');
-const { ocrPng, ocrFile, ocrShm, getOcrStatus, ocrAvailable, shutdown: ocrShutdown } = require('../engine/ocr');
+const { createPerceptionHost } = require('./perception-host');
+const { saveOcrCrop, readCaptureLines } = require('../engine/capture-ocr');
+const { ocrPng, ocrFile, getOcrStatus, shutdown: ocrShutdown } = require('../engine/ocr');
 const { Executor, RunRuntime } = require('../engine/executor');
-const { safeValue, renderTemplate } = require('../shared/util');
-const { isExpr, exprSource, evaluate } = require('../shared/expr');
+const { safeValue } = require('../shared/util');
+const { inputModes } = require('../shared/input-contract');
+const { resolveWindowTitleExpr } = require('../engine/window-target');
 const { effectiveOptions, effectiveParams, splitOverrides } = require('../shared/options');
 const { createMockCaptureBackend } = require('../engine/mock-capture');
 const { computeCoordScale, toPhysicalPoint, toLogicalPoint, toPhysicalRegion, toLogicalOcrLines } = require('../engine/coord-space');
-const { buildScanChecks, scaleScanResults } = require('../engine/scan-utils');
-const { createGridBoard } = require('../engine/ui-grid-board');
-const { runScriptBody } = require('../engine/sandbox');
 const { StopRun } = require('../engine/primitives');
+const { createRunAdmission } = require('./run-admission');
+const { createAcceptanceSnapshot, trackArtifact, finishAcceptance, createRunAcceptanceStore } = require('./run-acceptance');
 const { resolveProbeWindow } = require('./probe-window');
 
+const { noteFailure, releaseRunDevices, sendFinishedNotification } = require('./run-finalization');
 const IMMEDIATE_EVENT_TYPES = new Set(['run_started', 'run_finished', 'paused', 'resumed', 'queued']);
 const COALESCE_EVENT_TYPES = new Set(['node_enter', 'node_exit', 'edge']);
 
-function createRunner({ storage, configStore, llm, broadcast, sidecarStore = null, notificationService = null, childSessionManager = null, uiGraphStore = null }) {
+function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecarStore = null, notificationService = null, childSessionManager = null, uiGraphStore = null, registerHotkeys = true }) {
   const runs = new Map();
+  const admission = createRunAdmission(runs);
+  let autoTasks = null;
   let activeRunId = null;
   let runCounter = 0;
   const eventListeners = new Set();
@@ -62,8 +67,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
   }
 
   // Template & source image cache tracking per winhelper process lifecycle
-  let sentTemplateKeys = new Set();
-  let sentSourceKeys = new Set();
+  const sentTemplateKeys = require('../engine/image-cache').templateKeys();
   let lastHelperRestart = winhelper.restartCount();
 
   function trackRunCapture(run, capId) {
@@ -71,6 +75,10 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     if (!run || id <= 0) return;
     run.lastCaptureId = id;
     if (run.mockCapture || !Array.isArray(run.recentCaptureIds)) return;
+    if (run.captureGeneration !== winhelper.restartCount()) {
+      run.recentCaptureIds.length = 0;
+      run.captureGeneration = winhelper.restartCount();
+    }
     if (run.recentCaptureIds[run.recentCaptureIds.length - 1] !== id) {
       run.recentCaptureIds.push(id);
     }
@@ -82,8 +90,9 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     }
   }
 
-  function releaseRunCaptures(run) {
+  async function releaseRunCaptures(run) {
     if (!run) return;
+    await Promise.all([run.scanScope?.reset(), run.childScanScope?.reset()]).catch(e => console.warn('roi_diff_reset', e.message));
     const ids = new Set();
     if (Array.isArray(run.recentCaptureIds)) {
       for (const cid of run.recentCaptureIds) {
@@ -93,10 +102,10 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     }
     if (Number(run.lastCaptureId) > 0) ids.add(Number(run.lastCaptureId));
     run.lastCaptureId = 0;
-    if (run.mockCapture || shuttingDown) return;
-    for (const cid of ids) {
-      void winhelper.call('release_capture', { captureId: cid }, 2000).catch(() => {});
-    }
+    if (run.mockCapture || shuttingDown || !winhelper.isRunning() || run.captureGeneration !== winhelper.restartCount()) return;
+    const results = await Promise.allSettled([...ids].map(captureId => winhelper.call('release_capture', { captureId }, 2000)));
+    const failure = results.find(r => r.status === 'rejected');
+    if (failure) throw failure.reason;
   }
 
   function cancelIdleMemoryTrim() {
@@ -111,17 +120,17 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     const clearCaches = Boolean(opts.clearCaches);
     const keepCaptures = Math.max(0, Number(opts.keepCaptures || 0));
     const releaseCaptureDevices = opts.releaseCaptureDevices !== false;
-    const helperRes = await winhelper.call('trim_memory', {
+    const helperRes = winhelper.isRunning() ? await winhelper.call('trim_memory', {
       keepCaptures,
       clearCaches,
       clearFftCache: opts.clearFftCache !== false,
       releaseCaptureDevices,
       compactLoh: opts.compactLoh !== false,
       trimWorkingSet: opts.trimWorkingSet !== false,
-    }, 8000).catch((e) => ({ ok: false, error: e?.message || String(e) }));
+    }, 8000).catch((e) => ({ ok: false, error: e?.message || String(e) }))
+      : { ok: true, skipped: true, running: false };
     if (clearCaches) {
-      sentTemplateKeys = new Set();
-      sentSourceKeys = new Set();
+      sentTemplateKeys.clear();
     }
     const proRes = visionBackend.isProRunning()
       ? await visionBackend.trimProMemory({
@@ -131,15 +140,16 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         trimWorkingSet: opts.trimWorkingSet !== false,
       }).catch((e) => ({ ok: false, error: e?.message || String(e) }))
       : { ok: true, skipped: true, running: false };
-    return { ok: true, winhelper: helperRes, visionpro: proRes };
+    return { ok: helperRes?.ok === true && proRes?.ok === true, winhelper: helperRes, visionpro: proRes };
   }
 
   function scheduleIdleMemoryTrim(delayMs = 2500) {
     cancelIdleMemoryTrim();
     if (shuttingDown) return;
+    const generation = winhelper.restartCount();
     idleTrimTimer = setTimeout(() => {
       idleTrimTimer = null;
-      if (shuttingDown) return;
+      if (shuttingDown || generation !== winhelper.restartCount()) return;
       if (activeRunObjects().length > 0) return;
       void trimMemory({ keepCaptures: 0, clearCaches: false, clearFftCache: true, releaseCaptureDevices: true });
     }, Math.max(200, Number(delayMs) || 2500));
@@ -149,8 +159,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
   function syncTemplateCache() {
     const cur = winhelper.restartCount();
     if (cur !== lastHelperRestart) {
-      sentTemplateKeys = new Set();
-      sentSourceKeys = new Set();
+      sentTemplateKeys.clear();
       lastHelperRestart = cur;
     }
   }
@@ -219,10 +228,12 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         version: 1,
         run_id: run.record.run_id,
         flow_id: run.record.flow_id,
+        flow_revision: run.record.flow_revision,
         flow_name: run.record.flow_name,
         project: run.record.project || 'global',
         flow_kind: run.record.flow_kind || 'sub',
         status: run.record.status,
+        acceptance: run.record.acceptance,
         dry_run: Boolean(run.record.dry_run),
         execution_mode: run.record.execution_mode || 'local',
         started_at: run.record.started_at,
@@ -237,7 +248,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         key_logs: keyLogs,
         artifacts: run.artifacts || [],
       }, null, 2), 'utf8');
-    } catch { /* ignore persistence failure */ }
+    } catch (error) { noteFailure(run, '保存运行报告', error); }
   }
 
   // Event batching queue (50 ms)
@@ -349,10 +360,12 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     return {
       run_id: record.run_id,
       flow_id: record.flow_id,
+      flow_revision: record.flow_revision,
       flow_name: record.flow_name,
       project: record.project || 'global',
       flow_kind: record.flow_kind || 'sub',
       status: record.status,
+      acceptance: record.acceptance,
       dry_run: record.dry_run,
       started_at: record.started_at,
       finished_at: record.finished_at,
@@ -572,6 +585,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       rec.finished_at = now;
       rec.error = event.error || null;
       rec.steps = event.steps ?? rec.steps;
+      event.acceptance = finishAcceptance(run);
       rec.current_node = null;
       st.current_node = null;
       st.current_entered_at = null;
@@ -616,11 +630,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     if (!childSessionRef) {
       throw new Error('引擎未初始化 Windows 子会话管理器，无法切换至子会话模式');
     }
-    const activeList = activeRunObjects().filter((r) => !r.record.dry_run && r !== run);
-    const csOther = activeList.find((r) => Boolean(r.childBridge) || (r.record.execution_mode || 'local') === 'child_session');
-    if (csOther) {
-      throw new Error(`Windows 子会话内已有任务「${csOther.record.flow_name}」正在运行（同一时刻子会话仅支持串行执行一个任务）`);
-    }
+    admission.checkOwnership({ executionMode: 'child_session' }, run);
     const pingRes = await childSessionRef.ping().catch(() => ({ connected: false }));
     if (!pingRes?.connected) {
       const csCfg = childSessionRef.getConfig?.() || {};
@@ -631,10 +641,12 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         throw new Error('Windows 子会话代理未连接，请先前往「子会话」页面检测环境并连接子会话');
       }
     }
-    run.childBridge = childSessionRef.createBridge();
-    if (typeof childSessionRef.notifyRunStarted === 'function') {
-      childSessionRef.notifyRunStarted();
-    }
+    if (run.runtime.abort || !run.ownsResources) throw new StopRun();
+    if (run.childBridge) return run.childBridge;
+    admission.checkOwnership({ executionMode: 'child_session' }, run);
+    const bridge = childSessionRef.createBridge();
+    childSessionRef.notifyRunStarted?.();
+    run.childBridge = bridge;
     if (!run.childHeartbeatTimer && !run.record.dry_run) {
       run.childHeartbeatTimer = setInterval(() => {
         if (!['running', 'paused'].includes(run.record.status)) {
@@ -649,10 +661,28 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
   }
 
   function makeHost(run) {
+    run.scanScope ||= createScanScope(winhelper);
     let cs = (run.activeSessionMode || run.record.execution_mode) === 'child_session'
       ? (run.childBridge || null)
       : null;
     return {
+      ...createPerceptionHost({ storage, configStore, useShm: () => !cs, templates: sentTemplateKeys }),
+      bindRelease(kind, key, mode, hwnd = 0, useScancode = true) {
+        // Capture this bridge now. A later withSession() must not redirect up.
+        const bridge = cs;
+        if (kind === 'mouse') return () => bridge
+          ? bridge.mouseButton(key, 'up') : winhelper.call('mouse_button', { button: key, mode: 'up' });
+        if (mode === 'background_msg') return () => bridge
+          ? bridge.bgKey(hwnd, key, 'up', 0, 1) : winhelper.call('bg_key', { hwnd, key, mode: 'up' });
+        return () => bridge ? bridge.key(key, 'up', 0, 1, useScancode)
+          : winhelper.call('key', { key, mode: 'up', useScancode });
+      },
+      claimForeground() {
+        if (cs || run.record.dry_run || run.ownsForeground) return;
+        if (!run.ownsResources || run.runtime.abort) throw new StopRun();
+        admission.checkOwnership({ executionMode: 'local', inputMode: 'foreground' }, run);
+        run.ownsForeground = true;
+      },
       async ensureSessionMode(targetMode = 'local') {
         const mode = String(targetMode || 'local').trim().toLowerCase() === 'child_session'
           ? 'child_session'
@@ -663,6 +693,10 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           }
           cs = run.childBridge || null;
         } else {
+          if (!run.record.dry_run && run.record.input_mode === 'foreground' && !run.ownsForeground) {
+            admission.checkOwnership({ executionMode: 'local', inputMode: 'foreground' }, run);
+            run.ownsForeground = true;
+          }
           cs = null;
         }
         run.activeSessionMode = mode;
@@ -696,14 +730,14 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         }
         if (res && res.hwnd && !run.record.dry_run) {
           const nextKey = cs ? `child:hwnd:${res.hwnd}` : `hwnd:${res.hwnd}`;
-          for (const other of activeRunObjects()) {
-            if (other !== run && !other.record.dry_run && other.resourceKey === nextKey) {
-              throw new Error(`目标窗口「${res.title}」正由并行任务「${other.record.flow_name}」操控中`);
-            }
-          }
+          admission.checkOwnership({ resourceKey: nextKey, label: res.title }, run);
           if (!cs) run.resourceKey = nextKey;
         }
         return res;
+      },
+      async inspectUiControls(args, signal) {
+        if (cs || run.record.dry_run) throw new Error('只支持本机实跑读取窗口控件');
+        return require('./ui-automation').inspectUiControls(args, { signal });
       },
       async windowInfo(hwnd) {
         const res = cs ? await cs.windowInfo(hwnd) : await winhelper.call('window_info', { hwnd });
@@ -772,14 +806,15 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       async scan(params = {}) {
         syncTemplateCache();
         const t0 = Date.now();
-        let scanParams = params;
-        let ephemeralCsCapId = 0;
         if (cs && !params.captureId) {
-          const cap = await this.captureClient(params.hwnd || 0, params.mode || 'auto');
-          if (!cap || !cap.captureId) throw new Error('子会话截屏失败，无法执行画面检测');
-          scanParams = { ...params, captureId: cap.captureId, hwnd: 0 };
-          if (params.ephemeral !== false) ephemeralCsCapId = cap.captureId;
+          const res = await require('./child-scan').scanChild({ run, bridge: cs, params, host: this });
+          if (res.captureId) trackRunCapture(run, res.captureId);
+          recordCaptureTiming(run, res.capture_ms ?? (Date.now() - t0));
+          return res;
         }
+        const target = [cs ? 'child' : run.activeSessionMode || run.record.execution_mode,
+          params.childTarget || params.hwnd || run.cdpResourceKey || run.resourceKey || ''].join(':');
+        const scanParams = run.scanScope.stamp(params, target);
         const origChecks = Array.isArray(scanParams.checks) ? scanParams.checks : [];
         const strippedChecks = origChecks.map((c) => {
           if (c && c.kind === 'template' && c.templateKey && sentTemplateKeys.has(c.templateKey)) {
@@ -813,28 +848,12 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
             return res;
           }
           throw e;
-        } finally {
-          if (ephemeralCsCapId > 0) {
-            void winhelper.call('release_capture', { captureId: ephemeralCsCapId }, 2000).catch(() => {});
-          }
         }
       },
-      async encodeCapture(captureId, region, maxWidth, format, quality) {
-        const res = await winhelper.call('encode', {
-          captureId,
-          region: region || '',
-          maxWidth: maxWidth || 0,
-          format: format || 'png',
-          quality: quality || 90,
-        }, 30000);
-        return { data: res.png, width: res.width, height: res.height };
-      },
       async saveCapture(base64, name) {
+        if (run.record.dry_run) return { ok: true, dryRun: true, name: '', url: '' };
         const saved = await storage.saveCaptureBase64(base64, name || '');
         return { ok: true, ...saved };
-      },
-      async readAsset(name) {
-        return storage.readAsset(name);
       },
       async loadFlow(flowId) {
         return storage.loadFlow(flowId);
@@ -848,6 +867,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         return llm.chat(p, messages, opts.tools || null, {
           temperature: opts.temperature,
           maxTokens: opts.maxTokens,
+          signal: opts.signal,
         });
       },
       async requestReview(payload = {}) {
@@ -875,77 +895,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           strictProfile: Boolean(extra.strictProfile),
         });
       },
-      async saveOcrCrop(captureId, region = '', scale = 0, pad = undefined, outPath = '', preprocessOpts = null) {
-        const params = { captureId, region: region || '', scale: Number(scale) || 0 };
-        if (pad !== undefined && pad !== null && pad !== '') params.pad = Number(pad);
-        if (outPath) params.outPath = outPath;
-        if (preprocessOpts && typeof preprocessOpts === 'object') {
-          if (preprocessOpts.preprocess) params.preprocess = String(preprocessOpts.preprocess);
-          if (preprocessOpts.invert) params.invert = true;
-          if (Number(preprocessOpts.contrast) > 0) params.contrast = Number(preprocessOpts.contrast);
-        }
-        return winhelper.call('save_ocr_crop', params, 30000);
-      },
-      async ocrCapture(captureId, region = '', scale = 0, pad = undefined, lang = '', preprocessOpts = null) {
-        const cfgSettings = configStore.getSettings?.() || {};
-        const pp = (preprocessOpts && typeof preprocessOpts === 'object') ? preprocessOpts : {};
-        const reqProfile = String(pp.profile || 'auto').trim().toLowerCase();
-        const ocrBackend = String(cfgSettings.ocr_backend || 'auto').trim().toLowerCase();
-
-        // GAP-95: Zero-copy Shared Memory path for local ONNX OCR (avoids temp PNG encode/disk I/O)
-        if (!cs && ocrBackend !== 'winrt' && reqProfile !== 'vlm' && visionBackend.isProAvailable(cfgSettings.vision_pro_path || '')) {
-          try {
-            const shm = await winhelper.call('export_capture_shm', {
-              captureId: Number(captureId) || 0,
-              region: String(region || ''),
-              slot: 'ocr',
-            }, 8000);
-            if (shm && shm.ok && shm.shmName) {
-              const regParts = String(region || '').split(/[,;\s]+/).map(Number).filter(Number.isFinite);
-              const ox = regParts.length === 4 ? Math.round(regParts[0]) : 0;
-              const oy = regParts.length === 4 ? Math.round(regParts[1]) : 0;
-              const effScale = Number(scale) > 0 ? Number(scale) : (regParts.length === 4 && Math.min(shm.width, shm.height) < 60 ? 2 : 1);
-              const effPad = (pad !== undefined && pad !== null && pad !== '') ? Number(pad) : (regParts.length === 4 ? 8 : 0);
-              const shmRes = await ocrShm(shm.shmName, {
-                offsetX: ox,
-                offsetY: oy,
-                scale: effScale,
-                pad: effPad,
-                lang: lang || '',
-                backend: ocrBackend,
-                modelDir: cfgSettings.ocr_model_dir || '',
-                accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
-                visionProPath: cfgSettings.vision_pro_path || '',
-                profile: reqProfile,
-                strictProfile: Boolean(pp.strictProfile),
-                preprocess: pp.preprocess || '',
-                invert: Boolean(pp.invert),
-                contrast: Number(pp.contrast) || 0,
-              });
-              if (shmRes && shmRes.ok) return shmRes;
-              if (shmRes && !shmRes.skipped && pp.strictProfile) return shmRes;
-            }
-          } catch { /* fall through cleanly to disk crop + ocrFile */ }
-        }
-
-        const cropRes = await this.saveOcrCrop(captureId, region, scale, pad, '', pp);
-        return ocrFile(cropRes.path, {
-          offsetX: cropRes.offsetX,
-          offsetY: cropRes.offsetY,
-          scale: cropRes.scale,
-          pad: cropRes.pad,
-          lang: lang || '',
-          keepFile: false,
-          backend: ocrBackend,
-          modelDir: cfgSettings.ocr_model_dir || '',
-          accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
-          visionProPath: cfgSettings.vision_pro_path || '',
-          vlm: cfgSettings.ocr_vlm || null,
-          profile: reqProfile,
-          prompt: pp.prompt || '',
-          strictProfile: Boolean(pp.strictProfile),
-        });
-      },
+      saveOcrCrop,
       async detectGameViewport(captureId) {
         return winhelper.call('detect_game_viewport', { captureId }, 10000);
       },
@@ -975,24 +925,26 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         return res;
       },
       async mouseMove(x, y, duration, opts = null) {
-        const params = { x, y, duration };
+        const params = { x, y, duration, hwnd: opts?.hwnd || 0 };
         if (opts && opts.curve) params.curve = true;
         if (cs) return cs.mouseMove(x, y, duration, opts || {});
         return winhelper.call('mouse_move', params);
       },
-      async mouseRelative(dx, dy, opts = null) {
+      async mouseRelative(dx, dy, opts = null, hwnd = 0) {
         const params = {
+          hwnd,
           dx: Math.round(Number(dx) || 0),
           dy: Math.round(Number(dy) || 0),
           duration: Math.max(0, Number(opts?.duration) || 0),
           steps: Math.max(0, Math.round(Number(opts?.steps) || 0)),
         };
-        if (cs) return cs.moveRelative(params.dx, params.dy, { duration: params.duration, steps: params.steps });
+        if (cs) return cs.moveRelative(params.dx, params.dy, { duration: params.duration, steps: params.steps, hwnd: params.hwnd });
         return winhelper.call('mouse_relative', params);
       },
       async mouseButton(button = 'left', mode = 'tap', opts = null) {
         const params = {
           button: String(button || 'left'),
+          hwnd: opts?.hwnd || 0,
           mode: String(mode || 'tap'),
           hold: Math.max(0, Number(opts?.hold ?? 0.035)),
         };
@@ -1007,9 +959,14 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         return winhelper.call('flash_spike_reset', { slot: String(slot || '') }, 5000);
       },
       async roiDiffReset(slot = '') {
-        return winhelper.call('roi_diff_reset', { slot: String(slot || '') }, 5000);
+        if (cs) {
+          const [local, remote] = await Promise.all([run.scanScope.reset(slot), run.childScanScope?.reset(slot)]);
+          return { ...local, cleared: (local.cleared || 0) + (remote?.cleared || 0) };
+        }
+        return run.scanScope.reset(slot);
       },
       async cursorState(opts = {}) {
+        if (cs) return cs.cursorState(opts);
         return winhelper.call('cursor_state', opts || {}, 4000);
       },
       async audioStart(opts = {}) {
@@ -1084,92 +1041,26 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         if (cs) return cs.bgText(hwnd, text, interval);
         return winhelper.call('bg_text', { hwnd, text, interval });
       },
-      async cdpCapture(cfg) {
-        const t0 = Date.now();
-        const sess = await cdp.getSession(cfg.endpoint, cfg.target, run.cdpTarget || null);
-        run.cdpTarget = sess.target;
-        if (sess.target?.title) {
-          run.stats.last_window_title = sess.target.title;
-          run.record.target_window = sess.target.title;
-        }
-        const shot = await sess.captureScreenshot();
-        const imp = await winhelper.call('import_capture', { data: shot.data }, 30000);
-        if (imp?.captureId) trackRunCapture(run, imp.captureId);
-        recordCaptureTiming(run, Date.now() - t0);
-        return {
-          captureId: imp.captureId,
-          width: imp.width,
-          height: imp.height,
-          client_width: imp.width,
-          client_height: imp.height,
-          title: sess.target?.title || '',
-          cdp: true,
-        };
-      },
-      async cdpScan(cfg, scanParams = {}) {
-        const cap = await this.cdpCapture(cfg);
-        try {
-          return await this.scan({ ...scanParams, captureId: cap.captureId, hwnd: 0 });
-        } finally {
-          if (cap?.captureId && scanParams.ephemeral !== false) {
-            void winhelper.call('release_capture', { captureId: cap.captureId }, 2000).catch(() => {});
-          }
-        }
-      },
-      async cdpClick(cfg, x, y, button, double, hold, opts = null) {
-        const sess = await cdp.getSession(cfg.endpoint, cfg.target, run.cdpTarget || null);
-        run.cdpTarget = sess.target;
-        return sess.click(x, y, button, double, hold, opts || {});
-      },
-      async cdpMove(cfg, x, y, duration) {
-        const sess = await cdp.getSession(cfg.endpoint, cfg.target, run.cdpTarget || null);
-        run.cdpTarget = sess.target;
-        return sess.move(x, y, duration);
-      },
-      async cdpDrag(cfg, x1, y1, x2, y2, duration, button, opts = null) {
-        const sess = await cdp.getSession(cfg.endpoint, cfg.target, run.cdpTarget || null);
-        run.cdpTarget = sess.target;
-        return sess.drag(x1, y1, x2, y2, duration, button, opts || {});
-      },
-      async cdpScroll(cfg, amount, horizontal, x, y) {
-        const sess = await cdp.getSession(cfg.endpoint, cfg.target, run.cdpTarget || null);
-        run.cdpTarget = sess.target;
-        return sess.scroll(amount, horizontal, x, y);
-      },
-      async cdpKey(cfg, key, mode, hold, times) {
-        const sess = await cdp.getSession(cfg.endpoint, cfg.target, run.cdpTarget || null);
-        run.cdpTarget = sess.target;
-        return sess.key(key, mode, hold, times);
-      },
-      async cdpCombo(cfg, combo, hold) {
-        const sess = await cdp.getSession(cfg.endpoint, cfg.target, run.cdpTarget || null);
-        run.cdpTarget = sess.target;
-        return sess.combo(combo, hold);
-      },
-      async cdpText(cfg, text, interval) {
-        const sess = await cdp.getSession(cfg.endpoint, cfg.target, run.cdpTarget || null);
-        run.cdpTarget = sess.target;
-        return sess.typeText(text, interval);
-      },
-      async key(key, mode, hold, times, useScancode) {
-        if (cs) return cs.key(key, mode, hold, times, useScancode);
-        return winhelper.call('key', { key, mode, hold, times, useScancode });
+      ...require('./cdp-host').createCdpHost({ run, admission, trackRunCapture, recordCaptureTiming }),
+      async key(key, mode, hold, times, useScancode, hwnd = 0) {
+        if (cs) return cs.key(key, mode, hold, times, useScancode, hwnd);
+        return winhelper.call('key', { key, mode, hold, times, useScancode, hwnd });
       },
       async getKeyStates(keys) {
         if (cs) return cs.getKeyStates(keys);
         return winhelper.call('get_key_states', { keys: Array.isArray(keys) ? keys : [] }, 3000);
       },
-      async combo(combo, hold, useScancode) {
-        if (cs) return cs.combo(combo, hold, useScancode);
-        return winhelper.call('combo', { combo, hold, useScancode });
+      async combo(combo, hold, useScancode, hwnd = 0) {
+        if (cs) return cs.combo(combo, hold, useScancode, hwnd);
+        return winhelper.call('combo', { combo, hold, useScancode, hwnd });
       },
-      async typeText(text, interval, useScancode) {
-        if (cs) return cs.typeText(text, interval, useScancode);
-        return winhelper.call('text', { text, interval, useScancode });
+      async typeText(text, interval, useScancode, hwnd = 0) {
+        if (cs) return cs.typeText(text, interval, useScancode, hwnd);
+        return winhelper.call('text', { text, interval, useScancode, hwnd });
       },
-      async scroll(amount, horizontal) {
-        if (cs) return cs.scroll(amount, horizontal);
-        return winhelper.call('scroll', { amount, horizontal });
+      async scroll(amount, horizontal, hwnd = 0) {
+        if (cs) return cs.scroll(amount, horizontal, hwnd);
+        return winhelper.call('scroll', { amount, horizontal, hwnd });
       },
       async registerImage(params) {
         syncTemplateCache();
@@ -1201,20 +1092,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           customPath: cfgSettings.vision_pro_path || '',
         };
         const res = await visionBackend.registerImage(payload, vOpts);
-        if (res && res.ok) sentSourceKeys.add(key);
         return res;
-      },
-      async hsvBlobAnalyze(params) {
-        const cfgSettings = configStore.getSettings?.() || {};
-        const vOpts = {
-          mode: params?.backend || cfgSettings.vision_backend || 'auto',
-          customPath: cfgSettings.vision_pro_path || '',
-        };
-        return visionBackend.hsvBlobAnalyze(params || {}, vOpts);
-      },
-      async featureMatch(params) {
-        const cfgSettings = configStore.getSettings?.() || {};
-        return visionBackend.featureMatch(params || {}, { customPath: cfgSettings.vision_pro_path || '' });
       },
       async detectOnnx(params) {
         const cfgSettings = configStore.getSettings?.() || {};
@@ -1266,6 +1144,8 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         return winhelper.call('hud_clear_overlay', {}, 3000).catch(() => ({ ok: false }));
       },
       async ensureForegroundUnblocked(hwnd, pt = null, opts = {}) {
+        if (run.record.dry_run) return { ok: true, dryRun: true };
+        this.claimForeground();
         const payload = {
           hwnd: Number(hwnd || 0),
           ...(pt && pt.x !== undefined && pt.y !== undefined ? { x: Math.round(pt.x), y: Math.round(pt.y) } : {}),
@@ -1276,7 +1156,8 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         return winhelper.call('ensure_foreground_unblocked', payload, 5000);
       },
       async setKeepAwake(enabled = true) {
-        return winhelper.call('set_keep_awake', { enabled: Boolean(enabled) }, 3000).catch(() => ({ ok: false }));
+        if (run.record.dry_run) return { ok: true, dryRun: true };
+        return winhelper.call('set_keep_awake', { enabled: Boolean(enabled) }, 3000);
       },
       async cropBase64(captureId, region = '', opts = null) {
         const format = String(opts?.format || 'png').trim().toLowerCase();
@@ -1298,35 +1179,6 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           height: Number(res?.height || 0),
           dataUrl: res?.png ? `data:${mime};base64,${res.png}` : '',
         };
-      },
-      async matchTemplate(params) {
-        syncTemplateCache();
-        const cfgSettings = configStore.getSettings?.() || {};
-        const vOpts = {
-          mode: params?.backend || cfgSettings.vision_backend || 'auto',
-          customPath: cfgSettings.vision_pro_path || '',
-        };
-        const key = params?.templateKey;
-        const payload = { ...(params || {}) };
-        if (payload.sourceKey && payload.sourceImage && sentSourceKeys.has(payload.sourceKey)) {
-          delete payload.sourceImage;
-        }
-        if (key && sentTemplateKeys.has(key) && vOpts.mode === 'builtin') {
-          const stripped = { ...payload };
-          delete stripped.image;
-          try {
-            const res = await visionBackend.matchTemplate(stripped, vOpts);
-            if (payload.sourceKey && params?.sourceImage) sentSourceKeys.add(payload.sourceKey);
-            return res;
-          } catch (e) {
-            if (!String(e?.message || '').includes('template_not_cached')) throw e;
-            sentTemplateKeys.delete(key);
-          }
-        }
-        const res = await visionBackend.matchTemplate(payload, vOpts);
-        if (key && params?.image) sentTemplateKeys.add(key);
-        if (payload.sourceKey && params?.sourceImage) sentSourceKeys.add(payload.sourceKey);
-        return res;
       },
       async detectCardStrip(params) {
         syncTemplateCache();
@@ -1358,21 +1210,6 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       async detectSlotOccupancy(params) {
         const payload = (params && typeof params === 'object') ? params : { captureId: params };
         return winhelper.call('detect_slot_occupancy', payload, 15000);
-      },
-      async findColor(captureId, color, tolerance, region) {
-        return winhelper.call('find_color', { captureId, color, tolerance, region });
-      },
-      async colorRatio(captureId, color, tolerance, region, minRatio, minCount) {
-        return winhelper.call('color_ratio', { captureId, color, tolerance, region, minRatio, minCount });
-      },
-      async checkPixels(captureId, points, mode = 'all') {
-        return winhelper.call('check_pixels', { captureId, points, mode });
-      },
-      async readPixel(captureId, x, y) {
-        return winhelper.call('read_pixel', { captureId, x, y });
-      },
-      async compare(captureId, image, region) {
-        return winhelper.call('compare', { captureId, image, region });
       },
       async regionDiff(captureId, otherCaptureId, region) {
         return winhelper.call('region_diff', { captureId, otherCaptureId, region });
@@ -1448,14 +1285,14 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         if (notificationsRef && !run.record.dry_run) {
           void (async () => {
             let imageBase64 = String(payload.imageBase64 || '');
-            if (!imageBase64 && payload.attachScreen && run.lastCaptureId && !shuttingDown) {
+            if (!imageBase64 && payload.attachScreen && run.lastCaptureId && !shuttingDown && run.captureGeneration === winhelper.restartCount() && winhelper.isRunning()) {
               try {
                 const enc = await winhelper.call('encode', { captureId: run.lastCaptureId, format: 'jpg', quality: 80, maxWidth: 1280 }, 5000);
                 if (enc?.png) imageBase64 = enc.png;
               } catch { /* ignore */ }
             }
-            await notificationsRef.send(title, message, { level, imageBase64 });
-          })();
+            if (!run.runtime.abort && !shuttingDown) await notificationsRef.send(title, message, { level, imageBase64 });
+          })().catch(error => noteFailure(run, '发送通知', error));
         }
       },
       pauseSelf(reason = '') {
@@ -1471,6 +1308,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         return true;
       },
       async scheduleRun(payload = {}) {
+        if (run.record.dry_run) return { ok: true, dryRun: true, id: 'dry_run' };
         if (!schedulerRef) throw new Error('定时调度服务未就绪');
         const targetFlowId = String(payload.flowId || payload.flow_id || run.record.flow_id || '').trim();
         const isSelf = !payload.flowId || targetFlowId === run.record.flow_id;
@@ -1485,7 +1323,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         });
       },
       cancelSchedule(flowIdOrId = '') {
-        if (!schedulerRef) return false;
+        if (run.record.dry_run || !schedulerRef) return false;
         const target = String(flowIdOrId || run.record.flow_id || '').trim();
         if (target.startsWith('sched_')) return schedulerRef.cancel(target);
         return schedulerRef.cancelByFlow(target) > 0;
@@ -1553,6 +1391,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         };
         if (run.artifacts.length >= 500) run.artifacts.shift();
         run.artifacts.push(item);
+        trackArtifact(run.acceptanceSnapshot, item.kind);
         run.record.artifacts_count = run.artifacts.length;
         persistRunArtifacts(run);
         emitEvent(run, { type: 'run_artifact', artifact: item });
@@ -1577,10 +1416,8 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         if (!uiGraphRef) return null;
         return uiGraphRef.recordEdgeOutcome(project || run.record.project || 'global', graphId || 'default', edgeId, outcome);
       },
-      loadApCatalog() {
-        const baseDir = storage.DATA_DIR || path.resolve(storage.FLOWS_DIR, '..');
-        const customPath = configStore.getSettings?.()?.ap_products_catalog_path || '';
-        return loadApCatalog(baseDir, { productsPath: customPath });
+      readCatalog(project) {
+        return require('./catalog-sync').readCatalog(storage, configStore, project || run.record.project, run.runtime?.flow?.project === project ? run.runtime.flow : null);
       },
     };
   }
@@ -1588,6 +1425,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
   async function finalizeRunLifecycle(run, status, errorMsg = null) {
     const record = run.record;
     record.status = status || 'error';
+    finishAcceptance(run);
     record.finished_at = Date.now();
     const fallbackErr = (record.status === 'failed' && run.runtime?.lastError && (!errorMsg || errorMsg === '任务执行到了失败结束节点'))
       ? run.runtime.lastError
@@ -1597,9 +1435,35 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     record.current_node = null;
     stopStatsTimer(run);
 
-    // Auto-capture last known frame on runtime error OR failed end so Run Reports always has visual forensics!
+    try {
+      const errorImgB64 = await captureErrorFrame(run);
+      await releaseRunDevices(run, { releaseRunCaptures, childSession: childSessionRef, winhelper, shuttingDown });
+      if (!shuttingDown) sendFinishedNotification(run, notificationsRef, errorImgB64);
+    } catch (error) {
+      noteFailure(run, '运行收尾', error);
+    } finally {
+      if (activeRunId === record.run_id) activeRunId = null;
+      run.ownsResources = false;
+      run.finalized = true;
+      persistRunReport(run);
+      for (const w of run.waiters.splice(0)) w();
+    }
+
+    const stillActive = activeRunObjects().some((r) => !r.record.dry_run && r.record.run_id !== record.run_id);
+    if (!shuttingDown && keepAwakeActive && !stillActive && !record.dry_run) {
+      keepAwakeActive = false;
+      void winhelper.call('set_keep_awake', { enabled: false }, 3000).catch(() => {});
+    }
+    if (!shuttingDown && !stillActive && !record.dry_run) {
+      scheduleIdleMemoryTrim();
+    }
+  }
+
+  async function captureErrorFrame(run) {
+    const { record } = run;
     let errorImgB64 = '';
-    if (!shuttingDown && (record.status === 'error' || record.status === 'failed') && run.lastCaptureId && !record.dry_run) {
+    if (!shuttingDown && (record.status === 'error' || record.status === 'failed') && run.lastCaptureId
+        && !record.dry_run && winhelper.isRunning() && run.captureGeneration === winhelper.restartCount()) {
       try {
         const enc = await winhelper.call('encode', { captureId: run.lastCaptureId, format: 'jpg', quality: 82, maxWidth: 1280 }, 5000);
         if (enc?.png) {
@@ -1621,67 +1485,18 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         }
       } catch { /* non-fatal */ }
     }
-
-    persistRunReport(run);
-    releaseRunCaptures(run);
-    if (run.childHeartbeatTimer) {
-      clearInterval(run.childHeartbeatTimer);
-      run.childHeartbeatTimer = null;
-    }
-    if (run.childBridge && !record.dry_run) {
-      await run.childBridge.releaseAll().catch(() => {});
-      if (childSessionRef && typeof childSessionRef.notifyRunFinished === 'function') {
-        childSessionRef.notifyRunFinished();
-      }
-    }
-    if (run.mockCapture) {
-      await run.mockCapture.releaseAll().catch(() => {});
-      run.mockCapture = null;
-    }
-    if (!shuttingDown && run.usedHud) {
-      run.usedHud = false;
-      void (run.childBridge ? run.childBridge.hudHide() : winhelper.call('hud_hide', {}, 3000)).catch(() => {});
-    }
-    if (!shuttingDown && run.usedOverlay) {
-      run.usedOverlay = false;
-      void (run.childBridge ? run.childBridge.clearOverlay() : winhelper.call('hud_clear_overlay', {}, 3000)).catch(() => {});
-    }
-    if (activeRunId === record.run_id) activeRunId = null;
-
-    const stillActive = activeRunObjects().some((r) => !r.record.dry_run && r.record.run_id !== record.run_id);
-    if (!shuttingDown && keepAwakeActive && !stillActive && !record.dry_run) {
-      keepAwakeActive = false;
-      void winhelper.call('set_keep_awake', { enabled: false }, 3000).catch(() => {});
-    }
-    if (!shuttingDown && !stillActive && !record.dry_run) {
-      scheduleIdleMemoryTrim();
-    }
-
-    if (notificationsRef && !record.dry_run) {
-      const nCfg = notificationsRef.getConfig();
-      if (nCfg.enabled) {
-        if (record.status === 'error' && nCfg.notify_on_error) {
-          void notificationsRef.send(
-            `任务异常：${record.flow_name || record.flow_id}`,
-            String(record.error || '执行失败'),
-            { level: 'error', imageBase64: errorImgB64 },
-          );
-        } else if (record.status === 'success' && nCfg.notify_on_complete) {
-          void notificationsRef.send(
-            `任务完成：${record.flow_name || record.flow_id}`,
-            `耗时 ${Math.round((record.finished_at - record.started_at) / 1000)}s · 产出 ${record.artifacts_count} 项`,
-            { level: 'success' },
-          );
-        }
-      }
-    }
-    for (const w of run.waiters.splice(0)) w();
+    return errorImgB64;
   }
 
   async function start(flowId, dryRunOrOpts = false, forceArg = false) {
     const optsObj = (dryRunOrOpts && typeof dryRunOrOpts === 'object')
       ? dryRunOrOpts
       : { dryRun: !!dryRunOrOpts, force: !!forceArg, options: {} };
+    if (shuttingDown) throw new StopRun('stopped', '服务已关闭');
+    return admission.prepare(optsObj.signal, check => startPrepared(flowId, optsObj, check));
+  }
+
+  async function startPrepared(flowId, optsObj, check) {
     const replayImages = Array.isArray(optsObj.replayImages) && optsObj.replayImages.length ? optsObj.replayImages : null;
     const dryRun = !!optsObj.dryRun || Boolean(replayImages);
     const force = !!optsObj.force;
@@ -1691,8 +1506,11 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       ? { ...optsObj.params } : {};
 
     const flow = await storage.loadFlow(flowId);
+    check();
     if (!flow) throw new Error(`任务流不存在: ${flowId}`);
+    require('./flow-revision').requireRevision(flow, optsObj.expectedRevision);
     const report = await storage.validateFlow(flow);
+    check();
     if (!report.ok && !force) {
       throw new Error(`任务流校验失败：${report.errors.slice(0, 5).join('；')}`);
     }
@@ -1715,7 +1533,11 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     const rawExecMode = String(
       optsObj.executionMode || optsObj.execution_mode || flow.settings?.execution_mode || 'local',
     ).trim().toLowerCase();
-    const executionMode = rawExecMode === 'child_session' ? 'child_session' : 'local';
+    if (!['local', 'child_session'].includes(rawExecMode)) throw new Error('未知执行环境：' + rawExecMode);
+    const executionMode = rawExecMode;
+    const inputOverride = optsObj.inputMode || optsObj.input_mode || '';
+    if (inputOverride !== 'inherit' && !inputModes.includes(inputOverride)) throw new Error('未知输入模式：' + inputOverride);
+    const resolvedTitle = resolveWindowTitleExpr(flow.target?.window_title, {}, resolvedOpts, resolvedParams);
 
     if (executionMode === 'child_session' && flow.supports_child_session === false) {
       throw new Error(`任务流「${flow.name || flow.id}」未开启子会话支持，请使用本机运行模式或在任务流属性中启用子会话支持`);
@@ -1727,18 +1549,17 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         throw new Error('引擎未初始化 Windows 子会话管理器，无法在子会话模式下运行');
       }
       const pingRes = await childSessionRef.ping();
+      check();
       if (!pingRes?.connected) {
         const csCfg = childSessionRef.getConfig?.() || {};
         if (csCfg.autoConnectOnRun !== false && typeof childSessionRef.ensureConnected === 'function') {
           await childSessionRef.ensureConnected({ timeoutMs: 32000 });
+          check();
         } else {
           throw new Error('Windows 子会话代理未连接，请先前往「子会话」页面检测环境并连接子会话');
         }
       }
       childBridge = childSessionRef.createBridge();
-      if (typeof childSessionRef.notifyRunStarted === 'function') {
-        childSessionRef.notifyRunStarted();
-      }
     }
 
     const bgPref = String(resolvedOpts.bg_preference || '').trim();
@@ -1746,12 +1567,13 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       ? 'foreground'
       : (['bg_first', 'bg_strict', 'background_msg'].includes(bgPref) ? 'background_msg' : '');
     let inputMode = String(
-      (optsObj.inputMode && optsObj.inputMode !== 'inherit' ? optsObj.inputMode : '')
+      (inputOverride !== 'inherit' ? inputOverride : '')
       || prefInputMode
       || flow.settings?.input_mode
       || settings.default_input_mode
       || 'foreground',
     ).trim() || 'foreground';
+    if (!inputModes.includes(inputMode)) throw new Error('未知输入模式：' + inputMode);
     if (executionMode === 'child_session' && inputMode !== 'cdp') {
       // Inside an isolated Windows Child Session, standard foreground input IS true zero-interference background execution
       inputMode = 'foreground';
@@ -1759,27 +1581,11 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     const bgFallback = executionMode === 'local' && inputMode === 'background_msg' && bgPref === 'bg_first';
     const occlusionPolicy = String(flow.settings?.occlusion_policy || settings.occlusion_policy || 'penetrate_msg').trim();
 
-    let resolvedTitle = String(flow.target?.window_title || '').trim();
-    if (resolvedTitle) {
-      if (isExpr(resolvedTitle)) {
-        try {
-          resolvedTitle = String(evaluate(exprSource(resolvedTitle), { opt: resolvedOpts, param: resolvedParams, vars: {} }) ?? '').trim();
-        } catch { resolvedTitle = ''; }
-      } else if (resolvedTitle.includes('{')) {
-        resolvedTitle = renderTemplate(resolvedTitle, {}, resolvedOpts, resolvedParams).trim();
-      }
-    }
-
     let resourceKey = '';
     let targetWindowLabel = resolvedTitle;
     let initialCdpTarget = null;
     if (!dryRun) {
-      const activeList = activeRunObjects().filter((r) => !r.record.dry_run);
       if (executionMode === 'child_session') {
-        const csOther = activeList.find((r) => (r.record.execution_mode || 'local') === 'child_session');
-        if (csOther) {
-          throw new Error(`Windows 子会话内已有任务「${csOther.record.flow_name}」正在运行（同一时刻子会话仅支持串行执行一个任务）`);
-        }
         resourceKey = 'session:child';
         if (resolvedTitle && childBridge) {
           try {
@@ -1817,30 +1623,24 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
           resourceKey = `flow:${flow.id}`;
         }
 
-        if (inputMode === 'foreground') {
-          const fgOther = activeList.find((r) => (r.record.execution_mode || 'local') === 'local' && (r.record.input_mode || 'foreground') === 'foreground');
-          if (fgOther) {
-            throw new Error(`已有本机前台物理键鼠任务「${fgOther.record.flow_name}」正在运行；如需并行互不干扰，可使用「子会话模式」运行另一项任务`);
-          }
-        }
-        if (resourceKey) {
-          const sameTarget = activeList.find((r) => (r.record.execution_mode || 'local') === 'local' && r.resourceKey && r.resourceKey === resourceKey);
-          if (sameTarget) {
-            throw new Error(`目标窗口/页面「${targetWindowLabel || flow.name}」正由任务「${sameTarget.record.flow_name}」操控中`);
-          }
-        }
       }
     }
+
+    // No asynchronous gap between this check and runs.set, even after a slow lookup.
+    check();
+    if (!dryRun) admission.checkOwnership({ executionMode, inputMode, resourceKey, label: targetWindowLabel || flow.name });
 
     const runId = `run_${Date.now()}_${++runCounter}`;
     const startedAt = Date.now();
     const record = {
       run_id: runId,
       flow_id: flow.id,
+      flow_revision: require('./flow-revision').revisionOf(flow),
       flow_name: flow.name || '',
       project: flow.project || 'global',
       flow_kind: flow.kind === 'main' ? 'main' : 'sub',
       status: 'running',
+      acceptance: { status: 'unchecked', checks: [] },
       dry_run: dryRun,
       execution_mode: executionMode,
       started_at: startedAt,
@@ -1860,6 +1660,9 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     };
     const run = {
       record: { ...record, replay: Boolean(replayImages) },
+      acceptanceSnapshot: createAcceptanceSnapshot(flow.spec?.acceptance_rules),
+      ownsResources: !dryRun,
+      ownsForeground: !dryRun && executionMode === 'local' && inputMode === 'foreground',
       resourceKey,
       cdpTarget: initialCdpTarget,
       activeSessionMode: executionMode,
@@ -1878,6 +1681,12 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       usedOverlay: false,
       mockCapture: replayImages ? createMockCaptureBackend(replayImages) : null,
     };
+    const { Executor: LiveExecutor, RunRuntime: LiveRunRuntime } = require('../engine/executor');
+    const host = makeHost(run);
+    const runtime = new LiveRunRuntime({ runId, flow, settings, dryRun, host, options: runOptions, params: runParams, inputMode, bgFallback, executionMode });
+    run.runtime = runtime;
+    if (childBridge && !dryRun) childSessionRef.notifyRunStarted?.();
+    runs.set(runId, run);
     if (childBridge && !dryRun) {
       run.childHeartbeatTimer = setInterval(() => {
         if (!['running', 'paused'].includes(run.record.status)) {
@@ -1888,11 +1697,6 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       }, 900);
       run.childHeartbeatTimer.unref?.();
     }
-    const { Executor: LiveExecutor, RunRuntime: LiveRunRuntime } = require('../engine/executor');
-    const host = makeHost(run);
-    const runtime = new LiveRunRuntime({ runId, flow, settings, dryRun, host, options: runOptions, params: runParams, inputMode, bgFallback, executionMode });
-    run.runtime = runtime;
-    runs.set(runId, run);
     activeRunId = runId;
     cancelIdleMemoryTrim();
     if (!dryRun && !shuttingDown) {
@@ -1948,36 +1752,35 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
   }
 
   async function stopAll() {
+    const pending = admission.cancelPending();
+    // Abort the whole queue tree synchronously before waiting for any individual run.
+    const queues = autoTasks?.stopAll();
     const actives = activeRunObjects();
-    if (!actives.length) return false;
-    await Promise.all(actives.map((r) => stop(r.record.run_id)));
-    return true;
+    const results = await Promise.all(actives.map(r => stop(r.record.run_id)));
+    const count = await queues;
+    return Boolean(pending || count || actives.length) && results.every(Boolean);
   }
 
   async function stop(runId = '') {
     const id = runId || activeRunId;
     const run = id ? runs.get(id) : currentRun();
-    if (!run || !['running', 'paused', 'stopping'].includes(run.record.status)) {
-      return false;
-    }
-    run.runtime.abort = true;
-    run.runtime.setRunning(true);
+    if (!run || !['running', 'paused', 'stopping'].includes(run.record.status)) return false;
+    if (run.stopping) return run.stopping;
+    run.runtime.requestStop();
     run.record.status = 'stopping';
-    await Promise.race([
-      new Promise((resolve) => run.waiters.push(resolve)),
-      new Promise((resolve) => setTimeout(resolve, 6000)),
-    ]);
-    if (run.record.status === 'stopping') {
-      run.record.status = 'stopped';
-      run.record.finished_at = Date.now();
-      run.record.error = '用户停止了任务';
-      run.record.current_node = null;
-      stopStatsTimer(run);
-      persistRunReport(run);
-      if (activeRunId === run.record.run_id) activeRunId = null;
-      queueBroadcastEvent({ ...publicRun(run.record), type: 'run_finished', run_id: run.record.run_id });
-    }
-    return true;
+    // A slow host call still owns the target. Do not advertise a completed stop
+    // or give another run the device until finalizeRunLifecycle releases it.
+    run.stopping = new Promise(resolve => {
+      const done = () => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => {
+        const i = run.waiters.indexOf(done);
+        if (i >= 0) run.waiters.splice(i, 1);
+        run.stopping = null;
+        resolve(false);
+      }, 6000);
+      run.waiters.push(done);
+    });
+    return run.stopping;
   }
 
   function pause(runId = '') {
@@ -2025,9 +1828,10 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         detail = ok ? `已停止「${name}」` : '';
       }
     } else if (act === 'stop_all') {
-      const count = activeRunObjects().length;
+      const count = activeRunObjects().length + admission.pendingCount;
+      const queues = autoTasks?.getActiveExecutions().length || 0;
       ok = await stopAll();
-      detail = ok ? `已紧急停止全部 ${count} 个任务` : '';
+      detail = ok ? `已停止 ${count} 个运行和 ${queues} 个自动任务队列` : (count || queues ? '停止请求已发出，仍在等待清理' : '');
     } else if (typeof customHotkeyHandler === 'function') {
       const res = await customHotkeyHandler(act, combo);
       if (res && typeof res === 'object') {
@@ -2042,6 +1846,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
   }
 
   async function syncHotkeys() {
+    if (!registerHotkeys) return { ok: true, skipped: true };
     try {
       const hk = configStore.getSettings()?.hotkeys;
       if (hk) return await winhelper.setHotkeys(hk);
@@ -2977,543 +2782,9 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     }
   }
 
-  /**
-   * GAP-125: Offline batch `meo.scan` & declarative grid-matrix evaluator on a saved capture, local image,
-   * UI graph reference, or live window frame. Reuses the exact native `winhelper.scan` + `buildScanChecks` +
-   * `createGridBoard.cellSubRegion` kernels so offline calibration matches runtime `meo.scan` bit-for-bit.
-   */
-  async function evaluateScanOnCapture(opts = {}) {
-    const mode = String(opts.execution_mode || opts.executionMode || 'local').trim().toLowerCase() === 'child_session'
-      ? 'child_session'
-      : 'local';
-    const rawChecks = Array.isArray(opts.checks) ? opts.checks : [];
-    const gridCfg = (opts.grid && typeof opts.grid === 'object') ? opts.grid : null;
-    if (rawChecks.length === 0 && !gridCfg) {
-      return { ok: false, error: '至少需要提供 checks 数组或 grid 网格矩阵配置之一' };
-    }
-
-    let capInfo;
-    try {
-      capInfo = await acquireExploreCapture({
-        windowTitle: String(opts.window_title || opts.windowTitle || '').trim(),
-        className: opts.class_name || opts.className || '',
-        processName: opts.process_name || opts.processName || '',
-        hwnd: opts.hwnd || 0,
-        exactTitle: Boolean(opts.exact_title || opts.exactTitle),
-        allowIdeWindows: Boolean(opts.allow_ide_windows || opts.allowIdeWindows),
-        executionMode: mode,
-        allowScreen: Boolean(opts.allow_screen),
-        imageBase64: opts.image_base64 || opts.image || '',
-        captureName: opts.capture_name || opts.captureName || '',
-        filePath: opts.file_path || opts.filePath || '',
-      });
-    } catch (e) {
-      return { ok: false, execution_mode: mode, error: e.message || String(e) };
-    }
-
-    try {
-      const refW = Number(opts.reference_width || opts.referenceWidth || 0) || capInfo.width;
-      const refH = Number(opts.reference_height || opts.referenceHeight || 0) || capInfo.height;
-      const sc = computeCoordScale(
-        { refW, refH, fit: opts.coord_fit || 'stretch' },
-        { width: capInfo.width, height: capInfo.height },
-      );
-
-      const allChecks = [...rawChecks];
-      let gridMeta = null;
-      const gridCellCheckIds = new Set();
-
-      if (gridCfg) {
-        const preds = (gridCfg.predicates && typeof gridCfg.predicates === 'object')
-          ? Object.entries(gridCfg.predicates)
-          : [];
-        if (preds.length === 0) {
-          return { ok: false, error: 'grid.predicates 不能为空（请至少声明一个网格采样谓词，如 intact / target）' };
-        }
-        const board = createGridBoard(null, gridCfg);
-        const defaultSz = Math.max(6, Math.round(Number(gridCfg.cellSampleSize ?? gridCfg.sampleSize ?? 28)));
-        const GEOM_KEYS = new Set(['subRect', 'anchorX', 'anchorY', 'sampleSize', 'offsetX', 'offsetY', 'dx', 'dy', 'w', 'h', 'width', 'height']);
-        const cellList = Array.isArray(gridCfg.cells)
-          ? gridCfg.cells
-          : (() => {
-            const arr = [];
-            for (let r = 0; r < board.rows; r += 1) {
-              for (let c = 0; c < board.cols; c += 1) arr.push([r, c]);
-            }
-            return arr;
-          })();
-
-        for (const [r, c] of cellList) {
-          for (const [tag, spec] of preds) {
-            const id = `__grid_${tag}_${r}_${c}`;
-            const reg = board.cellSubRegion(r, c, spec, defaultSz);
-            const cleanSpec = {};
-            for (const [k, v] of Object.entries(spec || {})) {
-              if (!GEOM_KEYS.has(k)) cleanSpec[k] = v;
-            }
-            allChecks.push({
-              id,
-              kind: spec?.kind || 'hsv_ratio',
-              region: reg,
-              minRatio: Number(spec?.minRatio ?? spec?.threshold ?? 0.12),
-              ...cleanSpec,
-            });
-            gridCellCheckIds.add(id);
-          }
-        }
-        gridMeta = { rows: board.rows, cols: board.cols, preds, cellList };
-      }
-
-      const evalCtx = {
-        window: { client_width: capInfo.width, client_height: capInfo.height },
-        getCoordScale: () => sc,
-        asset: async (name) => (typeof storage?.getAsset === 'function' ? storage.getAsset(name) : null),
-      };
-      const { nativeChecks } = await buildScanChecks(evalCtx, allChecks);
-      if (nativeChecks.length === 0) {
-        return { ok: false, error: '没有可执行的原生视觉规则（请检查 checks/grid 的 kind 与参数）' };
-      }
-
-      const t0 = Date.now();
-      const rawRes = await winhelper.call('scan', {
-        captureId: capInfo.captureId,
-        checks: nativeChecks,
-      }, 20000);
-      const evalMs = Date.now() - t0;
-      const scaledResults = scaleScanResults(rawRes?.results || {}, sc);
-
-      let gridSummary = null;
-      if (gridMeta) {
-        gridSummary = {};
-        const topK = Math.max(1, Math.min(20, Math.round(Number(opts.top_k ?? 5))));
-        for (const [tag, spec] of gridMeta.preds) {
-          const minR = Number(spec?.minRatio ?? spec?.threshold ?? 0.12);
-          const matrix = Array.from({ length: gridMeta.rows }, () => Array(gridMeta.cols).fill(null));
-          const entries = [];
-          let matchedCount = 0;
-          let sum = 0;
-          for (const [r, c] of gridMeta.cellList) {
-            const item = scaledResults[`__grid_${tag}_${r}_${c}`] || {};
-            const hasNum = item.ratio !== undefined && item.ratio !== null && Number.isFinite(Number(item.ratio));
-            const ratio = hasNum ? Math.round(Number(item.ratio) * 10000) / 10000 : (item.matched ? 1 : 0);
-            const matched = hasNum ? ratio >= minR : Boolean(item.matched ?? item.found);
-            if (matched) matchedCount += 1;
-            matrix[r][c] = Math.round(ratio * 1000) / 1000;
-            sum += ratio;
-            entries.push({ r, c, ratio, matched });
-          }
-          const sorted = [...entries].sort((a, b) => b.ratio - a.ratio);
-          const asc = [...sorted].reverse();
-          const mid = Math.floor(asc.length / 2);
-          const p50 = asc.length === 0 ? 0 : (asc.length % 2 === 1 ? asc[mid].ratio : Math.round(((asc[mid - 1].ratio + asc[mid].ratio) / 2) * 10000) / 10000);
-          gridSummary[tag] = {
-            rows: gridMeta.rows,
-            cols: gridMeta.cols,
-            total_cells: entries.length,
-            matched_count: matchedCount,
-            threshold: minR,
-            min: asc.length ? asc[0].ratio : 0,
-            max: sorted.length ? sorted[0].ratio : 0,
-            p50,
-            mean: entries.length ? Math.round((sum / entries.length) * 10000) / 10000 : 0,
-            top: sorted.slice(0, topK),
-            bottom: asc.slice(0, topK),
-            matrix,
-          };
-        }
-      }
-
-      const includeCellResults = Boolean(opts.include_cell_results);
-      const outResults = {};
-      for (const [k, v] of Object.entries(scaledResults)) {
-        if (!includeCellResults && gridCellCheckIds.has(k)) continue;
-        outResults[k] = v;
-      }
-
-      return {
-        ok: true,
-        source: capInfo.source || mode,
-        image_size: { width: capInfo.width, height: capInfo.height },
-        reference_size: { width: refW, height: refH },
-        scaled: Boolean(sc?.active),
-        checks_evaluated: nativeChecks.length,
-        eval_ms: evalMs,
-        ...(Object.keys(outResults).length > 0 ? { results: outResults } : {}),
-        ...(gridSummary ? { grid_summary: gridSummary } : {}),
-      };
-    } finally {
-      if (capInfo?.captureId > 0) {
-        void winhelper.call('release_capture', { captureId: capInfo.captureId }, 3000).catch(() => {});
-      }
-    }
-  }
-
-  /**
-   * P1 Offline Batch Vision & OCR Regression Lab:
-   * Evaluates native template/HSV/color/grid checks and/or OCR ROIs across up to 16 offline
-   * positive & negative screenshots in a single call, reporting pass_rate, FP/FN counts & timings.
-   */
-  async function testVisionOffline(opts = {}) {
-    const rawSamples = Array.isArray(opts.samples) ? opts.samples : [];
-    if (rawSamples.length === 0) {
-      return { ok: false, error: 'samples 不能为空，请提供至少 1 张离线截屏/图片样本（支持正负样本混测）' };
-    }
-    if (rawSamples.length > 16) {
-      return { ok: false, error: `单次离线批测最多 16 张样本，当前 ${rawSamples.length} 张` };
-    }
-    const checks = Array.isArray(opts.checks) ? opts.checks : [];
-    const grid = (opts.grid && typeof opts.grid === 'object') ? opts.grid : null;
-    const ocrRegions = Array.isArray(opts.ocr_regions) ? opts.ocr_regions : [];
-    if (checks.length === 0 && !grid && ocrRegions.length === 0) {
-      return { ok: false, error: '至少需要提供 checks、grid 或 ocr_regions 中的一种评测规则' };
-    }
-
-    const cfgSettings = configStore.getSettings?.() || {};
-    const sampleResults = [];
-    let passedSamples = 0;
-    let failedSamples = 0;
-    let falsePositives = 0;
-    let falseNegatives = 0;
-    let totalMs = 0;
-
-    for (let i = 0; i < rawSamples.length; i += 1) {
-      const s = rawSamples[i] || {};
-      const label = String(s.label || s.capture_name || (s.file_path ? path.basename(s.file_path) : `sample_${i + 1}`));
-      if (!s.capture_name && !s.file_path && !s.image_base64) {
-        sampleResults.push({ index: i, label, ok: false, error: '样本缺少 capture_name / file_path / image_base64' });
-        failedSamples += 1;
-        continue;
-      }
-
-      const t0 = Date.now();
-      let scanRes = null;
-      if (checks.length > 0 || grid) {
-        scanRes = await evaluateScanOnCapture({
-          capture_name: s.capture_name || '',
-          file_path: s.file_path || '',
-          image_base64: s.image_base64 || '',
-          reference_width: s.reference_width || opts.reference_width || 0,
-          reference_height: s.reference_height || opts.reference_height || 0,
-          coord_fit: opts.coord_fit || 'stretch',
-          checks,
-          grid,
-          top_k: opts.top_k,
-        });
-      }
-
-      const ocrOut = [];
-      let ocrAllMatched = true;
-      if (ocrRegions.length > 0) {
-        let capInfo = null;
-        try {
-          capInfo = await acquireExploreCapture({
-            captureName: s.capture_name || '',
-            filePath: s.file_path || '',
-            imageBase64: s.image_base64 || '',
-          });
-          const refW = Number(s.reference_width || opts.reference_width || 0) || capInfo.width;
-          const refH = Number(s.reference_height || opts.reference_height || 0) || capInfo.height;
-          const sc = computeCoordScale({ refW, refH, fit: opts.coord_fit || 'stretch' }, { width: capInfo.width, height: capInfo.height });
-
-          for (let rIdx = 0; rIdx < ocrRegions.length; rIdx += 1) {
-            const rSpec = ocrRegions[rIdx] || {};
-            const rid = String(rSpec.id || `ocr_${rIdx + 1}`);
-            const parsedReg = parseExploreRegion(rSpec.region);
-            let physReg = '';
-            if (parsedReg) {
-              const rx = sc?.active ? Math.round(parsedReg.x * sc.sx + (sc.ox || 0)) : parsedReg.x;
-              const ry = sc?.active ? Math.round(parsedReg.y * sc.sy + (sc.oy || 0)) : parsedReg.y;
-              const rw = sc?.active ? Math.max(1, Math.round(parsedReg.w * sc.sx)) : parsedReg.w;
-              const rh = sc?.active ? Math.max(1, Math.round(parsedReg.h * sc.sy)) : parsedReg.h;
-              physReg = `${rx},${ry},${rw},${rh}`;
-            }
-            const cropRes = await winhelper.call('save_ocr_crop', {
-              captureId: capInfo.captureId,
-              region: physReg,
-              scale: Number(rSpec.scale || (physReg ? 2 : 1)),
-            }, 15000).catch(() => null);
-
-            if (!cropRes?.path) {
-              ocrAllMatched = false;
-              ocrOut.push({ id: rid, ok: false, matched: false, error: 'OCR 区域裁剪失败' });
-              continue;
-            }
-            const ocr = await ocrFile(cropRes.path, {
-              offsetX: cropRes.offsetX,
-              offsetY: cropRes.offsetY,
-              scale: cropRes.scale,
-              pad: cropRes.pad,
-              keepFile: false,
-              backend: cfgSettings.ocr_backend || 'auto',
-              modelDir: cfgSettings.ocr_model_dir || '',
-              accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
-              visionProPath: cfgSettings.vision_pro_path || '',
-              vlm: cfgSettings.ocr_vlm || null,
-              profile: String(rSpec.profile || 'auto'),
-            }).catch((e) => ({ ok: false, error: e?.message || String(e) }));
-
-            const textJoined = ocr?.ok ? (ocr.lines || []).map((l) => l.text).join(' ').trim() : '';
-            let matched = Boolean(ocr?.ok && textJoined.length > 0);
-            if (matched && rSpec.expect_contains) {
-              matched = textJoined.toLowerCase().includes(String(rSpec.expect_contains).toLowerCase());
-            }
-            if (matched && rSpec.expect_regex) {
-              try {
-                matched = new RegExp(String(rSpec.expect_regex), 'i').test(textJoined);
-              } catch {
-                matched = false;
-              }
-            }
-            if (!matched) ocrAllMatched = false;
-            ocrOut.push({
-              id: rid,
-              ok: Boolean(ocr?.ok),
-              matched,
-              text: textJoined,
-              lines: (ocr?.lines || []).slice(0, 15).map((l) => ({ text: l.text, score: l.score })),
-              ...(ocr?.error ? { error: ocr.error } : {}),
-            });
-          }
-        } catch (e) {
-          ocrAllMatched = false;
-          ocrOut.push({ id: 'capture', ok: false, matched: false, error: e.message || String(e) });
-        } finally {
-          if (capInfo?.captureId > 0) {
-            void winhelper.call('release_capture', { captureId: capInfo.captureId }, 3000).catch(() => {});
-          }
-        }
-      }
-
-      const elapsedMs = Date.now() - t0;
-      totalMs += elapsedMs;
-
-      const scanMatchedList = scanRes?.ok && scanRes.results
-        ? Object.values(scanRes.results).map((v) => Boolean(v?.matched ?? v?.found))
-        : [];
-      const scanAllMatched = scanRes ? (Boolean(scanRes.ok) && (scanMatchedList.length === 0 || scanMatchedList.every(Boolean))) : true;
-      const overallMatched = scanAllMatched && ocrAllMatched;
-
-      let passed = Boolean((!scanRes || scanRes.ok) && overallMatched);
-      if (s.expected_match === true || s.expected_match === false) {
-        passed = overallMatched === s.expected_match;
-        if (s.expected_match === false && overallMatched === true) falsePositives += 1;
-        if (s.expected_match === true && overallMatched === false) falseNegatives += 1;
-      }
-      if (passed) passedSamples += 1;
-      else failedSamples += 1;
-
-      sampleResults.push({
-        index: i,
-        label,
-        ok: !scanRes || Boolean(scanRes.ok),
-        matched: overallMatched,
-        ...(s.expected_match !== undefined ? { expected_match: Boolean(s.expected_match) } : {}),
-        passed,
-        elapsed_ms: elapsedMs,
-        ...(scanRes ? { scan: scanRes.results || scanRes.grid_summary || null, image_size: scanRes.image_size, ...(scanRes.error ? { scan_error: scanRes.error } : {}) } : {}),
-        ...(ocrRegions.length > 0 ? { ocr: ocrOut } : {}),
-      });
-    }
-
-    return {
-      ok: true,
-      summary: {
-        total_samples: rawSamples.length,
-        passed_samples: passedSamples,
-        failed_samples: failedSamples,
-        false_positives: falsePositives,
-        false_negatives: falseNegatives,
-        pass_rate: rawSamples.length ? Math.round((passedSamples / rawSamples.length) * 1000) / 10 : 0,
-        avg_ms: rawSamples.length ? Math.round(totalMs / rawSamples.length) : 0,
-      },
-      samples: sampleResults,
-    };
-  }
-
-  /**
-   * P1 Read-Only Offline Script Snippet Sandbox:
-   * Runs a short MeoScript snippet inside sandbox.js's isolated vm.Context with dryRun=true
-   * and an optional static offline capture bound to meo.ocr / meo.scan / meo.findImage / meo.getColor.
-   * Zero real desktop input, zero filesystem writes, zero child_process execution, strict timeout.
-   */
-  async function evalFlowSnippet(opts = {}) {
-    const code = String(opts.script || '').trim();
-    if (!code) return { ok: false, error: '缺少 script 脚本代码片段' };
-    const timeoutMs = Math.max(500, Math.min(15000, Math.trunc(Number(opts.timeout_ms || 8000))));
-    const cfgSettings = configStore.getSettings?.() || {};
-
-    let flow = null;
-    if (opts.flow_id && storage?.loadFlow) {
-      try { flow = await storage.loadFlow(opts.flow_id); } catch { flow = null; }
-    }
-
-    let capInfo = null;
-    const hasStaticImage = Boolean(opts.capture_name || opts.file_path || opts.image_base64);
-    if (hasStaticImage) {
-      try {
-        capInfo = await acquireExploreCapture({
-          captureName: opts.capture_name || '',
-          filePath: opts.file_path || '',
-          imageBase64: opts.image_base64 || '',
-        });
-      } catch (e) {
-        return { ok: false, error: `加载离线截图失败：${e.message || e}` };
-      }
-    }
-
-    const logs = [];
-    const vars = {};
-    let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; }, timeoutMs);
-    if (timer.unref) timer.unref();
-
-    const refW = Number(opts.reference_width || flow?.reference_width || capInfo?.width || 1920);
-    const refH = Number(opts.reference_height || flow?.reference_height || capInfo?.height || 1080);
-    const sc = capInfo
-      ? computeCoordScale({ refW, refH, fit: opts.coord_fit || 'stretch' }, { width: capInfo.width, height: capInfo.height })
-      : null;
-
-    const staticCapObj = capInfo ? {
-      captureId: capInfo.captureId,
-      width: capInfo.width,
-      height: capInfo.height,
-      client_width: capInfo.width,
-      client_height: capInfo.height,
-    } : null;
-
-    const denyActuator = () => {
-      throw new Error('[只读沙盒] eval_flow_snippet 仅允许只读视觉、OCR 与逻辑计算，禁止实机键鼠操控或外部命令');
-    };
-
-    const readonlyHost = {
-      scan: async (params = {}) => {
-        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图（请传 capture_name / file_path / ui_graph_ref）');
-        return winhelper.call('scan', { captureId: capInfo.captureId, checks: params.checks || [] }, timeoutMs);
-      },
-      checkPixels: async (captureId, points, mode) => {
-        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
-        return winhelper.call('check_pixels', { captureId: captureId || capInfo.captureId, points, mode }, timeoutMs);
-      },
-      getColor: async (captureId, x, y) => {
-        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
-        return winhelper.call('get_color', { captureId: captureId || capInfo.captureId, x, y }, timeoutMs);
-      },
-      colorRatio: async (captureId, optsIn = {}) => {
-        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
-        return winhelper.call('color_ratio', { captureId: captureId || capInfo.captureId, ...optsIn }, timeoutMs);
-      },
-      hsvColorRatio: async (captureId, optsIn = {}) => {
-        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
-        return winhelper.call('hsv_ratio', { captureId: captureId || capInfo.captureId, ...optsIn }, timeoutMs);
-      },
-      matchTemplate: async (captureId, asset, threshold, region, extra = {}) => {
-        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
-        const assetPath = typeof asset === 'string' ? asset : (asset?.path || '');
-        if (!assetPath) return { found: false, score: 0, error: '素材不存在' };
-        return winhelper.call('match_template', {
-          captureId: captureId || capInfo.captureId,
-          templatePath: assetPath,
-          threshold: Number(threshold ?? 0.8),
-          region: region || '',
-          ...extra,
-        }, timeoutMs);
-      },
-      ocr: async (captureId, region = '', lang = '', extra = {}) => {
-        if (!capInfo) throw new Error('[只读沙盒] 未绑定离线截图');
-        const cropRes = await winhelper.call('save_ocr_crop', {
-          captureId: captureId || capInfo.captureId,
-          region: region || '',
-          scale: Number(extra?.scale || (region ? 2 : 1)),
-        }, timeoutMs);
-        if (!cropRes?.path) return { ok: false, text: '', lines: [] };
-        const ocr = await ocrFile(cropRes.path, {
-          offsetX: cropRes.offsetX,
-          offsetY: cropRes.offsetY,
-          scale: cropRes.scale,
-          pad: cropRes.pad,
-          keepFile: false,
-          backend: cfgSettings.ocr_backend || 'auto',
-          modelDir: cfgSettings.ocr_model_dir || '',
-          accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
-          visionProPath: cfgSettings.vision_pro_path || '',
-          vlm: cfgSettings.ocr_vlm || null,
-          profile: String(extra?.profile || 'auto'),
-        });
-        return {
-          ok: Boolean(ocr?.ok),
-          text: (ocr?.lines || []).map((l) => l.text).join('\n'),
-          lines: ocr?.lines || [],
-        };
-      },
-      runProgram: denyActuator,
-      exec: denyActuator,
-      focusWindow: denyActuator,
-      key: denyActuator,
-      click: denyActuator,
-    };
-
-    const readonlyCtx = {
-      dryRun: true,
-      executionMode: 'local',
-      isChildSession: false,
-      flow: flow || { id: 'snippet', project: opts.project || 'global', settings: {} },
-      settings: cfgSettings,
-      opts: flow ? effectiveOptions(flow) : {},
-      params: flow ? effectiveParams(flow) : {},
-      vars,
-      window: staticCapObj ? { title: 'offline-capture', hwnd: 0, client_width: capInfo.width, client_height: capInfo.height } : null,
-      runtime: { runId: 'eval_snippet' },
-      host: readonlyHost,
-      checkStop: () => { if (timedOut) throw new StopRun(`沙盒执行超时 (${timeoutMs}ms)`); },
-      gate: async () => { if (timedOut) throw new StopRun(`沙盒执行超时 (${timeoutMs}ms)`); },
-      getVar: (k, def = null) => (Object.prototype.hasOwnProperty.call(vars, k) ? vars[k] : def),
-      setVar: (k, v) => { vars[k] = v; },
-      log: (msg, level = 'info') => {
-        if (logs.length < 100) logs.push({ level: String(level || 'info'), message: String(msg ?? '').slice(0, 600) });
-      },
-      capture: async () => staticCapObj,
-      resolveWindow: async () => readonlyCtx.window,
-      getCoordScale: () => sc,
-      effectiveInputMode: () => 'foreground',
-      isBgFallbackEnabled: () => false,
-      asset: async (name) => (typeof storage?.getAsset === 'function' ? storage.getAsset(name) : null),
-      evalScope: (extra = {}) => ({ vars, opt: readonlyCtx.opts, param: readonlyCtx.params, ...extra }),
-      dispatchClick: denyActuator,
-      dispatchKey: denyActuator,
-      dispatchCombo: denyActuator,
-      dispatchText: denyActuator,
-      dispatchScroll: denyActuator,
-      dispatchMouseButton: denyActuator,
-    };
-
-    const t0 = Date.now();
-    try {
-      const out = await runScriptBody(readonlyCtx, code, {
-        inputs: (opts.inputs && typeof opts.inputs === 'object') ? opts.inputs : {},
-      });
-      return {
-        ok: true,
-        result: safeValue(out?.outputs?.result ?? null),
-        data: safeValue(out?.outputs?.data ?? null),
-        vars: safeValue(vars),
-        logs,
-        elapsed_ms: Date.now() - t0,
-        ...(capInfo ? { image_size: { width: capInfo.width, height: capInfo.height } } : {}),
-      };
-    } catch (e) {
-      return {
-        ok: false,
-        error: e?.message || String(e),
-        logs,
-        elapsed_ms: Date.now() - t0,
-      };
-    } finally {
-      clearTimeout(timer);
-      if (capInfo?.captureId > 0) {
-        void winhelper.call('release_capture', { captureId: capInfo.captureId }, 3000).catch(() => {});
-      }
-    }
-  }
+  const { evaluateScanOnCapture, testVisionOffline, evalFlowSnippet } = require('./vision-lab').createVisionLab({
+    storage, configStore, acquireExploreCapture, parseExploreRegion,
+  });
 
   async function saveAssetFromCapture(opts = {}) {
     const mode = String(opts.execution_mode || opts.executionMode || 'local').trim().toLowerCase() === 'child_session'
@@ -3711,12 +2982,13 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     let peakCapId = 0;
     let lastCapId = 0;
     const heldReleaseFns = [];
+    const scanScope = createScanScope(winhelper);
 
     try {
       beforeCap = await grabFrame();
       let beforeSensors = null;
       if (sensors.length > 0) {
-        const scRes = await winhelper.call('scan', { captureId: beforeCap.captureId, checks: sensors }, 8000).catch(() => null);
+        const scRes = await winhelper.call('scan', scanScope.stamp({ captureId: beforeCap.captureId, checks: sensors }), 8000);
         beforeSensors = scRes?.results || null;
       }
 
@@ -3855,7 +3127,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       let afterSensors = null;
       const evalCapId = lastCapId || peakCapId;
       if (sensors.length > 0 && evalCapId > 0) {
-        const scAfter = await winhelper.call('scan', { captureId: evalCapId, checks: sensors }, 8000).catch(() => null);
+        const scAfter = await winhelper.call('scan', scanScope.stamp({ captureId: evalCapId, checks: sensors }), 8000);
         afterSensors = scAfter?.results || null;
       }
 
@@ -3922,6 +3194,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       await releaseId(beforeCap?.captureId || 0);
       await releaseId(peakCapId);
       if (lastCapId !== peakCapId) await releaseId(lastCapId);
+      await scanScope.reset();
     }
   }
 
@@ -4058,6 +3331,8 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       flow_id: rec.flow_id,
       flow_name: rec.flow_name,
       status: rec.status,
+      dry_run: Boolean(rec.dry_run),
+      acceptance_status: rec.acceptance?.status || 'unchecked',
       elapsed_ms: elapsedMs,
       total_steps: rec.steps || 0,
       total_node_ms: Math.round(totalNodeMs),
@@ -4120,7 +3395,11 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
 
       let nextStep = '';
       if (eventKind === 'finished' && rec.status === 'success') {
-        nextStep = '本轮任务流已完整运行成功！若处于实机调试会话中，请调用 record_debug_round(outcome="verified") 与 complete_live_debug(status="verified") 结束验收。';
+        nextStep = rec.dry_run || rec.replay ? '试运行结束，尚无实跑证据。'
+          : rec.acceptance?.status === 'passed' ? '执行成功且目标验收通过。请核对需求契约、逐项证据与审查结果，再完成实机调试。'
+            : rec.acceptance?.status === 'pending' ? '执行成功，请用户在运行报告中核实待确认的人工项。'
+              : rec.acceptance?.status === 'failed' ? '执行成功但目标验收未通过，请逐项排查并复测。'
+                : '执行成功，未配置目标验收规则。请按需求契约核实实际结果。';
       } else if (eventKind === 'finished') {
         nextStep = '任务流异常结束。请结合截图、error、recent_trail 与 recent_logs 定位根因（若卡在子流程，用 get_flow 读取 current_exec_flow_id），通过 apply_ops / update_flow_script 修复并 validate_flow，然后 record_debug_round 并再次 run_flow + watch_run 复测！';
       } else if (eventKind === 'stalled' || eventKind === 'error_burst') {
@@ -4154,6 +3433,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         execution_mode: rec.execution_mode || 'local',
         dry_run: Boolean(rec.dry_run),
         status: rec.status,
+        acceptance: rec.acceptance,
         steps: rec.steps || 0,
         elapsed_ms: elapsedMs,
         error: rec.error || null,
@@ -4286,82 +3566,13 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
   }
 
   async function healthInfo() {
-    let helperOk = false;
-    try {
-      const p = await winhelper.call('ping', {}, 4000);
-      helperOk = !!p.ok;
-    } catch {
-      helperOk = false;
-    }
-    const cfgSettings = configStore.getSettings?.() || {};
-    const proAvail = visionBackend.isProAvailable(cfgSettings.vision_pro_path || '');
-    const [ocrSt, visSt] = await Promise.all([
-      ocrStatus(false).catch(() => null),
-      visionStatus().catch(() => null),
+    const { describeReadiness } = require('../engine/readiness');
+    const unavailable = e => ({ ok: false, error: e?.message || String(e) });
+    const settings = configStore.getSettings?.() || {};
+    const [ocr, status] = await Promise.all([
+      ocrStatus(false).catch(unavailable), visionStatus().catch(unavailable),
     ]);
-    const proInfo = visSt?.tier1?.info || null;
-    const vision = {
-      mode: cfgSettings.vision_backend || 'auto',
-      pro_available: proAvail,
-      pro_running: Boolean(visSt?.tier1?.running),
-      pro_idle_released: Boolean(visSt?.tier1?.idle_released),
-      effective_backend: visSt?.effective_backend || (proAvail ? 'pro' : 'builtin'),
-      match_backend: (cfgSettings.vision_backend !== 'builtin' && proAvail) ? 'pro' : 'builtin',
-      onnx_directml_compiled: Boolean(proInfo?.onnx_directml_compiled),
-      shm_ocr: Boolean(Array.isArray(proInfo?.capabilities) && proInfo.capabilities.includes('shm_ocr')),
-      active_onnx_providers: proInfo?.active_onnx_providers || {},
-    };
-    const degradations = [];
-    if (!helperOk) {
-      degradations.push({ area: 'helper', severity: 'error', reason: 'winhelper 未就绪', hint: '请检查 native/winhelper.exe' });
-    }
-    if (!proAvail || vision.effective_backend !== 'pro') {
-      degradations.push({
-        area: 'vision_pro',
-        severity: 'warn',
-        reason: 'OpenCV/ONNX 高速内核未启用，找图与视觉回退至基础 C# CPU 通道',
-        hint: '运行 npm run build:visionpro 并将 vision_backend 保持 auto/pro',
-      });
-    }
-    if (ocrSt) {
-      if (ocrSt.effective_backend !== 'onnx') {
-        degradations.push({
-          area: 'ocr_fast',
-          severity: 'warn',
-          reason: `OCR 当前已降级为 ${ocrSt.effective_backend || 'unavailable'}（未启用本地 ONNX PP-OCR）`,
-          hint: `将 PP-OCRv4 模型（det.onnx/rec.onnx/keys.txt）放入 ${ocrSt.profiles?.fast?.modelDir || 'native/ocr-models'}`,
-        });
-      }
-      if (!ocrSt.profiles?.accurate?.ready) {
-        degradations.push({
-          area: 'ocr_accurate',
-          severity: 'info',
-          reason: '高精度档位 accurate（PP-OCRv5）模型未安装，请求 accurate 时将降级至 fast',
-          hint: `将 PP-OCRv5 模型放入 ${ocrSt.profiles?.accurate?.modelDir || 'native/ocr-models/accurate'}`,
-        });
-      }
-    }
-    const hasBlockingDeg = degradations.some((d) => d.severity === 'error' || d.severity === 'warn');
-    const readiness = {
-      status: hasBlockingDeg ? 'degraded' : 'full_power',
-      ocr_effective_backend: ocrSt?.effective_backend || (ocrAvailable() ? 'winrt' : 'unavailable'),
-      ocr_engine: ocrSt?.engine || (ocrAvailable() ? 'Windows WinRT 本地 OCR（中英文）' : 'OCR 不可用'),
-      ocr_profiles: ocrSt?.profiles || null,
-      ocr_shm_enabled: vision.shm_ocr,
-      vision_effective_backend: vision.effective_backend,
-      match_backend: vision.match_backend,
-      onnx_directml_compiled: vision.onnx_directml_compiled,
-      onnx_providers: vision.active_onnx_providers,
-      capture_mode: cfgSettings.capture_mode || 'auto',
-      degradations,
-    };
-    return {
-      helper: helperOk,
-      ocr: ocrAvailable(),
-      ocr_detail: ocrSt,
-      vision,
-      readiness,
-    };
+    return describeReadiness({ settings, ocr, status });
   }
 
   async function shutdown() {
@@ -4387,7 +3598,7 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
   function waitRun(runId) {
     const run = runs.get(runId);
     if (!run) return Promise.resolve(null);
-    if (!['running', 'paused', 'stopping'].includes(run.record.status)) {
+    if (run.finalized) {
       return Promise.resolve(publicRun(run.record));
     }
     return new Promise((resolve) => {
@@ -4395,60 +3606,27 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     });
   }
 
-  async function validateUiGraph({ project = 'global', graphId = 'default', runOfflineEval = true } = {}) {
+  async function validateUiGraph({ project = 'global', graphId = 'default', runOfflineEval = true, graphOverride, strictReferenceSize = false, deadline = 0 } = {}) {
     if (!uiGraphRef) throw new Error('UI 路由图存储未启用');
-    const graph = uiGraphRef.resolveGraph ? uiGraphRef.resolveGraph(graphId, project) : uiGraphRef.get(project, graphId);
+    const graph = graphOverride || (uiGraphRef.resolveGraph ? uiGraphRef.resolveGraph(graphId, project) : uiGraphRef.get(project, graphId));
     if (!graph) throw new Error(`未找到界面路由图: ${project}/${graphId}`);
     const { evaluateGraphOffline } = require('../engine/ui-graph-runtime');
     const cfgSettings = configStore.getSettings?.() || {};
-    const ocrCaptureFn = async (captureId, region = '', ocrOpts = {}) => {
-      const ocrBackend = String(cfgSettings.ocr_backend || 'auto').toLowerCase();
-      const proPath = cfgSettings.vision_pro_path || '';
-      if (ocrBackend !== 'winrt' && visionBackend.isProAvailable(proPath)) {
-        try {
-          const shm = await winhelper.call('export_capture_shm', { captureId, region: region || '', slot: 'uigraph_ocr' }, 8000);
-          if (shm?.ok && shm.shmName) {
-            const res = await ocrShm(shm.shmName, {
-              backend: ocrBackend,
-              modelDir: cfgSettings.ocr_model_dir || '',
-              accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
-              visionProPath: proPath,
-              scale: ocrOpts.scale || 2,
-              preprocess: ocrOpts.preprocess || '',
-              profile: ocrOpts.profile || 'auto',
-            });
-            if (res?.ok) return Array.isArray(res.lines) ? res.lines : [];
-          }
-        } catch { /* fallback below */ }
-      }
-      const crop = await winhelper.call('save_ocr_crop', { captureId, region: region || '', scale: ocrOpts.scale || 2, preprocess: ocrOpts.preprocess || '' }, 10000);
-      if (!crop?.path) return [];
-      try {
-        const res = await ocrFile(crop.path, {
-          backend: ocrBackend,
-          modelDir: cfgSettings.ocr_model_dir || '',
-          accurateModelDir: cfgSettings.ocr_model_dir_accurate || '',
-          visionProPath: proPath,
-          profile: ocrOpts.profile || 'auto',
-        });
-        return Array.isArray(res?.lines) ? res.lines : [];
-      } finally {
-        try { fs.unlinkSync(crop.path); } catch { /* ignore */ }
-      }
-    };
+    const ocrCaptureFn = (...args) => readCaptureLines(cfgSettings, ...args);
     const findTemplateOnCaptureFn = async (captureId, assetName, imgOpts = {}) => {
-      const b64 = await storage.readAssetBase64(assetName).catch(() => '');
-      if (!b64) return { found: false };
+      const asset = await storage.readAsset(assetName);
+      if (!asset?.base64) throw new Error('未找到模板素材 ' + assetName);
       return visionBackend.matchTemplate({
         captureId,
-        image: b64,
-        templateKey: `asset:${assetName}`,
+        image: asset.base64,
+        templateKey: `${asset.name}:${asset.mtime || 0}`,
         region: imgOpts.region || '',
         threshold: imgOpts.threshold ?? 0.82,
         grayscale: Boolean(imgOpts.grayscale),
       }, { mode: cfgSettings.vision_backend || 'auto', customPath: cfgSettings.vision_pro_path || '' });
     };
     return evaluateGraphOffline(graph, {
+      runOfflineEval, strictReferenceSize, deadline,
       resolveRefPath: runOfflineEval ? ((file) => uiGraphRef.getRefFilePath(graph.project, graph.id, file)) : null,
       winhelper: runOfflineEval ? winhelper : null,
       ocrCaptureFn,
@@ -4462,19 +3640,24 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     target = '',
     windowTitle = '',
     executionMode = 'local',
-    dryRun = false,
+    dryRun = true,
     startScreen = '',
     maxSteps = 12,
     keyMap = null,
     includeContextual = false,
   } = {}) {
+    if (shuttingDown) throw new StopRun();
+    if (typeof dryRun !== 'boolean') throw new Error('dry_run 必须为布尔值');
+    if (!['local', 'child_session'].includes(executionMode)) throw new Error('未知路由测试环境');
+    if (!dryRun && !String(windowTitle || '').trim()) throw new Error('实机路由测试需要目标窗口标题');
+    if (dryRun && executionMode === 'child_session' && !startScreen) throw new Error('子会话预演请指定起始界面 start_screen');
     if (!uiGraphRef) throw new Error('UI 路由图存储未启用');
     const graph = uiGraphRef.resolveGraph ? uiGraphRef.resolveGraph(graphId, project) : uiGraphRef.get(project, graphId);
     if (!graph) throw new Error(`未找到界面路由图: ${project}/${graphId}`);
     const logs = [];
     const ephemeralRun = {
       record: {
-        run_id: `ui_route_test_${Date.now()}`,
+        run_id: `ui_route_test_${Date.now()}_${++runCounter}`,
         flow_id: '__ui_route_test__',
         flow_name: `界面路由测试: ${graph.name}`,
         project,
@@ -4537,9 +3720,21 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       if (origLog) return origLog(msg, level, nodeId, extra);
     };
     const { sdk, cleanup } = createMeoSdk(ctx, '__ui_route_test__');
+    const id = ephemeralRun.record.run_id;
+    if (!dryRun) {
+      admission.checkOwnership({ executionMode, inputMode: 'foreground' });
+      ephemeralRun.ownsResources = true;
+      ephemeralRun.ownsForeground = executionMode === 'local';
+      runs.set(id, ephemeralRun);
+      activeRunId = id;
+      cancelIdleMemoryTrim();
+    }
     try {
-      if (syntheticFlow.target.window_title && !dryRun) {
-        await sdk.findWindow({ title: syntheticFlow.target.window_title }).catch(() => null);
+      if (!dryRun) {
+        await host.ensureSessionMode(executionMode);
+        if (executionMode === 'child_session' && !ephemeralRun.childBridge) throw new Error('子会话连接不可用');
+        const win = await sdk.findWindow({ title: syntheticFlow.target.window_title });
+        if (!win?.hwnd) throw new Error('路由测试未找到指定目标窗口');
       }
       const res = await navigateTo(sdk, {
         graph,
@@ -4550,10 +3745,23 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
         keyMap: keyMap && typeof keyMap === 'object' ? keyMap : null,
         includeContextual: Boolean(includeContextual),
       });
-      return { ...res, logs };
+      ephemeralRun.record.status = res.ok ? 'success' : 'failed';
+      return { ...res, execution_mode: executionMode, logs };
     } finally {
-      await cleanup().catch(() => {});
-      releaseRunCaptures(ephemeralRun);
+      try {
+        try { await cleanup(); }
+        finally { await releaseRunDevices(ephemeralRun, { releaseRunCaptures, childSession: childSessionRef, winhelper, shuttingDown }); }
+      } finally {
+        if (!dryRun) {
+          if (runtime.abort) ephemeralRun.record.status = 'stopped';
+          else if (ephemeralRun.record.status === 'running') ephemeralRun.record.status = 'error';
+          ephemeralRun.ownsResources = false;
+          runs.delete(id);
+          if (activeRunId === id) activeRunId = null;
+          for (const resolve of ephemeralRun.waiters.splice(0)) resolve();
+          if (!shuttingDown && !activeRunObjects().length) scheduleIdleMemoryTrim();
+        }
+      }
     }
   }
 
@@ -4567,17 +3775,20 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
     triggerHotkeyAction,
     syncHotkeys,
     getRun,
+    ...createRunAcceptanceStore({ runs, resolveUserDataBase }),
     getArtifacts,
     getStats,
     onEvent,
     setReviewHandler: (fn) => { reviewHandler = fn; },
     setScheduler: (s) => { schedulerRef = s; },
     setSidecarStore: (s) => { sidecarRef = s; },
+    setAutoTaskManager: (manager) => { autoTasks = manager; },
     setNotificationService: (n) => { notificationsRef = n; },
     setChildSessionManager: (c) => { childSessionRef = c; },
     setCustomHotkeyHandler: (fn) => { customHotkeyHandler = fn; },
     activeSummary,
     activeRuns,
+    hasUnfinishedRuns: () => admission.pendingCount > 0 || [...runs.values()].some(run => !run.finalized),
     listRuns,
     probeWindow,
     listCdpTargets: (endpoint = '') => cdp.listTargets(endpoint),

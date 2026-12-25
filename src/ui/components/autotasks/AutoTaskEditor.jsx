@@ -1,4 +1,6 @@
 import React from 'react';
+import { AttemptList } from './ExecutionPlan.jsx';
+import { ConflictFields } from './ScheduleForecast.jsx';
 import {
   Play, Square, Plus, Save, Trash2, Copy, Download, Upload,
   Clock, Power, ArrowLeft, ChevronDown, ChevronRight,
@@ -83,9 +85,10 @@ export default function AutoTaskEditor({
   toggleStepExpand,
   ensureFlowLoaded,
   handleResetCheckpoint = null,
+  handlePlan,
   selectedServerTask = null,
   toggleCollapseParent = null,
-  onSaveFlowOptions = null,
+  sharedWrites,
   onOpenRouteStudio = null,
   onOpenRunLogs,
   onToggleChildPreview,
@@ -320,7 +323,7 @@ export default function AutoTaskEditor({
                 <button type="button" className="icon-btn" onClick={(e) => handleDuplicateTask(draft, e)} title="复制此自动任务">
                   <Copy size={14} />
                 </button>
-                <button type="button" className="icon-btn" onClick={(e) => handleExportTask(draft, e)} title="导出规范 .meoauto.json 文件">
+                <button type="button" className="icon-btn" onClick={(e) => handleExportTask(draft, e)} title={draft.table_batch ? '导出逐行结果' : '导出规范 .meoauto.json 文件'}>
                   <Download size={14} />
                 </button>
                 <button type="button" className="icon-btn danger" onClick={(e) => handleDeleteTask(draft, e)} title="删除此自动任务">
@@ -429,6 +432,10 @@ export default function AutoTaskEditor({
               })}
             </div>
 
+            {draft.trigger?.type !== 'manual' && <div className="at-trigger-params wrap">
+              <ConflictFields value={draft} onChange={patchDraft}/>
+              <span className="muted-sm">仅定时派发时生效。前台、子会话或目标被占用时按此策略处理，跳过或失败会结束本轮，不执行收尾。</span>
+            </div>}
             {draft.trigger?.type === 'after_startup' && (
               <div className="at-trigger-params">
                 <span className="at-param-label">妙妙助手启动后延迟</span>
@@ -633,10 +640,12 @@ export default function AutoTaskEditor({
                 <span className="at-card-icon"><Layers size={15} /></span>
                 <div>
                   <h3 className="at-card-title">2. 任务流运行队列 ({(draft.steps || []).length})</h3>
-                  <div className="at-card-sub">按从上到下的顺序依次执行；新步骤默认动态沿用各任务流在运行台的最新策略，展开后也可按需独立覆写</div>
+                  <div className="at-card-sub">{draft.table_batch ? '已绑定本地表格。输入修正请重新导入，分享请单独选择基础流程。' : '按从上到下的顺序依次执行。展开步骤可独立覆盖运行策略。'}</div>
                 </div>
               </div>
               <div className="row gap-6">
+                <button type="button" className="btn small" onClick={e => handlePlan(draft, e)}>执行清单</button>
+                {!draft.table_batch && <>
                 <button type="button" className="btn small primary" onClick={() => setFlowPickerOpen((v) => !v)}>
                   <Plus size={13} /> 添加任务流
                 </button>
@@ -646,6 +655,7 @@ export default function AutoTaskEditor({
                 <button type="button" className="btn small ghost" onClick={addDelayStep}>
                   <Timer size={13} /> 添加等待
                 </button>
+                </>}
               </div>
             </div>
 
@@ -773,7 +783,13 @@ export default function AutoTaskEditor({
               </div>
             )}
 
-            {(draft.steps || []).length === 0 ? (
+            {draft.table_batch ? (
+              <div className="at-plan-row">
+                <strong>{draft.steps[0]?.flow_name} · 标识列 {draft.table_batch.key_column}</strong>
+                <span>{Object.entries(draft.table_batch.mapping).map(([k,v]) => v + ' → ' + k).join('、')}</span>
+                <span>每行派发一次，重复运行前需要核实记录。执行清单可查看每行输入、产物与恢复选项。</span>
+              </div>
+            ) : (draft.steps || []).length === 0 ? (
               <div className="at-queue-empty">
                 <Layers size={28} className="muted-icon" />
                 <div className="at-queue-empty-title">运行队列为空</div>
@@ -818,7 +834,7 @@ export default function AutoTaskEditor({
                       duplicateStep={duplicateStep}
                       removeStep={removeStep}
                       ensureFlowLoaded={ensureFlowLoaded}
-                      onSaveFlowOptions={onSaveFlowOptions}
+                      sharedWrites={sharedWrites}
                       onOpenRouteStudio={onOpenRouteStudio}
                     />
                   );
@@ -963,10 +979,21 @@ export default function AutoTaskEditor({
                         <span className="at-hist-stat">
                           成功 {h.succeeded_steps}/{h.total_steps} 步 · 耗时 {formatDuration(h.duration_ms || 0)}
                         </span>
-                        {h.post_action_executed && (
+                        {h.dry_run && <span className="at-meta-chip">试运行{h.post_action_preview ? ` · 预演收尾 ${h.post_action_preview.type}` : ''}</span>}
+                        {!h.dry_run && h.post_action_executed && (
                           <span className="at-meta-chip">收尾：{h.post_action_executed}</span>
                         )}
                         {h.error && <span className="at-hist-err" title={h.error}>{h.error}</span>}
+                        {h.resume_of && <span className="at-meta-chip">补跑 · 已省略收尾</span>}
+                        {h.steps?.some(s => s.attempts?.length) && <details className="at-attempts">
+                          <summary>逐次结果与运行报告 · {h.cycle_key}</summary>
+                          {h.steps.map((s, index) => s.attempts?.length ? (
+                            <div key={s.step_id || index}>
+                              <strong>{index + 1}. {s.label || s.flow_id || s.auto_task_id || '等待'}</strong>
+                              <AttemptList attempts={s.attempts} onLogs={s.type === 'flow' ? onOpenRunLogs : null} />
+                            </div>
+                          ) : null)}
+                        </details>}
                       </div>
                     );
                   })}

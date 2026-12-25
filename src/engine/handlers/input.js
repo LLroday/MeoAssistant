@@ -1,6 +1,6 @@
 'use strict';
 
-const { NodeError, ok } = require('../primitives');
+const { NodeError, isStopError, ok } = require('../primitives');
 const { num, integer, boolean, text } = require('../../shared/util');
 const {
   regionOf, coordsOf, focusIfNeeded, captureOrThrow,
@@ -30,6 +30,7 @@ HANDLERS['input.click'] = async (ctx, node, p, inputs) => {
     if (after > 0) await ctx.sleep(typeof ctx.jitterWait === 'function' ? ctx.jitterWait(after) : after);
     return ok('then', { screenX: res?.screenX || 0, screenY: res?.screenY || 0 });
   } catch (e) {
+    if (isStopError(e)) throw e;
     ctx.log(`点击失败: ${e.message}`, 'error', node.id);
     return ok('failed', { error: e.message });
   }
@@ -60,6 +61,7 @@ HANDLERS['input.mouse_relative'] = async (ctx, node, p, inputs) => {
       steps: Number(res?.steps ?? 1),
     });
   } catch (e) {
+    if (isStopError(e)) throw e;
     ctx.log(`相对移动鼠标失败: ${e.message}`, 'error', node.id);
     return ok('failed', { dx: 0, dy: 0, steps: 0, error: e.message });
   }
@@ -150,6 +152,7 @@ HANDLERS['input.click_until'] = async (ctx, node, p, inputs) => {
         ...(useFgFallback ? { occlusionPolicy: 'topmost_raise', restoreBackground: true } : {}),
       });
     } catch (e) {
+      if (isStopError(e)) throw e;
       if (attempt >= maxAttempts) throw e;
       ctx.log(`第 ${attempt}/${maxAttempts} 次点击遇到暂态输入异常（${e.message}），等待后重试`, 'warn', node.id);
       await ctx.sleep(Math.min(1.0, retryInterval));
@@ -295,10 +298,14 @@ HANDLERS['input.key'] = async (ctx, node, p, inputs) => {
   const times = integer(inputs.times, integer(p.times, 1));
   if (ctx.dryRun) return ok('then');
   try {
-    await focusIfNeeded(ctx, p);
-    await ctx.dispatchKey(key, mode, num(p.hold, 0.05), times, text(p.inputMode, 'inherit'));
+    const inputMode = text(p.inputMode, 'inherit');
+    if (mode !== 'up') await focusIfNeeded(ctx, p);
+    if (mode === 'down' && ctx.inputs) await ctx.inputs.press('key', key, { inputMode });
+    else if (mode === 'up' && ctx.inputs) await ctx.inputs.release('key', key, { inputMode });
+    else await ctx.dispatchKey(key, mode, num(p.hold, 0.05), times, inputMode);
     return ok('then');
   } catch (e) {
+    if (isStopError(e)) throw e;
     ctx.log(e.message, 'error', node.id);
     return ok('failed', { error: e.message });
   }
@@ -313,6 +320,7 @@ HANDLERS['input.key_combo'] = async (ctx, node, p, inputs) => {
     await ctx.dispatchCombo(combo, num(p.hold, 0.06), text(p.inputMode, 'inherit'));
     return ok('then');
   } catch (e) {
+    if (isStopError(e)) throw e;
     return ok('failed', { error: e.message });
   }
 };

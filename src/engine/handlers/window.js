@@ -1,6 +1,8 @@
 'use strict';
 
-const { NodeError, Result, ok } = require('../primitives');
+const { refreshWindow } = require('../window-target');
+
+const { NodeError, Result, ok, isStopError } = require('../primitives');
 const { num, integer, boolean, text, parseRegion, safeName, extractJson } = require('../../shared/util');
 const { findText: matchText, extractNumber } = require('../ocr');
 const {
@@ -27,19 +29,20 @@ HANDLERS['window.focus'] = async (ctx, node, p) => {
     ctx.checkStop();
     const info = title ? await ctx.host.findWindow(title, minW, minH) : (ctx.window || await ctx.host.findWindow(null, minW, minH));
     if (info) {
-      if (bgMode) {
-        if (typeof ctx.host.sendToBack === 'function') {
-          try { await ctx.host.sendToBack(info.hwnd); } catch { /* ignore */ }
+      ctx.checkStop();
+      if (ctx.dryRun || bgMode) {
+        if (!ctx.dryRun && typeof ctx.host.sendToBack === 'function') {
+          try { await ctx.host.sendToBack(info.hwnd); } catch (e) { if (isStopError(e)) throw e; ctx.log(e.message, 'warn', node.id); }
         }
         if (boolean(p.setAsTarget, true)) {
-          ctx.setTargetWindow(info);
+          ctx.setTargetWindow(ctx.dryRun ? info : await refreshWindow(ctx, info));
         }
         return ok('then', { hwnd: info.hwnd, title: info.title });
       }
+      ctx.host.claimForeground?.();
       const focused = await ctx.host.focusWindow(info.hwnd);
       if (boolean(p.setAsTarget, true)) {
-        const fresh = await ctx.host.windowInfo(info.hwnd);
-        ctx.setTargetWindow(fresh || info);
+        ctx.setTargetWindow(await refreshWindow(ctx, info));
       }
       if (focused) return ok('then', { hwnd: info.hwnd, title: info.title });
     }
@@ -67,18 +70,24 @@ HANDLERS['window.check'] = async (ctx, node, p) => {
     return ok('not_found', { hwnd: 0, title: '', width: 0, height: 0, clientWidth: 0, clientHeight: 0 });
   }
   const bgMode = typeof ctx.isBackgroundMode === 'function' && ctx.isBackgroundMode();
-  if (boolean(p.focus, false) && !bgMode) {
+  if (!ctx.dryRun && boolean(p.focus, false) && !bgMode) {
+    ctx.checkStop?.();
+    ctx.host.claimForeground?.();
     await ctx.host.focusWindow(info.hwnd);
-    info = (await ctx.host.windowInfo(info.hwnd)) || info;
+    info = await refreshWindow(ctx, info);
   }
   const cw = integer(p.clientWidth, 0);
   const ch = integer(p.clientHeight, 0);
   let resizeRes = null;
-  if (cw > 0 && ch > 0) {
+  if (!ctx.dryRun && cw > 0 && ch > 0) {
     const alreadySized = Number(info.client_width) === cw && Number(info.client_height) === ch;
-    if (!alreadySized && typeof ctx.host.resizeWindow === 'function') {
+    if (!alreadySized) {
+      if (typeof ctx.host.resizeWindow !== 'function') throw new NodeError('当前宿主未提供 resizeWindow');
+      ctx.checkStop?.();
+      if (!bgMode) ctx.host.claimForeground?.();
       resizeRes = await ctx.host.resizeWindow(info.hwnd, cw, ch, true, bgMode);
-      info = (await ctx.host.windowInfo(info.hwnd)) || info;
+      if (resizeRes?.ok !== true) throw new NodeError(resizeRes?.error || '窗口缩放未确认');
+      info = await refreshWindow(ctx, info);
     }
   }
   if (boolean(p.setAsTarget, true)) {
@@ -108,10 +117,12 @@ HANDLERS['window.resize'] = async (ctx, node, p) => {
   const start = Date.now();
   for (;;) {
     ctx.checkStop();
-    const info = title ? await ctx.host.findWindow(title) : (ctx.window || await ctx.host.findWindow(''));
+    const info = title ? await ctx.host.findWindow(title) : (ctx.window ? await ctx.requireWindow() : await ctx.host.findWindow(''));
     if (info) {
+      ctx.checkStop?.();
+      if (!bgMode) ctx.host.claimForeground?.();
       const res = await ctx.host.resizeWindow(info.hwnd, targetW, targetH, true, bgMode);
-      const fresh = (await ctx.host.windowInfo(info.hwnd)) || info;
+      const fresh = await refreshWindow(ctx, info);
       ctx.setTargetWindow(fresh);
       if (typeof ctx.setCoordReference === 'function') {
         ctx.setCoordReference(targetW, targetH, fresh.hwnd, 'resize');

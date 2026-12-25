@@ -146,7 +146,7 @@ function createStorage(dataDir, { projectStore = null } = {}) {
         reason: String(reason || (source === 'ui' ? '界面保存' : (source === 'ai' ? 'AI 修改' : '自动快照'))),
         flow: prevFlow,
       };
-      await fsp.writeFile(outPath, JSON.stringify(record, null, 2), 'utf8');
+      await fsp.writeFile(outPath, JSON.stringify(record, null, 2), { encoding: 'utf8', flag: 'wx' });
       lastSnapshotAt.set(flowId, now);
 
       // Prune beyond MAX_HISTORY_PER_FLOW
@@ -158,13 +158,15 @@ function createStorage(dataDir, { projectStore = null } = {}) {
         }
       }
       return ts;
-    } catch {
+    } catch (e) {
+      if (snapshot === true) throw new Error('无法保留修改前快照，已取消写入：' + e.message, { cause: e });
       return null;
     }
   }
 
   async function saveFlow(flow, opts = {}) {
     ensureDirs();
+    require('../shared/target-coordinates').coordinatesFor(flow.target || {});
     const norm = normalizeFlow(flow);
     norm.updated_at = nowIso();
     const fp = flowPath(norm.id);

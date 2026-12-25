@@ -5,14 +5,20 @@ const { sendJson, sendError } = require('../http/util');
 function registerScheduleRoutes(router) {
   router.add('GET', '/api/schedules', async (ctx) => {
     const { scheduler } = ctx.services;
-    sendJson(ctx.res, 200, { ok: true, schedules: scheduler ? scheduler.list() : [] });
+    sendJson(ctx.res, 200, { ok: true, schedules: scheduler ? scheduler.list() : [], storage_error: scheduler?.storageError || null });
   });
 
   router.add('POST', '/api/schedules', async (ctx) => {
     const { scheduler } = ctx.services;
     if (!scheduler) { sendError(ctx.res, 500, '定时调度服务未就绪'); return; }
     const body = await ctx.body();
-    const created = await scheduler.schedule(body || {});
+    let created;
+    try { created = await scheduler.schedule(body || {}); }
+    catch (e) {
+      if (scheduler.storageError) throw e;
+      sendError(ctx.res, 400, e.message);
+      return;
+    }
     sendJson(ctx.res, 200, { ok: true, schedule: created, schedules: scheduler.list() });
   });
 

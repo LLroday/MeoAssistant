@@ -2,7 +2,8 @@
 
 const { NodeError, Result, ok } = require('../primitives');
 const { num, integer, boolean, text, parseRegion, safeName, extractJson } = require('../../shared/util');
-const { buildScanChecks, evalWhen, scaleScanResults } = require('../scan-utils');
+const { buildScanChecks, evalWhen, scanFrame } = require('../scan-utils');
+const { selectUiControl } = require('../../shared/ui-control');
 const { findText: matchText, extractNumber, defaultPadForRegion } = require('../ocr');
 const {
   toPhysicalPoint,
@@ -20,6 +21,28 @@ const {
 const HANDLERS = {};
 
 /* ───────────────────────── 图像识别 ───────────────────────── */
+
+HANDLERS['vision.ui_control'] = async (ctx, node, p) => {
+  if (!ctx.flow.target?.window_title?.trim() || !ctx.windowTitle() || ctx.isChildSession || ctx.effectiveInputMode() === 'cdp') {
+    throw new NodeError('控件识别需要明确绑定本机非 CDP 目标窗口');
+  }
+  if (ctx.dryRun) return new Result(null, { found: false, matchCount: 0 });
+  const win = await ctx.requireWindow();
+  const result = await ctx.host.inspectUiControls({ hwnd: win.hwnd, process_id: win.pid, max_results: 100 }, ctx.activeStepCancel?.signal);
+  ctx.checkStop();
+  if (!result.ok || result.hwnd !== win.hwnd || result.process_id !== win.pid ||
+    result.width !== win.client_width || result.height !== win.client_height) {
+    throw new NodeError('控件探测结果与当前目标窗口不一致');
+  }
+  if (result.truncated) throw new NodeError('控件树超过探测上限，无法确认唯一匹配');
+  const match = selectUiControl(result.controls, p);
+  const scale = ctx.getCoordScale(win);
+  const output = toLogicalBoxResult(match, scale);
+  if (output.found && scale?.active && (output.x < 0 || output.x >= scale.refW || output.y < 0 || output.y >= scale.refH)) {
+    throw new NodeError('控件中心位于参考坐标区域之外');
+  }
+  return new Result(null, output);
+};
 
 HANDLERS['vision.find_image'] = async (ctx, node, p, inputs) => {
   if (ctx.dryRun && !ctx.window && !ctx.windowTitle()) return new Result(null, fmtImageResult({ found: false }));
@@ -171,6 +194,7 @@ HANDLERS['vision.wait_stable'] = async (ctx, node, p, inputs) => {
 };
 
 HANDLERS['vision.screenshot'] = async (ctx, node, p) => {
+  if (ctx.dryRun) return ok('then', { path: '', url: '' });
   const cap = captureOrThrow(ctx, boolean(p.fullWindow) ? await ctx.captureFull() : await ctx.capture(true));
   const region = text(p.region).trim();
   const saved = await ctx.saveCapture(cap, region, text(p.name));
@@ -446,24 +470,13 @@ HANDLERS['vision.multi_check'] = async (ctx, node, p) => {
   const mode = text(p.mode, 'any').toLowerCase();
   let checks = p.checks;
   if (typeof checks === 'string') {
-    try { checks = JSON.parse(checks); } catch { checks = []; }
+    try { checks = JSON.parse(checks); } catch { throw new NodeError('checks 必须是合法 JSON 数组'); }
   }
   if (!Array.isArray(checks) || !checks.length) {
     return ok('none', { results: {}, first: '' });
   }
   const { nativeChecks, specList } = await buildScanChecks(ctx, checks);
-  let scanResults = {};
-  if (nativeChecks.length > 0 && typeof ctx.host.scan === 'function') {
-    const win = await ctx.resolveWindow();
-    const capMode = ctx.flow.settings?.capture_mode || ctx.settings.capture_mode || 'auto';
-    const res = await ctx.host.scan({
-      hwnd: win?.hwnd || 0,
-      mode: capMode,
-      checks: nativeChecks,
-    });
-    const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(win) : null;
-    scanResults = scaleScanResults((res && res.results) ? res.results : {}, sc);
-  }
+  const { results: scanResults } = await scanFrame(ctx, nativeChecks, { ephemeral: true });
   const scope = ctx.evalScope({ scan: scanResults });
   const results = {};
   let first = '';

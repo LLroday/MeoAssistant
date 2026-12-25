@@ -123,7 +123,10 @@ internal static partial class Program
         }
         int pw = NextPow2(img.W);
         int ph = NextPow2(img.H);
-        int total = pw * ph;
+        long entryBytes = checked((long)pw * ph * 4L * sizeof(double));
+        if (entryBytes > MaxSourceFftBudgetBytes)
+            throw new Exception("FFT exceeds byte budget; reduce the region or use useFft: false");
+        int total = checked(pw * ph);
         var iRe = new double[total];
         var iIm = new double[total];
         var i2Re = new double[total];
@@ -150,21 +153,16 @@ internal static partial class Program
                 _totalSourceFftBytes = Math.Max(0L, _totalSourceFftBytes - oldBytes);
                 SourceFftBytes.Remove(cacheKey);
             }
-            else
-            {
-                SourceFftOrder.Enqueue(cacheKey);
-            }
-            long entryBytes = (long)total * 4L * sizeof(double);
+            QueueNewest(SourceFftOrder, cacheKey);
             SourceFftCache[cacheKey] = entry;
             SourceFftBytes[cacheKey] = entryBytes;
             _totalSourceFftBytes += entryBytes;
             while (SourceFftOrder.Count > 0 && !SourceFftCache.ContainsKey(SourceFftOrder.Peek()))
                 SourceFftOrder.Dequeue();
-            while (SourceFftCache.Count > MaxSourceFftCount || (SourceFftCache.Count > 1 && _totalSourceFftBytes > MaxSourceFftBudgetBytes))
+            while (SourceFftCache.Count > MaxSourceFftCount || _totalSourceFftBytes > MaxSourceFftBudgetBytes)
             {
                 if (SourceFftOrder.Count == 0) break;
                 string old = SourceFftOrder.Dequeue();
-                if (old == cacheKey) continue;
                 SourceFftCache.Remove(old);
                 long b;
                 if (SourceFftBytes.TryGetValue(old, out b))
@@ -481,8 +479,8 @@ internal static partial class Program
         var all = new List<Candidate>();
         double bestDistinctSecond = 0.0;
         var fullImg = ExtractFeatureImage(imgData, region, feature);
-        string fftCacheKey = (sourceKey.Length > 0 && region.X == 0 && region.Y == 0 && region.Width == imgData.W && region.Height == imgData.H)
-            ? (sourceKey + ":" + feature)
+        string fftCacheKey = (imgData.SourceVersion > 0 && sourceKey.Length > 0 && region.X == 0 && region.Y == 0 && region.Width == imgData.W && region.Height == imgData.H)
+            ? (imgData.SourceVersion.ToString() + ":" + feature)
             : "";
 
         try
@@ -1326,14 +1324,14 @@ internal static partial class Program
         double captureMs = 0.0;
         int captureId = GetInt(p, "captureId", 0);
         IntPtr scanHwnd = GetHwnd(p);
-        bool ephemeral = GetBool(p, "ephemeral", false);
+        bool ephemeral = GetBool(p, "ephemeral", true);
         int ox = 0, oy = 0;
         int fullW = 0, fullH = 0;
         ImageData data;
         object rawChecks = null;
         if (p != null) p.TryGetValue("checks", out rawChecks);
 
-        if (captureId > 0 && Captures.ContainsKey(captureId))
+        if (captureId > 0)
         {
             data = GetCaptureBgra(captureId);
             fullW = data.W;
@@ -1400,27 +1398,34 @@ internal static partial class Program
                 if (bmp == null) throw new Exception("截取窗口客户区失败");
                 fullW = bmp.Width;
                 fullH = bmp.Height;
-                if (hasOuterRegion)
+                try
                 {
-                    var r = RegionOf(p, bmp.Width, bmp.Height);
-                    if (r.Width > 0 && r.Height > 0 && (r.X != 0 || r.Y != 0 || r.Width != bmp.Width || r.Height != bmp.Height))
+                    Rectangle rect = new Rectangle(0, 0, fullW, fullH);
+                    if (hasOuterRegion) rect = RegionOf(p, fullW, fullH);
+                    else if (ephemeral && TryComputeChecksBoundingBox(rawChecks, fullW, fullH, out rect))
                     {
-                        var sub = bmp.Clone(r, PixelFormat.Format32bppArgb);
-                        bmp.Dispose();
-                        bmp = sub;
+                        ox = rect.X;
+                        oy = rect.Y;
+                    }
+                    if (ephemeral)
+                    {
+                        data = ToScanBgra(bmp, rect);
+                        captureId = 0;
+                    }
+                    else
+                    {
+                        if (rect.Width != fullW || rect.Height != fullH)
+                        {
+                            var sub = bmp.Clone(rect, PixelFormat.Format32bppArgb);
+                            bmp.Dispose();
+                            bmp = sub;
+                        }
+                        captureId = StoreCapture(bmp);
+                        bmp = null;
+                        data = GetCaptureBgra(captureId);
                     }
                 }
-                if (ephemeral)
-                {
-                    data = ToBgra(bmp);
-                    bmp.Dispose();
-                    captureId = 0;
-                }
-                else
-                {
-                    captureId = StoreCapture(bmp);
-                    data = GetCaptureBgra(captureId);
-                }
+                finally { if (bmp != null) bmp.Dispose(); }
             }
             capSw.Stop();
             captureMs = Math.Round(capSw.Elapsed.TotalMilliseconds, 2);
@@ -1433,7 +1438,7 @@ internal static partial class Program
             foreach (var item in (System.Collections.IEnumerable)rawChecks)
             {
                 var chk = item as Dictionary<string, object>;
-                if (chk == null) { idx++; continue; }
+                if (chk == null) throw new Exception("scan: invalid check " + idx);
                 string cid = GetString(chk, "id");
                 if (cid.Length == 0) cid = "chk_" + idx;
                 string kind = GetString(chk, "kind").Trim().ToLowerInvariant();
@@ -1517,7 +1522,7 @@ internal static partial class Program
                     }
                     else
                     {
-                        r = Ok("matched", false, "meanDiff", 0.0);
+                        throw new Exception("diff: otherCaptureId is missing or expired");
                     }
                 }
                 else if (kind == "bar_fill")
@@ -1546,7 +1551,8 @@ internal static partial class Program
                 }
                 else if (kind == "roi_diff")
                 {
-                    r = RoiDiffData(data, chk, ox, oy);
+                    r = RoiDiffData(data, chk, ox, oy, GetString(p, "roiScope"),
+                        GetString(p, "roiTarget") + ":" + scanHwnd.ToInt64() + ":" + GetString(p, "region"));
                 }
                 else if (kind == "cursor_state")
                 {
@@ -1564,7 +1570,9 @@ internal static partial class Program
                 {
                     r = AudioTemplateMatchCheck(chk);
                 }
-                if (r != null) results[cid] = r;
+                if (r == null) throw new Exception("scan: unknown kind " + kind + " (" + cid + ")");
+                if (results.ContainsKey(cid)) throw new Exception("scan: duplicate id " + cid);
+                results[cid] = r;
                 idx++;
             }
         }

@@ -98,12 +98,15 @@ async function startBackendServer({
   uiDistDir = '',
   projectRoot = '',
   authToken = '',
+  registerHotkeys = !process.env.NODE_TEST_CONTEXT,
   onShutdownRequest = null,
   onRestartRequest = null,
 } = {}) {
   const effectiveAuthToken = String(authToken || process.env.MEO_API_TOKEN || '').trim();
   const ROOT_DIR = projectRoot ? path.resolve(projectRoot) : path.resolve(__dirname, '../..');
   const DATA_DIR = resolveDataDir(dataDir);
+  const recoveredBundle = require('./bundle-journal').recoverInterruptedBundle(DATA_DIR);
+  if (recoveredBundle) console.warn('[MeoAssistant] 已在启用调度前撤销中断的导入', recoveredBundle);
   if (nativeDir) process.env.MEO_NATIVE_DIR = path.resolve(nativeDir);
 
   const UI_DIST_DIR = uiDistDir ? path.resolve(uiDistDir) : path.join(ROOT_DIR, 'dist/ui');
@@ -129,10 +132,12 @@ async function startBackendServer({
   const notificationService = createNotificationService({ dataDir: DATA_DIR });
   const childSession = createChildSessionManager({ dataDir: DATA_DIR, projectRoot: ROOT_DIR, broadcast });
   const uiGraphStore = createUiGraphStore(DATA_DIR);
-  const runner = createRunner({ storage, configStore, llm, broadcast, sidecarStore, notificationService, childSessionManager: childSession, uiGraphStore });
+  const runner = createRunner({ storage, configStore, llm, broadcast, sidecarStore, notificationService, childSessionManager: childSession, uiGraphStore, registerHotkeys });
   const scheduler = createScheduler({ dataDir: DATA_DIR, runner, storage, broadcast });
   const autoTaskManager = createAutoTaskManager({
+    configStore,
     dataDir: DATA_DIR,
+    scheduler,
     runner,
     storage,
     notificationService,
@@ -140,6 +145,7 @@ async function startBackendServer({
     broadcast,
     onCloseApp: onShutdownRequest,
   });
+  runner.setAutoTaskManager(autoTaskManager);
   runner.setScheduler(scheduler);
   runner.setSidecarStore(sidecarStore);
   void runner.syncHotkeys();
@@ -346,32 +352,11 @@ async function startBackendServer({
     uiGraphStore,
     winhelper: runner.winhelper,
     configStore,
-    ocrFn: async (captureId, region, ocrOpts = {}) => {
-      const cfg = configStore.getSettings?.() || {};
-      const { ocrShm, ocrFile } = require('../engine/ocr');
-      const visionBackend = require('../engine/vision-backend');
-      const proPath = cfg.vision_pro_path || '';
-      if ((cfg.ocr_backend || 'auto') !== 'winrt' && visionBackend.isProAvailable(proPath)) {
-        try {
-          const shm = await runner.winhelper.call('export_capture_shm', { captureId, region: region || '', slot: 'uigraph_rec' }, 6000);
-          if (shm?.ok && shm.shmName) {
-            const res = await ocrShm(shm.shmName, { backend: cfg.ocr_backend || 'auto', modelDir: cfg.ocr_model_dir || '', accurateModelDir: cfg.ocr_model_dir_accurate || '', visionProPath: proPath, scale: ocrOpts.scale || 2 });
-            if (res?.ok) return res.lines || [];
-          }
-        } catch { /* fallback */ }
-      }
-      const crop = await runner.winhelper.call('save_ocr_crop', { captureId, region: region || '', scale: ocrOpts.scale || 2 }, 6000);
-      if (!crop?.path) return [];
-      try {
-        const res = await ocrFile(crop.path, { backend: cfg.ocr_backend || 'auto', modelDir: cfg.ocr_model_dir || '', accurateModelDir: cfg.ocr_model_dir_accurate || '', visionProPath: proPath });
-        return res?.lines || [];
-      } finally {
-        try { fs.unlinkSync(crop.path); } catch { /* ignore */ }
-      }
-    },
+    ocrFn: (...args) => require('../engine/capture-ocr').readCaptureLines(configStore.getSettings?.() || {}, ...args),
     broadcast,
   });
   const toolkit = createToolkit({
+    sidecarStore,
     storage, projectStore, customNodeStore, collectionStore, agentBridge,
     runner, configStore, llm, broadcast, childSession, autoTaskManager, liveDebug, demoRecorder, benchmarkStore, uiGraphStore, uiGraphRecorder,
     rootDir: ROOT_DIR,
@@ -454,6 +439,7 @@ async function startBackendServer({
     cleanupRuntimeSessionFile();
     scheduler?.shutdown();
     autoTaskManager?.shutdown();
+    notificationService.shutdown();
     supervisor?.shutdown();
     agentBridge?.shutdown();
     routeRecorder?.shutdown();
@@ -700,21 +686,14 @@ async function startBackendServer({
     // Server-level listen errors (e.g. EADDRINUSE) are handled cleanly by server.once('error', reject) below.
   });
 
+  let actualPort;
   try {
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(port, host, () => {
-        server.removeListener('error', reject);
-        resolve();
-      });
-    });
+    actualPort = await require('./http/listen').listenHttp(server, host, port);
   } catch (err) {
     try { await shutdown(); } catch { /* ignore */ }
     throw err;
   }
 
-  const addr = server.address();
-  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
   const baseUrl = `http://${host}:${actualPort}`;
 
   // Publish runtime session file so local stdio MCP clients auto-discover active port & X-Meo-Token.

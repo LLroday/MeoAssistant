@@ -1,12 +1,15 @@
 'use strict';
 
 const vm = require('node:vm');
+const path = require('node:path');
+const { Worker } = require('node:worker_threads');
+const { updateCoordinates } = require('./target-coordinates');
 const { NODE_TYPES } = require('./nodes');
 const { newFlow, addNode, addEdge, findNode } = require('./flow');
 const { autoLayout } = require('./layout');
 const { num } = require('./util');
 
-function compileBuilderDsl(dslCode, baseFlow = null) {
+function compileBuilderDsl(dslCode, baseFlow = null, { timeoutMs = 2500 } = {}) {
   const code = String(dslCode || '');
   const flow = baseFlow
     ? {
@@ -31,10 +34,10 @@ function compileBuilderDsl(dslCode, baseFlow = null) {
     meta(info = {}) {
       if (info.name) flow.name = String(info.name);
       if (info.description !== undefined) flow.description = String(info.description);
-      if (info.window_title !== undefined) {
-        flow.target = flow.target || {};
-        flow.target.window_title = String(info.window_title);
-      }
+      flow.target ||= {};
+      const title = info.window_title ?? info.target?.window_title;
+      if (title !== undefined) flow.target.window_title = String(title);
+      updateCoordinates(flow.target, info);
       if (info.project) flow.project = String(info.project);
       if (info.folder !== undefined) flow.folder = String(info.folder);
       if (info.kind) flow.kind = String(info.kind);
@@ -105,19 +108,36 @@ function compileBuilderDsl(dslCode, baseFlow = null) {
     },
   };
 
-  const sandbox = vm.createContext({
-    Math, JSON, Number, String, Boolean, Array, Object, RegExp,
-  });
+  const sandbox = vm.createContext({ b }, { microtaskMode: 'afterEvaluate' });
   try {
-    const script = new vm.Script(`(function(b) { "use strict";\n${code}\n})`, { filename: 'flow-dsl.js' });
-    const fn = script.runInContext(sandbox, { timeout: 2500 });
-    fn(b);
+    const script = new vm.Script(`(function(b) { "use strict";\n${code}\n})(b)`, { filename: 'flow-dsl.js' });
+    script.runInContext(sandbox, { timeout: Math.max(1, Math.trunc(timeoutMs)) });
   } catch (e) {
     return { ok: false, error: `蓝图代码编译失败：${e.message || String(e)}` };
   }
 
   autoLayout(flow, { onlyMissing: true });
   return { ok: true, flow };
+}
+
+// HTTP and MCP use a separate worker so a busy builder cannot block stop/health.
+async function compileBuilderDslAsync(code, baseFlow = null, { timeoutMs = 2500 } = {}) {
+  const custom = Object.values(NODE_TYPES).filter(n => n.isCustom);
+  let worker, timer;
+  try {
+    worker = new Worker(path.join(__dirname, 'dsl-worker.js'), { workerData: { code, baseFlow, custom, timeoutMs } });
+    return await new Promise((resolve, reject) => {
+      timer = setTimeout(() => resolve({ ok: false, error: '蓝图代码编译超时' }), timeoutMs);
+      worker.once('message', resolve);
+      worker.once('error', reject);
+      worker.once('exit', () => resolve({ ok: false, error: '蓝图编译线程提前退出' }));
+    });
+  } catch (e) {
+    return { ok: false, error: '蓝图代码编译失败：' + e.message };
+  } finally {
+    clearTimeout(timer);
+    await worker?.terminate();
+  }
 }
 
 function safeIdent(prefix, idx) {
@@ -131,6 +151,10 @@ function flowToBuilderDsl(flow) {
       name: flow.name || '',
       description: flow.description || '',
       window_title: flow.target?.window_title || '',
+      reference_width: flow.target?.reference_width,
+      reference_height: flow.target?.reference_height,
+      coord_fit: flow.target?.coord_fit,
+      coord_inset: flow.target?.coord_inset,
     })});`,
     '',
   ];
@@ -184,5 +208,6 @@ function flowToBuilderDsl(flow) {
 
 module.exports = {
   compileBuilderDsl,
+  compileBuilderDslAsync,
   flowToBuilderDsl,
 };

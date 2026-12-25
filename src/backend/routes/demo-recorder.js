@@ -1,6 +1,7 @@
 'use strict';
 
 const { sendJson, sendError } = require('../http/util');
+const { buildDemoDraft } = require('../demo-draft');
 
 function registerDemoRecorderRoutes(router) {
   router.add('GET', '/api/demos/context', async (ctx) => {
@@ -61,9 +62,21 @@ function registerDemoRecorderRoutes(router) {
     if (!rec) return sendError(ctx.res, 500, '示教录帧服务未启用');
     const id = decodeURIComponent(match[1]);
     const includeEventFrames = ctx.url.searchParams.get('include_event_frames') === 'true';
-    const demo = rec.getDemo(id, { includeEventFrames });
+    const index = ctx.url.searchParams.get('event_idx');
+    const frame = ctx.url.searchParams.get('frame_idx');
+    const demo = rec.getDemo(id, { includeEventFrames, ...(index !== null && { event_indices: [Number(index)], max_frames: 3 }),
+      ...(frame !== null && { frame_indices: [Number(frame)] }) });
     if (!demo) return sendError(ctx.res, 404, `示教片段不存在: ${id}`);
     sendJson(ctx.res, 200, { ok: true, demo });
+  });
+
+  router.add('POST', /^\/api\/demos\/([^/]+)\/draft$/, async (ctx, match) => {
+    try {
+      const result = await buildDemoDraft(ctx.services, { ...await ctx.body(), demo_id: decodeURIComponent(match[1]) });
+      sendJson(ctx.res, result.ok ? 200 : 400, result);
+    } catch (e) {
+      sendError(ctx.res, 400, e.message || String(e));
+    }
   });
 
   router.add('POST', /^\/api\/demos\/([^/]+)\/evaluate$/, async (ctx, match) => {

@@ -10,7 +10,8 @@ import SidecarsTab from './SidecarsTab.jsx';
 import EngineBackendsTab from './EngineBackendsTab.jsx';
 import UpdatesAboutTab from './UpdatesAboutTab.jsx';
 import ProvidersManager from '../ai/ProvidersManager.jsx';
-import { api } from '../../api.js';
+import { api, request } from '../../api.js';
+import { installMessage, mcpConfigJson } from '../../help/mcp.mjs';
 import {
   DEFAULT_HOTKEYS,
   HOTKEY_ACTION_META,
@@ -313,30 +314,16 @@ export default function SettingsModal({ config, health, windows = [], initialTab
     }
   };
 
-  const projectRoot = health?.project_root || '';
-  const apiPort = health?.port || 8737;
-  const mcpServerEntry = health?.mcp_config;
-  const mcpJson = useMemo(() => {
-    const entry = mcpServerEntry
-      ? {
-          command: mcpServerEntry.command,
-          args: mcpServerEntry.args,
-          ...(mcpServerEntry.env && Object.keys(mcpServerEntry.env).length ? { env: mcpServerEntry.env } : {}),
-        }
-      : {
-          command: 'node',
-          args: [
-            projectRoot ? `${projectRoot}\\bin\\mcp-server.js` : 'bin/mcp-server.js',
-            '--api',
-            `http://127.0.0.1:${apiPort}`,
-          ],
-        };
-    return JSON.stringify({
-      mcpServers: {
-        'meo-assistant': entry,
-      },
-    }, null, 2);
-  }, [mcpServerEntry, projectRoot, apiPort]);
+  const [mcpCheck, setMcpCheck] = useState(null);
+  const [mcpPending, setMcpPending] = useState(false);
+  const connection = mcpCheck || health?.mcp_check;
+  async function verifyMcp() {
+    setMcpPending(true);
+    try { setMcpCheck(await request('/api/mcp/check', { method: 'POST' })); }
+    catch (e) { setMcpCheck({ ok: false, checked_at: Date.now(), error: e.message }); }
+    finally { setMcpPending(false); }
+  }
+  const mcpJson = mcpConfigJson(health?.mcp_config);
 
   const copy = async (txt) => {
     try {
@@ -1182,10 +1169,27 @@ export default function SettingsModal({ config, health, windows = [], initialTab
           {tab === 'mcp' && (
             <div className="form-grid">
               <h3>独立 stdio MCP 服务接入</h3>
-              <p className="muted-sm">将以下配置粘贴到 Claude Desktop / Cursor / Antigravity 等 MCP 客户端，即可直接调用妙妙助手全部工具（含 build_flow / apply_ops / AI 监督）。</p>
-              <pre className="code-block">{mcpJson}</pre>
               <div>
-                <button className="btn small" onClick={() => copy(mcpJson)}>
+                <button type="button" className="btn small" disabled={mcpPending} onClick={verifyMcp}>
+                  <PlugZap size={13} />{mcpPending ? '连接验证中…' : '自检本机 MCP'}
+                </button>
+                <p className="muted-sm">按本机配置启动短时连接，核对实例、工具清单与认证。外部客户端中的旧配置需单独更新。</p>
+                {connection && <div role="status">
+                  <b>{connection.ok ? '本机连接正常' : '验证未通过'}</b> · {new Date(connection.checked_at).toLocaleString()}
+                  {connection.port && <p>端口 {connection.port} · 实例 {connection.instance_id?.slice(0, 8) || '未确认'} · v{connection.version || '未知'} · {connection.tool_count ?? '未知'} 个工具</p>}
+                  {connection.missing?.length > 0 && <p>缺少 {connection.missing.join('、')}</p>}
+                  {connection.error && <p role="alert">{connection.error}</p>}
+                </div>}
+              </div>
+              <p className="muted-sm">要让外部 Agent 帮你安装，复制安装请求和配置，粘贴到可信的本机 Agent 对话框。手动配置时可单独复制 JSON。内容包含本机路径，请勿公开。</p>
+              {mcpJson ? <pre className="code-block">{mcpJson}</pre> : (
+                <div role="alert">未能读取完整的本机 MCP 配置。请确认妙妙助手已启动，重新打开设置再试。</div>
+              )}
+              <div className="row gap-8">
+                <button type="button" className="btn small primary" disabled={!mcpJson} onClick={() => copy(installMessage(mcpJson))}>
+                  <ClipboardCopy size={12} /> 复制安装请求和配置
+                </button>
+                <button type="button" className="btn small" disabled={!mcpJson} onClick={() => copy(mcpJson)}>
                   <ClipboardCopy size={12} /> 复制 MCP 配置 JSON
                 </button>
               </div>

@@ -14,10 +14,11 @@ using OpenCvSharp;
 
 namespace MeoVisionPro
 {
-    internal static class Program
+    internal static partial class Program
     {
         private sealed class CachedImage : IDisposable
         {
+            public string Key;
             public Mat Bgr;
             public Mat Gray;
             public Mat Gradient;
@@ -27,6 +28,7 @@ namespace MeoVisionPro
                 if (feature == "color") return Bgr;
                 if (Gray == null)
                 {
+                    ReserveSource(this, Bgr.Total());
                     Gray = new Mat();
                     Cv2.CvtColor(Bgr, Gray, ColorConversionCodes.BGR2GRAY);
                 }
@@ -34,6 +36,7 @@ namespace MeoVisionPro
                 {
                     if (Gradient == null)
                     {
+                        ReserveSource(this, Bgr.Total());
                         using var gx = new Mat();
                         using var gy = new Mat();
                         using var mag = new Mat();
@@ -215,6 +218,12 @@ namespace MeoVisionPro
                 { "templateBytes", _totalTemplateBytes },
                 { "onnxDetSessions", OnnxCache.Count },
                 { "onnxOcrSessions", OnnxOcrEngine.LoadedSessionCount },
+                { "sourceByteLimit", MaxSourceBudgetBytes },
+                { "templateByteLimit", MaxTemplateBudgetBytes },
+                { "probeFrameBytes", ProbeBytes(PrevFlowGray) + ProbeBytes(PrevHeightGray) + ProbeBytes(PrevVertGray) },
+                { "probeOrderCount", PrevFlowOrder.Count + PrevHeightOrder.Count + PrevVertOrder.Count },
+                { "probePerTypeByteLimit", MaxProbeBudgetBytes },
+                { "probePerTypeLimit", MaxProbeCount },
                 { "probeFrameCount", PrevFlowGray.Count + PrevHeightGray.Count + PrevVertGray.Count },
                 { "shmBufBytes", _shmReuseBuf?.Length ?? 0 },
             };
@@ -374,13 +383,15 @@ namespace MeoVisionPro
         internal static Mat DecodeShmMat(string shmName)
         {
             if (string.IsNullOrWhiteSpace(shmName)) throw new Exception("shmName 为空");
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Named shared frames require Windows");
             using var mmf = MemoryMappedFile.OpenExisting(shmName, MemoryMappedFileRights.Read);
             using var header = mmf.CreateViewAccessor(0, 8, MemoryMappedFileAccess.Read);
             int w = header.ReadInt32(0);
             int h = header.ReadInt32(4);
             if (w <= 0 || h <= 0 || w > 16384 || h > 16384)
                 throw new Exception($"共享内存帧尺寸无效: {w}x{h}");
-            int byteLen = w * h * 4;
+            int byteLen = checked(w * h * 4);
+            if (byteLen > 128 * 1024 * 1024) throw new Exception("shared frame exceeds byte budget");
             lock (ShmReadLock)
             {
                 if (_shmReuseBuf == null || _shmReuseBuf.Length < byteLen)
@@ -421,37 +432,8 @@ namespace MeoVisionPro
         private static long EstimateSourceCacheBytes()
         {
             long sum = 0;
-            foreach (var kv in SourceCache) sum += kv.Value.EstimatedBytes;
+            foreach (var kv in SourceCache) sum += kv.Value.EstimatedBytes + kv.Key.Length * 2L;
             return sum;
-        }
-
-        private static CachedImage CacheSource(string key, Mat bgr)
-        {
-            if (SourceCache.TryGetValue(key, out var existing))
-            {
-                existing.Dispose();
-                SourceCache.Remove(key);
-            }
-            else
-            {
-                SourceOrder.Enqueue(key);
-            }
-            var entry = new CachedImage { Bgr = bgr };
-            SourceCache[key] = entry;
-            while (SourceOrder.Count > 0 && !SourceCache.ContainsKey(SourceOrder.Peek()))
-                SourceOrder.Dequeue();
-            while (SourceCache.Count > MaxSourceCount || (SourceCache.Count > 1 && EstimateSourceCacheBytes() > MaxSourceBudgetBytes))
-            {
-                if (SourceOrder.Count == 0) break;
-                string old = SourceOrder.Dequeue();
-                if (old == key) continue;
-                if (SourceCache.TryGetValue(old, out var oldImg))
-                {
-                    oldImg.Dispose();
-                    SourceCache.Remove(old);
-                }
-            }
-            return entry;
         }
 
         private static object RegisterImage(JsonElement p)
@@ -529,18 +511,22 @@ namespace MeoVisionPro
             var mat = DecodeMat(b64, mode);
             if (!string.IsNullOrEmpty(key))
             {
-                long matBytes = mat.Total() * mat.ElemSize();
+                long matBytes = mat.Total() * mat.ElemSize() + key.Length * 2L;
+                if (matBytes > MaxTemplateBudgetBytes)
+                {
+                    mat.Dispose();
+                    throw new Exception("template exceeds byte budget");
+                }
                 TemplateCache[key] = mat;
                 TemplateBytes[key] = matBytes;
                 _totalTemplateBytes += matBytes;
                 TemplateOrder.Enqueue(key);
                 while (TemplateOrder.Count > 0 && !TemplateCache.ContainsKey(TemplateOrder.Peek()))
                     TemplateOrder.Dequeue();
-                while (TemplateCache.Count > MaxTemplateCount || (TemplateCache.Count > 1 && _totalTemplateBytes > MaxTemplateBudgetBytes))
+                while (TemplateCache.Count > MaxTemplateCount || _totalTemplateBytes > MaxTemplateBudgetBytes)
                 {
                     if (TemplateOrder.Count == 0) break;
                     string old = TemplateOrder.Dequeue();
-                    if (old == key) continue;
                     if (TemplateCache.TryGetValue(old, out var oldM)) { oldM.Dispose(); TemplateCache.Remove(old); }
                     if (TemplateBytes.TryGetValue(old, out long ob))
                     {
@@ -676,7 +662,6 @@ namespace MeoVisionPro
                 // Fast path: for local ROI gradient search on a large map, compute Sobel ONLY on the ROI
                 // instead of filtering the entire 4096x4096 source image!
                 Mat srcRoi;
-                bool ownsSrcRoi = false;
                 bool isSmallRoi = (long)region.Width * region.Height * 4 < (long)srcEntry.Bgr.Width * srcEntry.Bgr.Height;
                 if (feature == "gradient" && isSmallRoi && srcEntry.Gradient == null)
                 {
@@ -691,20 +676,17 @@ namespace MeoVisionPro
                     Cv2.Magnitude(gx, gy, mag);
                     srcRoi = new Mat();
                     mag.ConvertTo(srcRoi, MatType.CV_8U, 0.5);
-                    ownsSrcRoi = true;
                 }
                 else if (feature == "gray" && isSmallRoi && srcEntry.Gray == null)
                 {
                     using var bgrRoi = new Mat(srcEntry.Bgr, region);
                     srcRoi = new Mat();
                     Cv2.CvtColor(bgrRoi, srcRoi, ColorConversionCodes.BGR2GRAY);
-                    ownsSrcRoi = true;
                 }
                 else
                 {
                     Mat fullSrcFeat = srcEntry.GetFeature(feature);
                     srcRoi = new Mat(fullSrcFeat, region);
-                    ownsSrcRoi = true;
                 }
                 using (srcRoi)
                 {
@@ -1699,11 +1681,7 @@ namespace MeoVisionPro
                 PrevFlowOrder.Clear();
                 return new Dictionary<string, object> { { "ok", true }, { "cleared", "all" } };
             }
-            if (PrevFlowGray.TryGetValue(slot, out var old))
-            {
-                old?.Dispose();
-                PrevFlowGray.Remove(slot);
-            }
+            ResetProbe(PrevFlowGray, PrevFlowOrder, slot);
             return new Dictionary<string, object> { { "ok", true }, { "cleared", slot } };
         }
 
@@ -1759,11 +1737,7 @@ namespace MeoVisionPro
                 double sidesDiffMean = 0.0;
                 bool stalledByFlow = false;
 
-                if (reset && PrevFlowGray.TryGetValue(slot, out var resetMat))
-                {
-                    resetMat?.Dispose();
-                    PrevFlowGray.Remove(slot);
-                }
+                if (reset) ResetProbe(PrevFlowGray, PrevFlowOrder, slot);
 
                 if (PrevFlowGray.TryGetValue(slot, out var prevGray) && prevGray != null && !prevGray.Empty()
                     && prevGray.Width == smallW && prevGray.Height == smallH)
@@ -1854,24 +1828,7 @@ namespace MeoVisionPro
                     sidesDiffMean = 0.5 * (Cv2.Mean(leftSide).Val0 + Cv2.Mean(rightSide).Val0);
                 }
 
-                if (PrevFlowGray.TryGetValue(slot, out var oldSlot))
-                {
-                    oldSlot?.Dispose();
-                }
-                else
-                {
-                    PrevFlowOrder.Enqueue(slot);
-                }
-                PrevFlowGray[slot] = graySmall.Clone();
-                while (PrevFlowOrder.Count > 8)
-                {
-                    string oldest = PrevFlowOrder.Dequeue();
-                    if (oldest != slot && PrevFlowGray.TryGetValue(oldest, out var oldestMat))
-                    {
-                        oldestMat?.Dispose();
-                        PrevFlowGray.Remove(oldest);
-                    }
-                }
+                StoreLruMat(PrevFlowGray, PrevFlowOrder, slot, graySmall);
 
                 using var hsvSmall = new Mat();
                 Cv2.CvtColor(bgrSmall, hsvSmall, ColorConversionCodes.BGR2HSV);
@@ -2085,22 +2042,6 @@ namespace MeoVisionPro
             return resized;
         }
 
-        private static void StoreLruMat(Dictionary<string, Mat> cache, Queue<string> order, string slot, Mat mat, int maxSize = 8)
-        {
-            if (cache.TryGetValue(slot, out var old)) old?.Dispose();
-            else order.Enqueue(slot);
-            cache[slot] = mat;
-            while (order.Count > maxSize)
-            {
-                string oldest = order.Dequeue();
-                if (oldest != slot && cache.TryGetValue(oldest, out var oldestMat))
-                {
-                    oldestMat?.Dispose();
-                    cache.Remove(oldest);
-                }
-            }
-        }
-
         /// <summary>
         /// Monocular sparse Lucas-Kanade projective ground-height and visual-horizon estimator.
         /// Game-agnostic pure pinhole geometry: intersects outward ground-strip optical flow rays with
@@ -2123,11 +2064,7 @@ namespace MeoVisionPro
             double rightX0 = Math.Max(0.52, Math.Min(0.95, GetDouble(p, "rightX0", 0.58)));
             double rightX1 = Math.Max(rightX0 + 0.05, Math.Min(1.0, GetDouble(p, "rightX1", 0.88)));
 
-            if (reset && PrevHeightGray.TryGetValue(slot, out var rOld))
-            {
-                rOld?.Dispose();
-                PrevHeightGray.Remove(slot);
-            }
+            if (reset) ResetProbe(PrevHeightGray, PrevHeightOrder, slot);
 
             var src = ResolveSource(p, out bool ownsSrc);
             Mat explicitPrev = null;
@@ -2151,7 +2088,7 @@ namespace MeoVisionPro
 
                 if (prevGray == null || prevGray.Empty() || prevGray.Width != w || prevGray.Height != h)
                 {
-                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray.Clone());
+                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray);
                     return new Dictionary<string, object>
                     {
                         { "ok", true }, { "hasPrev", false }, { "valid", false }, { "reason", "no_previous_frame" }, { "backend", "pro" },
@@ -2160,7 +2097,7 @@ namespace MeoVisionPro
 
                 if (double.IsNaN(distance) || double.IsInfinity(distance) || distance <= 0.0)
                 {
-                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray.Clone());
+                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray);
                     return new Dictionary<string, object>
                     {
                         { "ok", true }, { "hasPrev", true }, { "valid", false }, { "reason", "invalid_distance" }, { "backend", "pro" },
@@ -2178,7 +2115,7 @@ namespace MeoVisionPro
                 Point2f[] pts = Cv2.GoodFeaturesToTrack(prevGray, 160, 0.015, 3.0, mask, 3, false, 0.04);
                 if (pts == null || pts.Length < 8)
                 {
-                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray.Clone());
+                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray);
                     return new Dictionary<string, object>
                     {
                         { "ok", true }, { "hasPrev", true }, { "valid", false }, { "reason", "insufficient_features" },
@@ -2218,7 +2155,7 @@ namespace MeoVisionPro
 
                 if (movingIdx.Count < 8)
                 {
-                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray.Clone());
+                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray);
                     return new Dictionary<string, object>
                     {
                         { "ok", true }, { "hasPrev", true }, { "valid", false }, { "reason", "insufficient_motion" },
@@ -2229,7 +2166,7 @@ namespace MeoVisionPro
                 double cy = MedianOf(horizonRows);
                 if (!(cy > -0.15 * h && cy < 0.65 * h))
                 {
-                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray.Clone());
+                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray);
                     return new Dictionary<string, object>
                     {
                         { "ok", true }, { "hasPrev", true }, { "valid", false }, { "reason", "horizon_out_of_range" },
@@ -2266,7 +2203,7 @@ namespace MeoVisionPro
 
                 if (goodHeights.Count < 8)
                 {
-                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray.Clone());
+                    if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray);
                     return new Dictionary<string, object>
                     {
                         { "ok", true }, { "hasPrev", true }, { "valid", false }, { "reason", "insufficient_radial_inliers" },
@@ -2288,7 +2225,7 @@ namespace MeoVisionPro
                 }
 
                 double confidence = (double)inlierHeights.Count / Math.Max(1, movingIdx.Count);
-                if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray.Clone());
+                if (explicitPrev == null) StoreLruMat(PrevHeightGray, PrevHeightOrder, slot, currGray);
 
                 if (leftInliers < 3 || rightInliers < 3 || inlierHeights.Count < 8 || confidence < 0.45)
                 {
@@ -2339,11 +2276,7 @@ namespace MeoVisionPro
             double minResponse = Math.Max(0.02, Math.Min(0.8, GetDouble(p, "minResponse", 0.10)));
             double stillPx = Math.Max(0.2, Math.Min(10.0, GetDouble(p, "stillPx", 1.2)));
 
-            if (reset && PrevVertGray.TryGetValue(slot, out var rOld))
-            {
-                rOld?.Dispose();
-                PrevVertGray.Remove(slot);
-            }
+            if (reset) ResetProbe(PrevVertGray, PrevVertOrder, slot);
 
             // Parse optional normalized regions [[x0,y0,x1,y1], ...]
             var regions = new List<double[]>();
@@ -2403,7 +2336,7 @@ namespace MeoVisionPro
                 {
                     if (prevF == null || prevF.Empty() || prevF.Width != currF.Width || prevF.Height != currF.Height)
                     {
-                        if (explicitPrev == null) StoreLruMat(PrevVertGray, PrevVertOrder, slot, currF.Clone());
+                        if (explicitPrev == null) StoreLruMat(PrevVertGray, PrevVertOrder, slot, currF);
                         return new Dictionary<string, object>
                         {
                             { "ok", true }, { "hasPrev", false }, { "valid", false }, { "validPatches", 0 }, { "backend", "pro" },
@@ -2452,7 +2385,7 @@ namespace MeoVisionPro
                         }
                     }
 
-                    if (explicitPrev == null) StoreLruMat(PrevVertGray, PrevVertOrder, slot, currF.Clone());
+                    if (explicitPrev == null) StoreLruMat(PrevVertGray, PrevVertOrder, slot, currF);
 
                     if (absDys.Count < 3)
                     {

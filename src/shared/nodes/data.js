@@ -21,7 +21,7 @@ add({
   dataOutputs: [pin('value', '值', 'any')],
   props: [prop('key', '策略项 Key', 'text', '', { placeholder: '如 pulls_per_round' })],
   keywords: 'option config 运行策略 配置项 策略',
-  aiHint: '从 flow.options 中读取指定 key 的运行策略值；也可以在节点属性中直接写 =opt.key。',
+  aiHint: '从 flow.options 中读取指定 key 的运行策略值；也可以在节点属性中直接写 =opt.key。迁移到参数层请用 reclassify_config，同步更新引用。目录策略用 catalogGroup 绑定分组，先用 sync_catalog 预览。',
 });
 
 add({
@@ -31,7 +31,7 @@ add({
   dataOutputs: [pin('value', '值', 'any')],
   props: [prop('key', '参数 Key', 'text', '', { placeholder: '如 hub_keywords' })],
   keywords: 'param parameter constant 流程参数 校准 常量 配置变量',
-  aiHint: '从 flow.params 中读取指定 key 的流程参数；也可在任意节点属性中直接写 =param.key。',
+  aiHint: '从 flow.params 中读取指定 key 的流程参数；也可在任意节点属性中直接写 =param.key。迁移到策略层请用 reclassify_config，同步更新引用。',
 });
 
 add({
@@ -189,7 +189,7 @@ add({
   dataInputs: [pin('path', '相对路径', 'string', '')],
   dataOutputs: [pin('found', '存在', 'boolean'), pin('text', '文本内容', 'string'), pin('json', 'JSON 对象', 'json')],
   props: [
-    prop('path', '文件路径', 'text', '', { placeholder: '如 routes/xysg-full.json 或 ap_products_catalog.csv' }),
+    prop('path', '文件路径', 'text', '', { placeholder: '如 routes/sample.json 或目录文件 catalog.csv' }),
   ],
   keywords: 'file read data json route 读取 文件 路线 数据',
 });

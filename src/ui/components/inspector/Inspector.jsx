@@ -20,6 +20,7 @@ export default function Inspector({
   onUpdateFlow,
   onRefreshWindows,
   onRestoredFlow,
+  prepareRestore,
   onFocusNode,
   onPickRegion,
   onOpenKnowledge,
@@ -59,6 +60,7 @@ export default function Inspector({
           onUpdateFlow={onUpdateFlow}
           onRefreshWindows={onRefreshWindows}
           onRestoredFlow={onRestoredFlow}
+          prepareRestore={prepareRestore}
           onFocusNode={onFocusNode}
           onPickRegion={onPickRegion}
           onOpenKnowledge={onOpenKnowledge}

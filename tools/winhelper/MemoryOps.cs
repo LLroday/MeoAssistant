@@ -21,12 +21,25 @@ internal static partial class Program
         }
         catch { }
 
-        int capCount;
+        int capCount, capOrderCount;
         long capBytes;
         lock (CaptureLock)
         {
             capCount = Captures.Count;
+            capOrderCount = CaptureOrder.Count;
             capBytes = _totalCaptureBytes;
+        }
+
+        int audioTemplateCount, audioRmsCount, audioBandCount;
+        long audioBytes, audioScratch;
+        lock (AudioLock)
+        {
+            audioTemplateCount = AudioTemplates.Count;
+            audioRmsCount = AudioRmsSlots.Count;
+            audioBandCount = AudioBandSlots.Count;
+            audioBytes = _audioTemplateBytes;
+            audioScratch = (_audioWindow == null ? 0 : _audioWindow.LongLength * sizeof(float))
+                + (_audioReal == null ? 0 : _audioReal.LongLength * sizeof(double) * 2);
         }
 
         int tplCount;
@@ -37,12 +50,13 @@ internal static partial class Program
             tplBytes = _totalTemplateBytes;
         }
 
-        int shmCount;
+        int shmCount, shmActive = 0;
         long shmBytes = 0;
         lock (ShmLock)
         {
             shmCount = ShmSlots.Count;
-            foreach (var kv in ShmSlotSizes) shmBytes += kv.Value;
+            shmBytes = _shmBytes;
+            foreach (var slot in ShmSlots.Values) if (slot.Lease > 0) shmActive++;
         }
 
         bool dxgiActive;
@@ -63,15 +77,37 @@ internal static partial class Program
             "privateBytes", privateBytes,
             "workingSetBytes", workingSetBytes,
             "captureCount", capCount,
+            "captureOrderCount", capOrderCount,
+            "captureByteLimit", MaxCaptureBudgetBytes,
             "captureBytes", capBytes,
+            "audioTemplateCount", audioTemplateCount,
+            "audioTemplateBytes", audioBytes,
+            "audioTemplateCountLimit", MaxAudioTemplates,
+            "audioTemplateByteLimit", MaxAudioTemplateBytes,
+            "audioRmsSlots", audioRmsCount,
+            "audioBandSlots", audioBandCount,
+            "audioSlotLimit", MaxAudioSlots,
+            "audioScratchBytes", audioScratch,
             "templateCount", tplCount,
             "templateBytes", tplBytes,
             "sourceImageCount", SourceImageCache.Count,
             "sourceImageBytes", _totalSourceImageBytes,
             "sourceFftCount", SourceFftCache.Count,
             "sourceFftBytes", _totalSourceFftBytes,
+            "sourceFftByteLimit", MaxSourceFftBudgetBytes,
+            "sourceImageByteLimit", MaxSourceImageBudgetBytes,
+            "templateByteLimit", MaxTemplateBudgetBytes,
+            "scanScratchBytes", _scanBgraScratch == null ? 0 : _scanBgraScratch.Length,
+            "scanBufferGrows", _scanBufferGrows,
+            "roiDiffCount", RoiDiffSlots.Count,
+            "roiDiffBytes", _roiDiffBytes,
+            "roiDiffSlotLimit", MaxRoiDiffSlots,
+            "roiDiffByteLimit", MaxRoiDiffBytes,
             "shmSlotCount", shmCount,
             "shmSlotBytes", shmBytes,
+            "shmActiveLeases", shmActive,
+            "shmSlotLimit", MaxShmSlots,
+            "shmByteLimit", MaxShmBytes,
             "dxgiActive", dxgiActive,
             "dibActive", dibActive
         );
@@ -106,6 +142,7 @@ internal static partial class Program
             clearedCaptures = ClearCapturesLocked(keepCaptures);
         }
 
+        int clearedAudio = TrimAudioMemory(clearCaches);
         int clearedFft = clearFftCache ? ClearSourceFftCache() : 0;
         int clearedTemplates = clearCaches ? ClearTemplateCache() : 0;
         int clearedSourceImages = clearCaches ? ClearSourceImageCache() : 0;
@@ -125,7 +162,7 @@ internal static partial class Program
         {
             ReleaseRealtimeScratchBuffers();
             ReleaseGuideNavScratch();
-            ReleaseRoiDiffScratch(false);
+            ReleaseRoiDiffScratch(clearCaches);
         }
 
         if (compactLoh)
@@ -166,6 +203,7 @@ internal static partial class Program
         return Ok(
             "ok", true,
             "clearedCaptures", clearedCaptures,
+            "clearedAudioTemplates", clearedAudio,
             "clearedFftEntries", clearedFft,
             "clearedTemplates", clearedTemplates,
             "clearedSourceImages", clearedSourceImages,

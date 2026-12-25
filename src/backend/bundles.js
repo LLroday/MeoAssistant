@@ -43,10 +43,14 @@ const FEATURE_MIN_VERSIONS = [
 
 function inferFlowMinEngineVersion(flow) {
   let req = String(flow?.min_engine_version || '').trim() || '0.1.0';
+  if (Array.isArray(flow?.spec?.acceptance_rules) && flow.spec.acceptance_rules.length) {
+    req = maxSemver(req, '1.0.0');
+  }
   const scripts = [];
   if (typeof flow?.script === 'string' && flow.script) scripts.push(flow.script);
   for (const n of (Array.isArray(flow?.nodes) ? flow.nodes : [])) {
     const v = n?.values || {};
+    if (n?.type === 'vision.ui_control') req = maxSemver(req, '1.0.0');
     if ((n?.type === 'code.script' || n?.type === 'code.expr_node') && typeof v.code === 'string') {
       scripts.push(v.code);
     }
@@ -109,6 +113,25 @@ function mergeUserConfigOnUpgrade(existingFlow, incomingFlow) {
     }
   }
   merged.param_values = nextParamVals;
+  // Presets are selected by name. Retain compatible local fields on name collisions.
+  const dropped = [];
+  let preservedPresets = 0;
+  for (const [name, schema] of [['option_presets', 'options'], ['param_presets', 'params']]) {
+    const original = new Map((existingFlow[schema] || []).map(o => [o.key, o.type]));
+    const available = new Map((incomingFlow[schema] || []).map(o => [o.key, o.type]));
+    const presets = new Map((incomingFlow[name] || []).map(p => [p.name, p]));
+    for (const preset of existingFlow[name] || []) {
+      const compatible = Object.entries(preset.values || {}).filter(([k]) => {
+        const keep = available.has(k) && (!original.has(k) || original.get(k) === available.get(k));
+        if (!keep) dropped.push(preset.name + ' · ' + k);
+        return keep;
+      });
+      if (!compatible.length) continue;
+      presets.set(preset.name, { ...preset, values: { ...presets.get(preset.name)?.values, ...Object.fromEntries(compatible) } });
+      preservedPresets++;
+    }
+    merged[name] = [...presets.values()];
+  }
 
   // 3. Preserve user's execution_mode and humanize preferences
   const nextSettings = { ...(incomingFlow.settings || {}) };
@@ -128,7 +151,7 @@ function mergeUserConfigOnUpgrade(existingFlow, incomingFlow) {
     merged.target = { ...(merged.target || {}), window_title: existingFlow.target.window_title };
   }
 
-  return { flow: merged, preservedKeys };
+  return { flow: merged, preservedKeys, preservedPresets, dropped };
 }
 
 const BLOCKED_DATA_FILES = new Set([
@@ -137,6 +160,7 @@ const BLOCKED_DATA_FILES = new Set([
   'schedules.json',
   'seeded.json',
   'sidecars.json',
+  'auto-tasks.json',
 ]);
 const BLOCKED_DATA_PREFIXES = ['flows/', 'history/', 'reviews/', 'handoffs/', 'collections/', 'custom-nodes/', 'captures/', 'runs/'];
 
@@ -316,6 +340,7 @@ function normalizeRelDataPath(raw) {
   if (!cleaned || cleaned.includes('..') || cleaned.includes('\0') || /^[a-zA-Z]:/.test(cleaned)) return '';
   if (BLOCKED_DATA_FILES.has(cleaned.toLowerCase())) return '';
   const low = cleaned.toLowerCase();
+  if (low.startsWith('.') || low.includes(':') || /^(knowledge|ui-graphs|assets)\//.test(low)) return '';
   if (BLOCKED_DATA_PREFIXES.some((p) => low.startsWith(p))) return '';
   return cleaned;
 }
@@ -962,6 +987,7 @@ async function importBundle({
   const skipped = { flows: [], auto_tasks: [], custom_nodes: [], assets: [], data_files: [], sidecars: [], ui_graphs: [], knowledge: [] };
   const upgradedFlows = [];
   let preservedUserConfigs = 0;
+  let preservedPresets = 0;
   let disabledAutoTaskTriggers = 0;
 
   const curVer = String(currentEngineVersion || ENGINE_VERSION);
@@ -1163,6 +1189,8 @@ async function importBundle({
         const mergedRes = mergeUserConfigOnUpgrade(existingFlow, candidate);
         candidate = mergedRes.flow;
         preservedUserConfigs += mergedRes.preservedKeys;
+        preservedPresets += mergedRes.preservedPresets;
+        for (const item of mergedRes.dropped) warnings.push(nextId + ' 已移除或改变类型的方案字段 ' + item);
         upgradedFlows.push(nextId);
         saveReason = '无损升级任务流资源包（已保留用户策略与参数）';
       }
@@ -1247,6 +1275,7 @@ async function importBundle({
     skipped,
     upgraded_flows: upgradedFlows,
     preserved_user_configs: preservedUserConfigs,
+    preserved_presets: preservedPresets,
     disabled_auto_task_triggers: disabledAutoTaskTriggers,
     sanitized_source: bundle.sanitized || null,
     missing_external_files: missingExternalFiles,

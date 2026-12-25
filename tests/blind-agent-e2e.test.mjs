@@ -4,72 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const { createMcpClient } = require('../scripts/lib/mcp-stdio.cjs');
 
 const { startBackendServer } = require('../src/backend/server');
 const { nodeTypes } = require('../src/shared/nodes');
-
-function createMcpClient(dataDir) {
-  const proc = spawn(process.execPath, [path.join(ROOT, 'bin/mcp-server.js'), '--data-dir', dataDir], {
-    cwd: ROOT,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
-      MEO_ASSISTANT_API: '',
-      MEO_API_TOKEN: '',
-    },
-  });
-
-  let buf = '';
-  let seq = 0;
-  const pending = new Map();
-
-  proc.stdout.setEncoding('utf8');
-  proc.stdout.on('data', (chunk) => {
-    buf += chunk;
-    let idx;
-    while ((idx = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, idx).trim();
-      buf = buf.slice(idx + 1);
-      if (!line) continue;
-      let msg;
-      try { msg = JSON.parse(line); } catch { continue; }
-      const item = pending.get(msg.id);
-      if (!item) continue;
-      pending.delete(msg.id);
-      clearTimeout(item.timer);
-      if (msg.error) item.reject(new Error(msg.error.message || 'MCP error'));
-      else item.resolve(msg.result);
-    }
-  });
-
-  const rpc = (method, params = {}) => new Promise((resolve, reject) => {
-    const id = ++seq;
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`MCP timeout on ${method}`));
-    }, 15000);
-    pending.set(id, { resolve, reject, timer });
-    proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-  });
-
-  const callTool = async (name, args = {}) => {
-    const res = await rpc('tools/call', { name, arguments: args });
-    const txt = res?.content?.find((c) => c.type === 'text')?.text || '{}';
-    return { raw: res, data: JSON.parse(txt) };
-  };
-
-  const close = () => {
-    try { proc.kill(); } catch { /* ignore */ }
-  };
-
-  return { rpc, callTool, close };
-}
 
 test('Blind Low-Intelligence Agent E2E: auto-auth MCP discovery -> weak-Agent mistakes -> validator self-correction -> dry-run success', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meo-blind-agent-'));
@@ -315,7 +256,7 @@ test('Blind Low-Intelligence Agent E2E: auto-auth MCP discovery -> weak-Agent mi
     const ratio = helpedProps / Math.max(1, totalProps);
     assert.ok(ratio >= 0.7, `Expected node prop help coverage >= 70%, got ${(ratio * 100).toFixed(1)}%`);
   } finally {
-    mcp.close();
+    await mcp.close();
     await srv.shutdown();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

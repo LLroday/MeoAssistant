@@ -96,11 +96,33 @@ async function runBundleEnvCheck({
   importResult = null,
 } = {}) {
   const checks = [];
+  const queueFlows = new Set();
+  const queueTitles = new Set();
+  let queueUsesChild = false;
+  if (autoTaskManager?.preview) {
+    function visit(items) {
+      for (const item of items || []) {
+        if (item.flow_id) queueFlows.add(item.flow_id);
+        if (item.target) queueTitles.add(item.target);
+        if (item.children) visit(item.children);
+      }
+    }
+    for (const id of autoTaskIds || []) {
+      try {
+        const plan = await autoTaskManager.preview(id);
+        queueUsesChild ||= Boolean(plan.usesChild);
+        visit(plan.items);
+      } catch (e) {
+        checks.push({ id: 'task_' + id, title: '无法检查队列 ' + id, status: 'warn', summary: e.message });
+      }
+    }
+  }
 
   // Resolve target flows to inspect
   const flows = [];
   if (storage) {
     const ids = new Set(Array.isArray(flowIds) ? flowIds.filter(Boolean) : []);
+    for (const id of queueFlows) ids.add(id);
     if (!ids.size && projectId) {
       const list = await storage.listFlows().catch(() => []);
       for (const f of list) {
@@ -121,15 +143,15 @@ async function runBundleEnvCheck({
   ]);
   const windows = Array.isArray(winRes?.windows) ? winRes.windows : (Array.isArray(winRes) ? winRes : []);
   const csStatus = (childSession && typeof childSession.getStatus === 'function')
-    ? (() => { try { return childSession.getStatus(); } catch { return null; } })()
+    ? await Promise.resolve().then(() => childSession.getStatus()).catch(() => null)
     : null;
 
   // Determine target window titles & reference resolution from flows/project
-  const titleSet = new Set();
+  const titleSet = new Set(queueTitles);
   if (project?.window_title) titleSet.add(String(project.window_title).trim());
   let refW = 0;
   let refH = 0;
-  let anyUsesChildSession = false;
+  let anyUsesChildSession = queueUsesChild;
   for (const f of flows) {
     const wt = String(f?.target?.window_title || '').trim();
     if (wt && !wt.startsWith('=')) {
@@ -201,7 +223,7 @@ async function runBundleEnvCheck({
     checks.push({
       id: 'admin_privilege',
       title: '管理员权限与 UIPI 拦截检测',
-      status: 'info',
+      status: 'warn',
       summary: '未能探测当前进程提权状态',
       detail: '若目标程序以管理员权限运行，请确保妙妙助手同样以管理员身份启动。',
     });
@@ -214,6 +236,14 @@ async function runBundleEnvCheck({
     const ocrAccOk = Boolean(health.ocr_detail?.profiles?.accurate?.ready);
     const degs = Array.isArray(health.readiness?.degradations) ? health.readiness.degradations : [];
 
+    if (health.readiness?.status !== 'full_power' || degs.some(d => ['warn','error'].includes(d.severity))) {
+      checks.push({
+        id: 'engine_readiness', title: '引擎运行条件',
+        status: degs.some(d => d.severity === 'error') ? 'error' : 'warn',
+        summary: degs.map(d => d.reason).filter(Boolean).join('，') || '未确认完整运行能力',
+        detail: degs.map(d => d.hint).filter(Boolean).join('，'),
+      });
+    }
     if (proOk && ocrFastOk && ocrAccOk) {
       checks.push({
         id: 'vision_ocr_full_power',
@@ -246,13 +276,20 @@ async function runBundleEnvCheck({
     checks.push({
       id: 'vision_ocr_full_power',
       title: '视觉与 OCR 满血引擎状态',
-      status: 'info',
+      status: 'warn',
       summary: '暂未获取到引擎健康状态',
       detail: '稍后可点击「重新体检」复核 OpenCV Pro 与 ONNX OCR 就绪状态。',
     });
   }
 
   // 3. Target window detection & aspect ratio check
+  const absent = targetTitles.filter(q => !matchedWindows.some(w => String(w.title || '').toLowerCase().includes(q.toLowerCase())));
+  if (absent.length && matchedWindows.length) {
+    checks.push({
+      id: 'other_windows', title: '其他目标窗口待核实', status: 'warn',
+      summary: '未检测到 ' + absent.join('、'), detail: '请逐个打开目标窗口，子会话请在对应会话内核实。',
+    });
+  }
   if (matchedWindows.length > 0) {
     const w = matchedWindows[0];
     const cw = Number(w.client_width || w.width || 0);
@@ -299,7 +336,7 @@ async function runBundleEnvCheck({
     checks.push({
       id: 'target_window_geometry',
       title: '目标窗口分辨率与比例检测',
-      status: 'info',
+      status: 'warn',
       summary: `当前未检测到目标窗口（匹配标题：${targetTitles.slice(0, 3).join(' / ')}）`,
       detail: refW > 0 && refH > 0
         ? `启动目标程序后点击右上角「重新体检」即可核验分辨率与权限。推荐使用 ${refW}×${refH} 同比例（如 16:9）窗口化/无边框模式，避免独占全屏与 HDR。`

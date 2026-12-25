@@ -517,22 +517,22 @@ internal static partial class Program
         }
     }
 
-    private static float[] SnapshotRecentAudio(int windowMs, out int sr)
+    private static float[] SnapshotRecentAudio(int windowMs, out int sr, out int count)
     {
         lock (AudioLock)
         {
             sr = _audioSampleRate;
-            if (!_audioRunning || _audioRing == null || _audioTotalSamples <= 0) return new float[0];
-            int want = Math.Max(64, Math.Min(_audioRing.Length, (int)Math.Round(sr * Math.Max(10, windowMs) / 1000.0)));
-            int avail = (int)Math.Min(_audioTotalSamples, (long)want);
-            float[] outBuf = new float[avail];
-            int rLen = _audioRing.Length;
-            int start = (_audioRingPos - avail + rLen) % rLen;
-            for (int i = 0; i < avail; i++)
-            {
-                outBuf[i] = _audioRing[(start + i) % rLen];
-            }
-            return outBuf;
+            count = 0;
+            if (!_audioRunning || _audioRing == null || _audioTotalSamples <= 0)
+                throw new Exception("audio_not_ready: 采集未启动或尚无样本，请检查 meo.audio.status()");
+            int want = Math.Min(_audioRing.Length, Math.Max(64, (int)Math.Round(sr * Math.Max(10, windowMs) / 1000.0)));
+            count = (int)Math.Min(_audioTotalSamples, (long)want);
+            if (_audioWindow == null || _audioWindow.Length < want) _audioWindow = new float[want];
+            int start = (_audioRingPos - count + _audioRing.Length) % _audioRing.Length;
+            int first = Math.Min(count, _audioRing.Length - start);
+            Array.Copy(_audioRing, start, _audioWindow, 0, first);
+            if (first < count) Array.Copy(_audioRing, 0, _audioWindow, first, count - first);
+            return _audioWindow;
         }
     }
 
@@ -627,8 +627,15 @@ internal static partial class Program
         rms = Math.Sqrt(sumSq / nAvail);
 
         int fftN = NextPow2(Math.Min(2048, Math.Max(128, nAvail)));
-        double[] re = new double[fftN];
-        double[] im = new double[fftN];
+        if (_audioReal == null || _audioReal.Length < fftN)
+        {
+            _audioReal = new double[fftN];
+            _audioImag = new double[fftN];
+        }
+        double[] re = _audioReal;
+        double[] im = _audioImag;
+        Array.Clear(re, 0, fftN);
+        Array.Clear(im, 0, fftN);
         int copyN = Math.Min(nAvail, fftN);
         int srcStart = offset + (nAvail - copyN);
         for (int i = 0; i < copyN; i++)
@@ -757,6 +764,9 @@ internal static partial class Program
             _audioRing = null;
             _audioRingPos = 0;
             _audioTotalSamples = 0;
+            AudioRmsSlots.Clear();
+            AudioBandSlots.Clear();
+            TrimAudioMemory(false);
         }
         string savedPath = "";
         int recCount = recCopy != null ? recCopy.Count : 0;
@@ -822,7 +832,7 @@ internal static partial class Program
     {
         string key = GetString(p, "templateKey").Trim();
         if (key.Length == 0) key = GetString(p, "key").Trim();
-        if (key.Length == 0) throw new Exception("缺少 templateKey");
+        if (key.Length == 0 || key.Length > MaxAudioKeyLength) throw new Exception("templateKey 需要 1–128 字符");
 
         string wavPath = GetString(p, "wavPath").Trim();
         int startMs = Math.Max(0, GetInt(p, "startMs", 0));
@@ -840,17 +850,12 @@ internal static partial class Program
         }
         else
         {
-            samples = SnapshotRecentAudio(durationMs, out sr);
-            offset = 0;
-            count = samples.Length;
+            samples = SnapshotRecentAudio(durationMs, out sr, out count);
         }
         if (count < 32) throw new Exception("音频样本不足，无法提取声纹模板");
 
         double[] feat = ExtractAudioFingerprint(samples, offset, count, sr, slices);
-        lock (AudioLock)
-        {
-            AudioTemplates[key] = new AudioTemplateEntry { Key = key, SampleRate = sr, FrameCount = slices, FeatureVec = feat };
-        }
+        StoreAudioTemplate(key, sr, slices, feat);
         return Ok("ok", true, "templateKey", key, "sampleRate", sr, "durationMs", durationMs, "slices", slices);
     }
 
@@ -867,11 +872,11 @@ internal static partial class Program
         int warmupFrames = Math.Max(1, Math.Min(40, GetInt(p, "warmupFrames", 4)));
         bool reset = GetBool(p, "reset", false);
 
-        int sr;
-        float[] buf = SnapshotRecentAudio(windowMs, out sr);
+        int sr, sampleCount;
+        float[] buf = SnapshotRecentAudio(windowMs, out sr, out sampleCount);
         double sumSq = 0.0;
-        for (int i = 0; i < buf.Length; i++) sumSq += buf[i] * buf[i];
-        double rms = buf.Length > 0 ? Math.Sqrt(sumSq / buf.Length) : 0.0;
+        for (int i = 0; i < sampleCount; i++) sumSq += buf[i] * buf[i];
+        double rms = sampleCount > 0 ? Math.Sqrt(sumSq / sampleCount) : 0.0;
         double rmsDb = rms > 1e-7 ? 20.0 * Math.Log10(rms) : -120.0;
 
         double baseline = rms, delta = 0.0, spikeRatio = 1.0;
@@ -883,6 +888,7 @@ internal static partial class Program
             if (reset || !AudioRmsSlots.TryGetValue(slot, out st))
             {
                 st = new AudioSlotEma { Baseline = rms, Frames = 1 };
+                CheckAudioSlot(AudioRmsSlots, slot);
                 AudioRmsSlots[slot] = st;
                 frames = 1;
             }
@@ -932,10 +938,10 @@ internal static partial class Program
         int warmupFrames = Math.Max(1, Math.Min(40, GetInt(p, "warmupFrames", 4)));
         bool reset = GetBool(p, "reset", false);
 
-        int sr;
-        float[] buf = SnapshotRecentAudio(windowMs, out sr);
+        int sr, sampleCount;
+        float[] buf = SnapshotRecentAudio(windowMs, out sr, out sampleCount);
         double rms, bandEnergy, totalEnergy, peakFreq;
-        ComputeAudioSpectrum(buf, 0, buf.Length, sr, freqMinHz, freqMaxHz, out rms, out bandEnergy, out totalEnergy, out peakFreq, null);
+        ComputeAudioSpectrum(buf, 0, sampleCount, sr, freqMinHz, freqMaxHz, out rms, out bandEnergy, out totalEnergy, out peakFreq, null);
         double bandRatio = totalEnergy > 1e-12 ? (bandEnergy / totalEnergy) : 0.0;
         double bandDb = bandEnergy > 1e-12 ? 10.0 * Math.Log10(bandEnergy) : -120.0;
 
@@ -948,6 +954,7 @@ internal static partial class Program
             if (reset || !AudioBandSlots.TryGetValue(slot, out st))
             {
                 st = new AudioSlotEma { Baseline = bandEnergy, Frames = 1 };
+                CheckAudioSlot(AudioBandSlots, slot);
                 AudioBandSlots[slot] = st;
                 frames = 1;
             }
@@ -996,19 +1003,19 @@ internal static partial class Program
         {
             if (key.Length > 0) AudioTemplates.TryGetValue(key, out tpl);
         }
-        if (tpl == null) return Ok("found", false, "matched", false, "score", 0.0, "error", "未注册音频模板: " + key);
+        if (tpl == null) throw new Exception("未注册音频模板: " + key);
 
-        int sr;
-        float[] buf = SnapshotRecentAudio(windowMs, out sr);
+        int sr, sampleCount;
+        float[] buf = SnapshotRecentAudio(windowMs, out sr, out sampleCount);
         double sumSq = 0.0;
-        for (int i = 0; i < buf.Length; i++) sumSq += buf[i] * buf[i];
-        double rms = buf.Length > 0 ? Math.Sqrt(sumSq / buf.Length) : 0.0;
-        if (rms < minRms || buf.Length < 32)
+        for (int i = 0; i < sampleCount; i++) sumSq += buf[i] * buf[i];
+        double rms = sampleCount > 0 ? Math.Sqrt(sumSq / sampleCount) : 0.0;
+        if (rms < minRms || sampleCount < 32)
         {
             return Ok("found", false, "matched", false, "score", 0.0, "rms", Math.Round(rms, 5));
         }
 
-        double[] cur = ExtractAudioFingerprint(buf, 0, buf.Length, sr, tpl.FrameCount);
+        double[] cur = ExtractAudioFingerprint(buf, 0, sampleCount, sr, tpl.FrameCount);
         double dot = 0.0;
         int len = Math.Min(cur.Length, tpl.FeatureVec.Length);
         for (int i = 0; i < len; i++) dot += cur[i] * tpl.FeatureVec[i];

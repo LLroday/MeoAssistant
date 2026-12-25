@@ -48,7 +48,7 @@ function createTickFrame(sdk, opts = {}) {
     },
     async ocr(region = '', ocrOpts = {}) {
       const reg = String(region || '');
-      const key = `${reg}|${ocrOpts.scale || 0}|${ocrOpts.preprocess || ''}`;
+      const key = JSON.stringify([reg, ocrOpts]);
       if (ocrCache.has(key)) return ocrCache.get(key);
       const cap = await ensureCapture();
       const lines = await sdk.ocr(reg, {

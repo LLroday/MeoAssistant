@@ -5,9 +5,13 @@ import {
   Table2, ListTree, ChevronDown, ChevronRight, Save, Columns, ShieldAlert, Eye,
 } from 'lucide-react';
 import { api } from '../../api';
+import RunAcceptance, { AcceptanceLabel } from './RunAcceptance.jsx';
+import OfflineComparison from './OfflineComparison.jsx';
 
 const STATUS_META = {
-  success: { label: '成功', color: '#22c55e', Icon: CheckCircle2 },
+  success: { label: '执行成功', color: '#22c55e', Icon: CheckCircle2 },
+  failed: { label: '执行失败', color: '#ef4444', Icon: XCircle },
+  unknown: { label: '状态未知', color: 'var(--muted)', Icon: AlertTriangle },
   error: { label: '失败', color: '#ef4444', Icon: XCircle },
   stopped: { label: '已停止', color: '#f59e0b', Icon: AlertTriangle },
   running: { label: '运行中', color: '#22d3ee', Icon: Activity },
@@ -49,6 +53,7 @@ export default function RunReportsModal({
   const [selectedRunId, setSelectedRunId] = useState(initialRunId || '');
   const [report, setReport] = useState(null);
   const [loadingReport, setLoadingReport] = useState(false);
+  const [refreshId, setRefreshId] = useState(0);
 
   // Sub-view template & filters
   const [activeTemplate, setActiveTemplate] = useState('auto'); // 'auto' | 'timeline' | 'spatial_pins' | 'metrics_table' | 'custom'
@@ -130,7 +135,7 @@ export default function RunReportsModal({
       .catch((e) => { if (alive) toast?.(`读取报告详情失败：${e.message}`, 'error'); })
       .finally(() => { if (alive) setLoadingReport(false); });
     return () => { alive = false; };
-  }, [selectedRunId, toast]);
+  }, [selectedRunId, toast, refreshId]);
 
   // Group runs by Flow Tier: 主任务流 (main) vs 子任务流 (sub)
   const groupedRuns = useMemo(() => {
@@ -200,7 +205,7 @@ export default function RunReportsModal({
 
   const renderRunItem = (r) => {
     const active = selectedRunId === r.run_id;
-    const sm = STATUS_META[r.status] || STATUS_META.success;
+    const sm = STATUS_META[r.status] || STATUS_META.unknown;
     const Icon = sm.Icon;
     return (
       <div
@@ -213,7 +218,7 @@ export default function RunReportsModal({
             <Icon size={13} color={sm.color} style={{ flexShrink: 0 }} />
             <span className="studio-list-title" title={r.flow_name}>{r.flow_name}</span>
           </div>
-          <span className="studio-pill" style={{ color: sm.color }}>{sm.label}</span>
+          <span className="studio-pill" style={{ color: sm.color }}>{r.dry_run ? '试跑 · ' : ''}{sm.label}</span>
         </div>
         <div className="studio-list-meta">
           <span>{fmtTime(r.started_at || r.finished_at)} · {fmtDur(r.duration_ms)}</span>
@@ -222,6 +227,7 @@ export default function RunReportsModal({
             {r.pinCount > 0 ? `${r.pinCount} 标点` : `${r.logCount} 日志`}
           </span>
         </div>
+        {r.status === 'success' && <div className="muted-sm"><AcceptanceLabel status={r.acceptance_status} /></div>}
       </div>
     );
   };
@@ -390,7 +396,7 @@ export default function RunReportsModal({
             <div className="modal-sub">按项目与主/子任务流分级查看全部运行日志（含成功/失败/停止），支持多套内置结果模板与自定义子界面</div>
           </div>
           <div className="row gap-6">
-            <button className="icon-btn" onClick={loadHistory} disabled={loading} title="刷新"><RefreshCw size={15} /></button>
+            <button className="icon-btn" onClick={() => { loadHistory(); setRefreshId(n => n + 1); }} disabled={loading || loadingReport} title="刷新"><RefreshCw size={15} /></button>
             <button className="icon-btn" onClick={onClose} title="关闭"><X size={16} /></button>
           </div>
         </div>
@@ -448,9 +454,10 @@ export default function RunReportsModal({
 
           {/* Right Report Workspace */}
           <div className="studio-main" style={{ padding: 12, gap: 10 }}>
-            {loadingReport && !report && <div className="studio-empty">正在加载运行报告…</div>}
-            {!loadingReport && !report && <div className="studio-empty">在左侧选择任意一次运行查看完整日志与报告</div>}
-            {report && (
+            {(!report || report.run_id !== selectedRunId) && <div className="studio-empty">
+              {loadingReport ? '正在加载运行报告…' : selectedRunId ? '无法读取这次运行报告，请刷新或选择其他运行。' : '在左侧选择任意一次运行查看完整日志与报告'}
+            </div>}
+            {report && report.run_id === selectedRunId && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, flex: 1, minHeight: 0, opacity: loadingReport ? 0.72 : 1, transition: 'opacity 120ms ease' }}>
                 {/* Report Header & Template Switcher */}
                 <div className="studio-toolbar" style={{ borderRadius: 8, border: '1px solid var(--border)' }}>
@@ -459,8 +466,8 @@ export default function RunReportsModal({
                       {report.flow_kind === 'main' ? '主任务流' : '子任务流'}
                     </span>
                     <strong style={{ fontSize: 13.5 }}>{customDraft.title || report.flow_name}</strong>
-                    <span className="studio-pill" style={{ color: (STATUS_META[report.status] || STATUS_META.success).color }}>
-                      {(STATUS_META[report.status] || STATUS_META.success).label}
+                    <span className="studio-pill" style={{ color: (STATUS_META[report.status] || STATUS_META.unknown).color }}>
+                      {report.dry_run ? '试跑 · ' : ''}{(STATUS_META[report.status] || STATUS_META.unknown).label}
                     </span>
                     {loadingReport && <span className="studio-pill">加载中…</span>}
                     <span className="muted-sm" style={{ fontSize: 11.5 }}>
@@ -473,6 +480,7 @@ export default function RunReportsModal({
                       <button className={effectiveTemplate === 'timeline' ? 'active' : ''} onClick={() => setActiveTemplate('timeline')}><ListTree size={12} /> 执行日志</button>
                       <button className={effectiveTemplate === 'spatial_pins' ? 'active' : ''} onClick={() => setActiveTemplate('spatial_pins')}><MapPin size={12} /> 空间标点</button>
                       <button className={effectiveTemplate === 'metrics_table' ? 'active' : ''} onClick={() => setActiveTemplate('metrics_table')}><Table2 size={12} /> 指标数据</button>
+                      {report.flow_id && <button className={effectiveTemplate === 'compare' ? 'active' : ''} onClick={() => setActiveTemplate('compare')}><Columns size={12} /> 离线对照</button>}
                       <button className={effectiveTemplate === 'custom' ? 'active' : ''} onClick={() => setActiveTemplate('custom')}><Sliders size={12} /> 自定义</button>
                     </div>
                     {onSendToReview && report?.flow_id && (
@@ -521,7 +529,13 @@ export default function RunReportsModal({
                   </div>
                 </div>
 
+                <RunAcceptance key={report.run_id} report={report} toast={toast} onSaved={(id, acceptance) => {
+                  setReport(prev => prev?.run_id === id ? { ...prev, acceptance } : prev);
+                  setRuns(prev => prev.map(r => r.run_id === id ? { ...r, acceptance_status: acceptance.status } : r));
+                }} />
+
                 {/* Template Body */}
+                {effectiveTemplate === 'compare' && <OfflineComparison key={report.run_id} report={report} />}
                 {effectiveTemplate === 'timeline' && renderLogsBlock()}
                 {effectiveTemplate === 'spatial_pins' && renderSpatialBlock()}
                 {effectiveTemplate === 'metrics_table' && renderMetricsTableBlock()}

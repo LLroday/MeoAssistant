@@ -20,9 +20,11 @@
     "package.json",
     "LICENSE",
     "src/**/*",
+    "adapters/catalog/*.js",
     "bin/**/*",
     "dist/ui/**/*",
     "scripts/child-session-agent.js",
+    "scripts/lib/mcp-stdio.cjs",
     "assets/meo-assistant.ico",
     "assets/meo-assistant.png",
     "!**/*.map"

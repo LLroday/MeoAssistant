@@ -302,6 +302,15 @@ function buildMenu() {
       label: '帮助',
       submenu: [
         {
+          label: '快速上手与使用帮助',
+          click: () => {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            showMainWindow();
+            mainWindow.webContents.send('meo:openGuide');
+          },
+        },
+        { type: 'separator' },
+        {
           label: '检查版本更新',
           click: () => {
             if (appUpdater) void appUpdater.checkForUpdates().catch(() => {});

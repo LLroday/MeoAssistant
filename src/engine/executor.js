@@ -1,12 +1,16 @@
 'use strict';
 
+const { refreshWindow, resolveWindowTitleExpr } = require('./window-target');
+
 const { NODE_TYPES } = require('../shared/nodes');
 const { num, integer, boolean, text, renderTemplate } = require('../shared/util');
 const { isExpr, unescapeExpr, exprSource, evaluate } = require('../shared/expr');
 const { effectiveOptions, effectiveParams, splitOverrides } = require('../shared/options');
-const { NodeError, StopRun, Result, ok } = require('./primitives');
+const { NodeError, StopRun, Result, ok, isStopError, sdkSleep, scheduleDeadline } = require('./primitives');
+const { createStep, runInStep, currentStep, cancelStep, isCancelled } = require('./step-scope');
+const { createInputOwner } = require('./input-owner');
 const { HANDLERS } = require('./handlers');
-const { buildScanChecks, evalWhen } = require('./scan-utils');
+const { buildScanChecks, evalWhen, scanFrame } = require('./scan-utils');
 const { runScriptBody } = require('./sandbox');
 const {
   computeCoordScale,
@@ -38,6 +42,9 @@ class RunRuntime {
     this.host = host;
     this.variables = {};
     this.abort = false;
+    this.stopController = new AbortController();
+    this.inputOwners = new Set();
+    this.stopController.signal.addEventListener('abort', () => this.releaseInputs(), { once: true });
     this.running = true;
     this.steps = 0;
     this.startedAt = Date.now();
@@ -50,11 +57,29 @@ class RunRuntime {
   emit(event) {
     try {
       this.host.emit({ run_id: this.runId, flow_id: this.flowId, ts: Date.now() / 1000, ...event });
-    } catch { /* ignore */ }
+    } catch (e) {
+      if (isStopError(e)) throw e;
+    }
+  }
+
+  requestStop(reason = new StopRun('stopped', '用户停止了任务')) {
+    this.abort = true;
+    this.stopController.abort(reason);
+    this.setRunning(true);
+  }
+
+  releaseInputs() {
+    for (const release of this.inputOwners) {
+      void release().catch(e => {
+        if (isStopError(e)) this.requestStop(e);
+        else this.emit({ type: 'log', level: 'error', message: '释放输入失败：' + e.message });
+      });
+    }
   }
 
   setRunning(running) {
     this.running = running;
+    if (!running) this.releaseInputs();
     if (running) {
       const list = this._resumeResolvers;
       this._resumeResolvers = [];
@@ -68,7 +93,10 @@ class RunRuntime {
   }
 
   checkStop() {
-    if (this.abort) throw new StopRun('stopped', '用户停止了任务');
+    if (!this.abort) return;
+    const reason = this.stopController.signal.reason;
+    if (isStopError(reason)) throw reason;
+    throw new StopRun('stopped', '用户停止了任务');
   }
 
   async gate() {
@@ -76,6 +104,7 @@ class RunRuntime {
     if (!this.running) {
       this.emit({ type: 'paused' });
       await this.waitResume();
+      this.checkStop();
       this.emit({ type: 'resumed' });
     }
     this.checkStop();
@@ -91,36 +120,10 @@ class RunRuntime {
         await this.gate();
         const left = end - Date.now();
         if (left <= 0) return;
-        await new Promise((r) => setTimeout(r, Math.min(100, left)));
+        await sdkSleep(null, Math.min(100, left) / 1000);
       }
     })();
   }
-}
-
-function isCancelled(tok) {
-  let cur = tok;
-  while (cur) {
-    if (cur.cancelled) return true;
-    cur = cur.parent || null;
-  }
-  return false;
-}
-
-function resolveWindowTitleExpr(rawTitle, vars, opts, params) {
-  const s = String(rawTitle || '').trim();
-  if (!s) return '';
-  if (isExpr(s)) {
-    try {
-      const val = evaluate(exprSource(s), { ...(vars || {}), vars: vars || {}, opt: opts || {}, param: params || {} });
-      return String(val ?? '').trim();
-    } catch {
-      return '';
-    }
-  }
-  if (s.includes('{')) {
-    return renderTemplate(s, vars || {}, opts || {}, params || {}).trim();
-  }
-  return String(unescapeExpr(s)).trim();
 }
 
 class ExecContext {
@@ -159,6 +162,7 @@ class ExecContext {
       this.coordRef = { ...inheritedCoordRef };
     }
     this.settings = executor.runtime.settings;
+    this.inputs = createInputOwner(this);
     this.vars = executor.runtime.variables;
     this.opts = (opts && typeof opts === 'object') ? opts : effectiveOptions(flow, {});
     this.params = (params && typeof params === 'object') ? params : effectiveParams(flow, {});
@@ -218,9 +222,9 @@ class ExecContext {
     this.emit({ type: 'log', level, message: String(message), node_id: nodeId, ...extra });
   }
 
-  checkStop() {
-    this.runtime.checkStop();
-    if (isCancelled(this.cancelToken) || isCancelled(this.activeStepCancel)) {
+  checkStop(token = currentStep()) {
+    this.runtime.checkStop?.();
+    if (isCancelled(token) || isCancelled(this.cancelToken) || isCancelled(this.activeStepCancel)) {
       throw new NodeError('节点执行超时');
     }
   }
@@ -237,6 +241,7 @@ class ExecContext {
     const prevHwnd = Number(this.window?.hwnd || 0);
     const nextHwnd = Number(info.hwnd || 0);
     this.window = info;
+    this.lostBinding = false;
     this.targetWindowTitle = String(info.title || '').trim();
     if (nextHwnd && prevHwnd && nextHwnd !== prevHwnd) {
       if (this.coordRef && this.coordRef.hwnd && Number(this.coordRef.hwnd) !== nextHwnd) {
@@ -269,6 +274,11 @@ class ExecContext {
   /** Drop a cached window when an app replaces its host window during launch. */
   clearTargetWindow() {
     this.window = null;
+    this.captureCache = null;
+    this.captureAt = 0;
+    this.fullCache = null;
+    this.fullAt = 0;
+    this.ocrCache.clear();
     this.targetWindowTitle = resolveWindowTitleExpr((this.flow.target || {}).window_title, this.vars, this.opts, this.params);
   }
 
@@ -322,25 +332,39 @@ class ExecContext {
   async resolveWindow() {
     if (this.window) return this.window;
     const title = this.windowTitle();
+    if (!title && this.lostBinding) throw new NodeError('目标窗口已失效，请显式重新绑定窗口');
     const info = await this.host.findWindow(title || null);
+    this.checkStop();
     if (info) this.setTargetWindow(info);
     return info;
   }
 
   async requireWindow() {
-    if (this.window && this.window.hwnd) {
-      try {
-        const info = await this.host.windowInfo(this.window.hwnd);
-        if (info) { this.window = info; return info; }
-      } catch { /* ignore */ }
+    this.checkStop();
+    if (this.window?.hwnd) {
+      this.window = await refreshWindow(this, this.window);
+      return this.window;
     }
     const info = await this.resolveWindow();
-    if (!info) {
-      const title = this.windowTitle();
-      throw new NodeError(`找不到目标窗口${title ? `：${title}` : ''}，请先打开游戏窗口`);
-    }
-    this.setTargetWindow(info);
+    if (!info?.hwnd) throw new NodeError('找不到目标窗口，请先打开并绑定目标窗口');
     return info;
+  }
+
+  async verifyBoundWindow() {
+    if (this.window || this.windowTitle() || this.lostBinding) await this.requireWindow();
+    this.checkStop();
+    return this.window?.hwnd || 0;
+  }
+
+  requireInputRoute(mode, name) {
+    this.checkStop();
+    const m = this.effectiveInputMode(mode);
+    const method = m === 'cdp' ? 'cdp' + name : m === 'background_msg' ? 'bg' + name : '';
+    if ((method && typeof this.host[method] !== 'function') || (!method && m !== 'foreground')) {
+      throw new NodeError('当前宿主不支持 ' + m + ' 的 ' + name + ' 输入');
+    }
+    if (m === 'foreground' && !this.isChildSession) this.host.claimForeground?.();
+    return m;
   }
 
   get executionMode() {
@@ -351,9 +375,23 @@ class ExecContext {
     return this.executionMode === 'child_session';
   }
 
+  async restoreSession(mode) {
+    if (typeof this.host.ensureSessionMode !== 'function') return;
+    try {
+      await this.host.ensureSessionMode(mode);
+    } catch (e) {
+      // The actuator may still point to the other desktop. A failed restore
+      // must block further dispatch even if caller code handles the error.
+      const stop = isStopError(e) ? e : new StopRun('error', '恢复执行环境失败：' + e.message);
+      this.runtime.requestStop(stop);
+      throw stop;
+    }
+  }
+
   async withSession(targetMode, fn) {
     if (typeof fn !== 'function') throw new NodeError('withSession 需要回调函数');
     const desired = String(targetMode || '').trim().toLowerCase();
+    if (!['', 'inherit', 'local', 'child_session'].includes(desired)) throw new NodeError('未知执行环境：' + desired);
     const nextMode = desired === 'child_session'
       ? 'child_session'
       : (desired === 'local' ? 'local' : this.executionMode);
@@ -382,18 +420,19 @@ class ExecContext {
     try {
       return await fn();
     } finally {
-      if (typeof this.host.ensureSessionMode === 'function') {
-        await this.host.ensureSessionMode(prevMode).catch(() => {});
+      try {
+        await this.restoreSession(prevMode);
+      } finally {
+        this._sessionMode = prevMode;
+        this.window = prevWindow;
+        this.targetWindowTitle = prevTitle;
+        this.coordRef = prevCoordRef;
+        this.captureCache = prevCapture;
+        this.captureAt = prevCaptureAt;
+        this.fullCache = prevFull;
+        this.fullAt = prevFullAt;
+        this.ocrCache.clear();
       }
-      this._sessionMode = prevMode;
-      this.window = prevWindow;
-      this.targetWindowTitle = prevTitle;
-      this.coordRef = prevCoordRef;
-      this.captureCache = prevCapture;
-      this.captureAt = prevCaptureAt;
-      this.fullCache = prevFull;
-      this.fullAt = prevFullAt;
-      this.ocrCache.clear();
     }
   }
 
@@ -411,9 +450,8 @@ class ExecContext {
 
   setInputMode(mode = '') {
     const m = String(mode || '').trim();
-    if (m === 'foreground' || m === 'background_msg' || m === 'cdp' || m === '') {
-      this.runtime.inputMode = (this.isChildSession && m === 'background_msg') ? 'foreground' : m;
-    }
+    if (!require('../shared/input-contract').inputModes.includes(m)) throw new NodeError('未知输入模式：' + m);
+    this.runtime.inputMode = (this.isChildSession && m === 'background_msg') ? 'foreground' : m;
     return this.effectiveInputMode();
   }
 
@@ -485,30 +523,36 @@ class ExecContext {
   }
 
   async focusTarget(overrideMode = '') {
+    if (this.dryRun) return true;
     if (this.isBackgroundMode(overrideMode)) return true;
     try {
       const info = await this.requireWindow();
+      this.checkStop();
+      this.host.claimForeground?.();
       const okFocus = await this.host.focusWindow(info.hwnd);
       if (okFocus) {
-        const fresh = await this.host.windowInfo(info.hwnd);
-        if (fresh) this.window = fresh;
+        await this.requireWindow();
       }
       return okFocus;
-    } catch {
+    } catch (e) {
+      if (isStopError(e) || this.lostBinding) throw e;
+      this.checkStop();
       return false;
     }
   }
 
   async toScreen(x, y) {
     const info = await this.requireWindow();
+    this.checkStop();
     return [Math.round(info.client_x + Number(x || 0)), Math.round(info.client_y + Number(y || 0))];
   }
 
   async dispatchClick(cx, cy, { button = 'left', double = false, hold = 0.04, mode = '', jitterPx = -1, fromReactor = false, occlusionPolicy = '', restoreBackground = false, fast = false, settleMs = -1, doubleGapMs = 0 } = {}) {
-    const m = this.effectiveInputMode(mode);
+    const m = this.requireInputRoute(mode, 'Click');
     const hu = this.humanizeProfile();
     const isFast = Boolean(fast);
     await this.applyPreActionDelay(fromReactor || isFast);
+    this.checkStop();
     const effHold = (!isFast && hu.mode !== 'off' && hu.holdJitterPct > 0) ? jitterHoldSec(hold, hu.holdJitterPct) : hold;
     const hoverSteps = (!isFast && hu.mode !== 'off' && hu.hoverApproach) ? (hu.hoverSteps || 2) : 0;
     const effJitter = (jitterPx !== -1) ? jitterPx : (isFast ? 0 : -1);
@@ -522,6 +566,7 @@ class ExecContext {
         ? this.mapPointToPhysical(cx, cy)
         : { x: 0, y: 0 };
       const pt = this.applyPointJitter(mapped.x, mapped.y, effJitter);
+      this.checkStop();
       return this.host.cdpClick(this.cdpConfig(), pt.x, pt.y, button, double, effHold, { hoverSteps, fast: isFast });
     }
     if (m === 'background_msg' && typeof this.host.bgClick === 'function') {
@@ -530,6 +575,7 @@ class ExecContext {
         ? this.mapPointToPhysical(cx, cy, info)
         : { x: Math.round((info.client_width || 0) / 2), y: Math.round((info.client_height || 0) / 2) };
       const pt = this.applyPointJitter(Math.round(mapped.x), Math.round(mapped.y), effJitter);
+      this.checkStop();
       return this.host.bgClick(info.hwnd, pt.x, pt.y, button, double, effHold, {
         hoverSteps,
         fast: isFast,
@@ -544,7 +590,10 @@ class ExecContext {
       const pt = this.applyPointJitter(mapped.x, mapped.y, effJitter);
       jx = pt.x;
       jy = pt.y;
-      [sx, sy] = await this.toScreen(jx, jy);
+      sx = Math.round(info.client_x + jx);
+      sy = Math.round(info.client_y + jy);
+    } else {
+      await this.verifyBoundWindow();
     }
     const moveDuration = (!fromReactor && !isFast && hu.mode !== 'off' && hu.curveMove && hu.curveDurationMs > 0)
       ? jitterDurationSec(hu.curveDurationMs / 1000, hu.timingPct || 15, 0.04)
@@ -562,31 +611,36 @@ class ExecContext {
       ...(effSettleMs >= 0 ? { settleMs: effSettleMs } : {}),
       ...(effDoubleGapMs > 0 ? { doubleGapMs: effDoubleGapMs } : {}),
     };
+    this.checkStop();
     const res = await this.host.click(sx, sy, button, double, effHold, meta);
     return { ...(res && typeof res === 'object' ? res : {}), screenX: sx ?? 0, screenY: sy ?? 0, clientX: jx ?? 0, clientY: jy ?? 0 };
   }
 
   async dispatchMove(cx, cy, duration = 0.2, mode = '', jitterPx = -1) {
-    const m = this.effectiveInputMode(mode);
+    const m = this.requireInputRoute(mode, 'Move');
     const hu = this.humanizeProfile();
     await this.applyPreActionDelay(false);
+    this.checkStop();
     const effDur = hu.mode !== 'off' && hu.timingPct > 0 ? jitterDurationSec(duration, hu.timingPct, 0.02) : duration;
     if (m === 'cdp' && typeof this.host.cdpMove === 'function') {
       const mapped = this.mapPointToPhysical(cx, cy);
       const pt = this.applyPointJitter(mapped.x, mapped.y, jitterPx);
+      this.checkStop();
       return this.host.cdpMove(this.cdpConfig(), pt.x, pt.y, effDur);
     }
     if (m === 'background_msg' && typeof this.host.bgMove === 'function') {
       const info = await this.requireWindow();
       const mapped = this.mapPointToPhysical(cx, cy, info);
       const pt = this.applyPointJitter(mapped.x, mapped.y, jitterPx);
+      this.checkStop();
       return this.host.bgMove(info.hwnd, pt.x, pt.y, effDur);
     }
     const info = await this.requireWindow();
     const mapped = this.mapPointToPhysical(cx, cy, info);
     const pt = this.applyPointJitter(mapped.x, mapped.y, jitterPx);
-    const [sx, sy] = await this.toScreen(pt.x, pt.y);
-    const res = await this.host.mouseMove(sx, sy, effDur, { curve: hu.mode !== 'off' && !!hu.curveMove });
+    const sx = Math.round(info.client_x + pt.x), sy = Math.round(info.client_y + pt.y);
+    this.checkStop();
+    const res = await this.host.mouseMove(sx, sy, effDur, { hwnd: info.hwnd, curve: hu.mode !== 'off' && !!hu.curveMove });
     return { ...(res && typeof res === 'object' ? res : {}), screenX: sx, screenY: sy };
   }
 
@@ -599,13 +653,17 @@ class ExecContext {
     if (typeof this.host.mouseRelative !== 'function') {
       throw new NodeError('当前宿主不支持相对鼠标位移 (mouseRelative)');
     }
-    return this.host.mouseRelative(rdx, rdy, { duration, steps });
+    if (this.requireInputRoute(o.inputMode, 'MouseRelative') !== 'foreground') throw new NodeError('相对位移仅支持前台输入');
+    const hwnd = await this.verifyBoundWindow();
+    this.checkStop();
+    return this.host.mouseRelative(rdx, rdy, { duration, steps }, hwnd);
   }
 
   async dispatchDrag(x1, y1, x2, y2, duration = 0.4, button = 'left', mode = '', jitterPx = -1, extra = {}) {
-    const m = this.effectiveInputMode(mode);
+    const m = this.requireInputRoute(mode, 'Drag');
     const hu = this.humanizeProfile();
     await this.applyPreActionDelay(false);
+    this.checkStop();
     const ex = (extra && typeof extra === 'object') ? extra : {};
     const exactLinear = Boolean(ex.linear) || Number(jitterPx) === 0;
     const effJitter = exactLinear ? 0 : jitterPx;
@@ -619,6 +677,7 @@ class ExecContext {
       const m2 = this.mapPointToPhysical(x2, y2);
       const p1 = this.applyPointJitter(m1.x, m1.y, effJitter);
       const p2 = this.applyPointJitter(m2.x, m2.y, effJitter);
+      this.checkStop();
       return this.host.cdpDrag(this.cdpConfig(), p1.x, p1.y, p2.x, p2.y, effDur, button, { curve, holdEndMs });
     }
     if (m === 'background_msg' && typeof this.host.bgDrag === 'function') {
@@ -627,6 +686,7 @@ class ExecContext {
       const m2 = this.mapPointToPhysical(x2, y2, info);
       const p1 = this.applyPointJitter(m1.x, m1.y, effJitter);
       const p2 = this.applyPointJitter(m2.x, m2.y, effJitter);
+      this.checkStop();
       return this.host.bgDrag(info.hwnd, p1.x, p1.y, p2.x, p2.y, effDur, button, holdEndMs > 0 ? { holdEndMs } : undefined);
     }
     const info = await this.requireWindow();
@@ -634,9 +694,10 @@ class ExecContext {
     const m2 = this.mapPointToPhysical(x2, y2, info);
     const p1 = this.applyPointJitter(m1.x, m1.y, effJitter);
     const p2 = this.applyPointJitter(m2.x, m2.y, effJitter);
-    const [sx1, sy1] = await this.toScreen(p1.x, p1.y);
-    const [sx2, sy2] = await this.toScreen(p2.x, p2.y);
+    const sx1 = Math.round(info.client_x + p1.x), sy1 = Math.round(info.client_y + p1.y);
+    const sx2 = Math.round(info.client_x + p2.x), sy2 = Math.round(info.client_y + p2.y);
     const moveDuration = curve && hu.curveDurationMs > 0 ? jitterDurationSec(hu.curveDurationMs / 1000, hu.timingPct || 15, 0.04) : 0;
+    this.checkStop();
     return this.host.drag(sx1, sy1, sx2, sy2, effDur, button, {
       hwnd: this.window?.hwnd || 0,
       occlusionPolicy: ex.occlusionPolicy || this.effectiveOcclusionPolicy(),
@@ -648,12 +709,14 @@ class ExecContext {
   }
 
   async dispatchScroll(amount, horizontal = false, cx = null, cy = null, mode = '') {
-    const m = this.effectiveInputMode(mode);
+    const m = this.requireInputRoute(mode, 'Scroll');
     await this.applyPreActionDelay(false);
+    this.checkStop();
     if (m === 'cdp' && typeof this.host.cdpScroll === 'function') {
       const mapped = (cx !== null && cx !== undefined && cy !== null && cy !== undefined)
         ? this.mapPointToPhysical(cx, cy)
         : { x: 400, y: 300 };
+      this.checkStop();
       return this.host.cdpScroll(this.cdpConfig(), amount, horizontal, mapped.x, mapped.y);
     }
     if (m === 'background_msg' && typeof this.host.bgScroll === 'function') {
@@ -661,82 +724,113 @@ class ExecContext {
       const mapped = (cx !== null && cx !== undefined && cy !== null && cy !== undefined)
         ? this.mapPointToPhysical(cx, cy, info)
         : { x: cx, y: cy };
+      this.checkStop();
       return this.host.bgScroll(info.hwnd, amount, horizontal, mapped.x, mapped.y);
     }
     if (cx !== null && cx !== undefined && cy !== null && cy !== undefined) {
       const info = await this.requireWindow();
       const mapped = this.mapPointToPhysical(cx, cy, info);
-      const [sx, sy] = await this.toScreen(mapped.x, mapped.y);
-      await this.host.mouseMove(sx, sy, 0);
+      const sx = Math.round(info.client_x + mapped.x), sy = Math.round(info.client_y + mapped.y);
+      this.checkStop();
+      await this.host.mouseMove(sx, sy, 0, { hwnd: info.hwnd });
     }
-    return this.host.scroll(amount, horizontal);
+    const hwnd = await this.verifyBoundWindow();
+    this.checkStop();
+    return this.host.scroll(amount, horizontal, hwnd);
   }
 
-  async dispatchMouseButton(button = 'left', btnMode = 'tap', opts = {}) {
-    const o = (opts && typeof opts === 'object') ? opts : {};
+  async dispatchMouseButton(button = 'left', btnMode = 'tap', opts = {}, bindRelease = null) {
+    const o = opts || {};
     const hold = Math.max(0, num(o.hold, 0.035));
-    let sx = null;
-    let sy = null;
-    if (o.x !== undefined && o.y !== undefined && o.x !== null && o.y !== null) {
+    const mode = this.effectiveInputMode(o.inputMode);
+    if (btnMode === 'tap' && (mode !== 'foreground' || typeof this.host.mouseButton !== 'function')) {
+      return this.dispatchClick(o.x, o.y, { button, hold, mode });
+    }
+    if (mode !== 'foreground' || typeof this.host.mouseButton !== 'function') {
+      throw new NodeError('当前输入通道不支持独立鼠标按下/释放：' + mode);
+    }
+    this.checkStop();
+    if (!this.isChildSession) this.host.claimForeground?.();
+    let sx = null, sy = null;
+    if (o.x != null && o.y != null) {
       const info = await this.requireWindow();
       const mapped = this.mapPointToPhysical(num(o.x, 0), num(o.y, 0), info);
-      const pt = await this.toScreen(mapped.x, mapped.y);
-      sx = pt[0];
-      sy = pt[1];
-    }
-    if (typeof this.host.mouseButton === 'function') {
-      return this.host.mouseButton(text(button, 'left'), text(btnMode, 'tap'), { hold, x: sx, y: sy });
-    }
-    // Graceful fallback if host only implements click
-    if (btnMode === 'tap' && typeof this.host.click === 'function') {
-      return this.host.click(sx, sy, text(button, 'left'), false, hold);
-    }
-    return { ok: true };
+      sx = Math.round(info.client_x + mapped.x);
+      sy = Math.round(info.client_y + mapped.y);
+    } else if (btnMode !== 'up') await this.verifyBoundWindow();
+    this.checkStop();
+    bindRelease?.(this.host.bindRelease?.('mouse', button, mode) || (() => this.host.mouseButton(button, 'up', {})));
+    return this.host.mouseButton(button, btnMode, { hold, x: sx, y: sy, hwnd: this.window?.hwnd || 0 });
   }
 
-  async dispatchKey(key, keyMode = 'tap', hold = 0.05, times = 1, mode = '', fromReactor = false) {
-    const m = this.effectiveInputMode(mode);
+  async dispatchKey(key, keyMode = 'tap', hold = 0.05, times = 1, mode = '', fromReactor = false, bindRelease = null) {
+    const m = this.requireInputRoute(mode, 'Key');
     const hu = this.humanizeProfile();
     await this.applyPreActionDelay(fromReactor);
+    this.checkStop();
     const effHold = hu.mode !== 'off' && hu.holdJitterPct > 0 ? jitterHoldSec(hold, hu.holdJitterPct) : hold;
     if (m === 'cdp' && typeof this.host.cdpKey === 'function') {
-      return this.host.cdpKey(this.cdpConfig(), key, keyMode, effHold, times);
+      this.checkStop();
+      const cfg = this.cdpConfig();
+      // The real CDP host binds the verified session immediately before dispatch.
+      // Legacy embedders without that callback only receive a release on success.
+      let bound = false;
+      const result = await this.host.cdpKey(cfg, key, keyMode, effHold, times,
+        bindRelease && (release => { bound = true; bindRelease(release); }));
+      if (!bound && result?.ok !== false) bindRelease?.(() => this.host.cdpKey(cfg, key, 'up', 0, 1));
+      return result;
     }
     if (m === 'background_msg' && typeof this.host.bgKey === 'function') {
       const info = await this.requireWindow();
+      this.checkStop();
+      bindRelease?.(this.host.bindRelease?.('key', key, m, info.hwnd) || (() => this.host.bgKey(info.hwnd, key, 'up', 0, 1)));
       return this.host.bgKey(info.hwnd, key, keyMode, effHold, times);
     }
-    return this.host.key(key, keyMode, effHold, times, boolean(this.settings.use_scancode, true));
+    const hwnd = await this.verifyBoundWindow();
+    this.checkStop();
+    const scan = boolean(this.settings.use_scancode, true);
+    bindRelease?.(this.host.bindRelease?.('key', key, m, hwnd, scan) || (() => this.host.key(key, 'up', 0, 1, scan)));
+    return this.host.key(key, keyMode, effHold, times, scan, hwnd);
   }
 
   async dispatchCombo(combo, hold = 0.06, mode = '', fromReactor = false) {
-    const m = this.effectiveInputMode(mode);
+    const m = this.requireInputRoute(mode, 'Combo');
     const hu = this.humanizeProfile();
     await this.applyPreActionDelay(fromReactor);
+    this.checkStop();
     const effHold = hu.mode !== 'off' && hu.holdJitterPct > 0 ? jitterHoldSec(hold, hu.holdJitterPct) : hold;
     if (m === 'cdp' && typeof this.host.cdpCombo === 'function') {
+      this.checkStop();
       return this.host.cdpCombo(this.cdpConfig(), combo, effHold);
     }
     if (m === 'background_msg' && typeof this.host.bgCombo === 'function') {
       const info = await this.requireWindow();
+      this.checkStop();
       return this.host.bgCombo(info.hwnd, combo, effHold);
     }
-    return this.host.combo(combo, effHold, boolean(this.settings.use_scancode, true));
+    const hwnd = await this.verifyBoundWindow();
+    this.checkStop();
+    return this.host.combo(combo, effHold, boolean(this.settings.use_scancode, true), hwnd);
   }
 
   async dispatchText(content, interval = 0.01, mode = '') {
-    const m = this.effectiveInputMode(mode);
+    const m = this.requireInputRoute(mode, 'Text');
     const hu = this.humanizeProfile();
     await this.applyPreActionDelay(false);
+    this.checkStop();
     const effInterval = hu.mode !== 'off' && hu.timingPct > 0 ? jitterDurationSec(Math.max(interval, 0.015), hu.timingPct, 0.005) : interval;
     if (m === 'cdp' && typeof this.host.cdpText === 'function') {
+      this.checkStop();
       return this.host.cdpText(this.cdpConfig(), content, effInterval);
     }
     if (m === 'background_msg' && typeof this.host.bgText === 'function') {
       const info = await this.requireWindow();
+      this.checkStop();
       return this.host.bgText(info.hwnd, content, effInterval);
     }
-    return this.host.typeText(content, effInterval, boolean(this.settings.use_scancode, true));
+    const hwnd = await this.verifyBoundWindow();
+    this.checkStop();
+    return this.host.typeText(content, effInterval, boolean(this.settings.use_scancode, true), hwnd);
   }
 
   async capture(fresh = false) {
@@ -791,7 +885,7 @@ class ExecContext {
       ? { ...baseOpts, ...(effProfile ? { profile: effProfile } : {}), ...(effPrompt ? { prompt: effPrompt } : {}), ...(effStrict ? { strictProfile: true } : {}) }
       : null;
     const ppKey = mergedOpts
-      ? `${mergedOpts.preprocess || ''}:${mergedOpts.invert ? 1 : 0}:${Number(mergedOpts.contrast) || 0}:${effProfile}:${effStrict ? 1 : 0}:${effPrompt.slice(0, 48)}`
+      ? `${mergedOpts.preprocess || ''}:${mergedOpts.invert ? 1 : 0}:${Number(mergedOpts.contrast) || 0}:${effProfile}:${effStrict ? 1 : 0}:${effPrompt.slice(0, 48)}:${mergedOpts.singleLine ? 1 : 0}`
       : '';
     const scaleTag = sc.active ? `${sc.refW}x${sc.refH}` : '';
     const key = `${capture.captureId}|${physReg}|${effScale}|${pad ?? 'auto'}|${lang || ''}|${ppKey}|${scaleTag}`;
@@ -913,6 +1007,7 @@ class ExecContext {
       try {
         return evaluate(exprSource(raw), this.evalScope());
       } catch (e) {
+        if (isStopError(e)) throw e;
         throw new NodeError(`表达式错误：${e.message}`);
       }
     }
@@ -966,9 +1061,7 @@ class ExecContext {
         targetMode,
       );
     } finally {
-      if (crossSession && typeof this.host.ensureSessionMode === 'function') {
-        await this.host.ensureSessionMode(prevMode).catch(() => {});
-      }
+      if (crossSession) await this.restoreSession(prevMode);
     }
     this.captureCache = null;
     this.fullCache = null;
@@ -999,7 +1092,13 @@ class ExecContext {
     if (typeof this.host.llm !== 'function') {
       return { error: '当前运行环境未接入 AI 服务' };
     }
-    return this.host.llm(messages, opts);
+    const token = currentStep() || this.activeStepCancel;
+    this.checkStop(token);
+    try {
+      return await this.host.llm(messages, { ...opts, signal: token?.signal || this.runtime.stopController?.signal });
+    } finally {
+      this.checkStop(token);
+    }
   }
 
   async aiOneshot(payload) {
@@ -1070,7 +1169,7 @@ class Executor {
     if (flow.mode === 'script') {
       const t0 = Date.now();
       this.runtime.steps += 1;
-      const stepCancel = { cancelled: false, parent: ctx.cancelToken };
+      const stepCancel = createStep(ctx.cancelToken, this.runtime);
       ctx.activeStepCancel = stepCancel;
       this.runtime.emit({
         type: 'node_enter', node_id: '__script__', node_type: 'flow.script',
@@ -1083,13 +1182,13 @@ class Executor {
           ? 0
           : Math.max(this.nodeTimeout(), Number(rawScriptTimeout || 3600));
         const scriptOut = await this.withTimeout(
-          runScriptBody(ctx, flow.script || '', { inputs: {}, props: { ...ctx.params, ...ctx.opts }, nodeId: '__script__' }),
+          runInStep(stepCancel, () => runScriptBody(ctx, flow.script || '', { inputs: {}, props: { ...ctx.params, ...ctx.opts }, nodeId: '__script__', timeoutMs: timeoutSec * 1000 })),
           timeoutSec,
           stepCancel,
         );
         scriptResult = scriptOut?.outputs?.result ?? null;
       } catch (e) {
-        if (e instanceof StopRun) {
+        if (isStopError(e)) {
           status = e.status;
           error = e.message || e.status;
         } else {
@@ -1168,24 +1267,7 @@ class Executor {
           if (due.length) {
             try {
               const { nativeChecks, specList } = await buildScanChecks(ctx, due);
-              let scanRes = { results: {} };
-              if (nativeChecks.length) {
-                if (ctx.effectiveInputMode() === 'cdp' && typeof this.host.cdpScan === 'function') {
-                  scanRes = await this.host.cdpScan(ctx.cdpConfig(), { checks: nativeChecks }) || { results: {} };
-                } else {
-                  const win = await ctx.resolveWindow();
-                  if (win || ctx.dryRun) {
-                    let mode = ctx.flow.settings?.capture_mode || ctx.settings.capture_mode || 'auto';
-                    if (ctx.effectiveInputMode() === 'background_msg' && mode === 'auto') mode = 'background';
-                    scanRes = await this.host.scan({
-                      hwnd: win?.hwnd || 0,
-                      mode,
-                      ephemeral: true,
-                      checks: nativeChecks,
-                    }) || { results: {} };
-                  }
-                }
-              }
+              const scanRes = await scanFrame(ctx, nativeChecks, { ephemeral: true });
               const scope = ctx.evalScope({ scan: scanRes.results || {} });
               for (const spec of specList) {
                 if (evalWhen(spec, scanRes.results || {}, scope)) {
@@ -1204,7 +1286,7 @@ class Executor {
                 }
               }
             } catch (we) {
-              if (we instanceof StopRun) throw we;
+              if (isStopError(we)) throw we;
               ctx.log(`中断监视器检测异常：${we.message}`, 'warn');
             }
           }
@@ -1238,7 +1320,7 @@ class Executor {
           title: node.title || meta.title, depth, exec_flow_id: ctx.flow.id,
         });
         const t0 = Date.now();
-        const stepCancel = { cancelled: false, parent: ctx.cancelToken };
+        const stepCancel = createStep(ctx.cancelToken, this.runtime);
         ctx.activeStepCancel = stepCancel;
         let timeoutSec = this.nodeTimeout();
         if (meta.type === 'control.subflow') {
@@ -1251,10 +1333,10 @@ class Executor {
         }
         let result;
         try {
-          result = await this.withTimeout(this.executeNode(ctx, node), timeoutSec, stepCancel);
+          result = await this.withTimeout(runInStep(stepCancel, () => this.executeNode(ctx, node)), timeoutSec, stepCancel);
           if (!(result instanceof Result)) result = new Result(meta.execOutputs[0]?.id || null);
         } catch (e) {
-          if (e instanceof StopRun) throw e;
+          if (isStopError(e)) throw e;
           if (e instanceof NodeError) {
             const msg = e.message;
             this.runtime.lastError = msg;
@@ -1352,7 +1434,7 @@ class Executor {
         break;
       }
     } catch (e) {
-      if (e instanceof StopRun) {
+      if (isStopError(e)) {
         status = e.status;
         error = e.message || e.status;
       } else {
@@ -1360,9 +1442,17 @@ class Executor {
         error = `${e.name || 'Error'}: ${e.message}`;
       }
     } finally {
-      const idx = this.frames.lastIndexOf(frame);
-      if (idx >= 0) this.frames.splice(idx, 1);
-      this.depth = prevDepth;
+      try {
+        await ctx.inputs.cleanup();
+      } catch (e) {
+        if (isStopError(e)) throw e;
+        ctx.log('释放输入失败：' + e.message, 'error');
+        if (status !== 'stopped') { status = 'error'; error = e.message; }
+      } finally {
+        const idx = this.frames.lastIndexOf(frame);
+        if (idx >= 0) this.frames.splice(idx, 1);
+        this.depth = prevDepth;
+      }
     }
 
     if (status === 'failed' && !error) error = '任务执行到了失败结束节点';
@@ -1384,22 +1474,22 @@ class Executor {
   withTimeout(promise, seconds, cancelToken = null) {
     if (!Number.isFinite(seconds) || seconds <= 0) return promise;
     return new Promise((resolve, reject) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        if (cancelToken) cancelToken.cancelled = true;
-        Promise.race([
-          Promise.resolve(promise).catch(() => {}),
-          new Promise((r) => setTimeout(r, 300)),
-        ]).finally(() => {
-          reject(new NodeError(`节点执行超时（>${seconds} 秒）`));
-        });
-      }, seconds * 1000);
-      promise.then(
-        (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); },
-        (e) => { if (settled) return; settled = true; clearTimeout(timer); reject(e); },
-      );
+      let expired = false;
+      let cancelGrace;
+      const timeout = () => reject(new NodeError(`节点执行超时（>${seconds} 秒）`));
+      const cancelDeadline = scheduleDeadline(seconds * 1000, () => {
+        expired = true;
+        cancelStep(cancelToken);
+        // Allow the original operation to unwind and release inputs first.
+        cancelGrace = scheduleDeadline(300, timeout);
+      });
+      function finish(handler, value) {
+        cancelDeadline();
+        cancelGrace?.();
+        if (expired && !(handler === reject && isStopError(value))) timeout();
+        else handler(value);
+      }
+      Promise.resolve(promise).then(v => finish(resolve, v), e => finish(reject, e));
     });
   }
 
@@ -1437,13 +1527,23 @@ class Executor {
     return result;
   }
 
+  readDataPort(meta, outputs, port) {
+    const value = outputs?.[port];
+    if (meta.strictOutputs && value == null) {
+      const error = new NodeError('「' + meta.title + '」没有有效输出 ' + port + '，请先检查唯一匹配条件');
+      error.strictOutput = true;
+      throw error;
+    }
+    return value;
+  }
+
   async evalPin(ctx, nodeId, port, fresh = false) {
     const node = ctx.nodeMap.get(nodeId) || null;
     if (!node) return null;
     const meta = NODE_TYPES[node.type];
     if (!meta) return null;
     if (meta.execInput) return (ctx.nodeOutputs[nodeId] || {})[port];
-    if (!fresh && ctx.dataCache.has(nodeId)) return (ctx.dataCache.get(nodeId) || {})[port];
+    if (!fresh && ctx.dataCache.has(nodeId)) return this.readDataPort(meta, ctx.dataCache.get(nodeId), port);
     if (ctx.dataStack.includes(nodeId)) {
       ctx.log(`检测到数据节点循环引用：${node.title || meta.title}`, 'warn', nodeId);
       return null;
@@ -1454,8 +1554,17 @@ class Executor {
       const outputs = result.outputs || {};
       ctx.nodeOutputs[nodeId] = outputs;
       ctx.dataCache.set(nodeId, outputs);
-      return outputs[port];
+      return this.readDataPort(meta, outputs, port);
     } catch (e) {
+      if (isStopError(e)) throw e;
+      // A missing required coordinate must never reach an actuator as a null
+      // value (which can otherwise mean "use the current pointer position").
+      if (e.strictOutput) throw e;
+      if (meta.strictOutputs) {
+        const error = new NodeError('「' + meta.title + '」读取失败 · ' + e.message);
+        error.strictOutput = true;
+        throw error;
+      }
       ctx.log(`数据节点「${node.title || meta.title}」失败：${e.message}`, 'warn', nodeId);
       return null;
     } finally {

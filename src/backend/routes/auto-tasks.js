@@ -1,8 +1,24 @@
 'use strict';
 
 const { sendJson, sendError } = require('../http/util');
+const { parseTaskRunOptions } = require('../../shared/auto-task-contract');
 
 function registerAutoTaskRoutes(router) {
+  router.add('POST', '/api/auto-tasks/table', async (ctx) => {
+    const manager = ctx.services.autoTaskManager;
+    try {
+      const body = await ctx.body();
+      const result = await manager.tableBatch(body);
+      sendJson(ctx.res, 200, { ok: true, ...result, ...(body.action === 'create' ? manager.getSnapshot() : {}) });
+    } catch (e) {
+      sendError(ctx.res, e.status || 400, e.message || String(e));
+    }
+  });
+
+  router.add('GET', '/api/auto-tasks/schedule-preview', async (ctx) => {
+    sendJson(ctx.res, 200, await ctx.services.autoTaskManager.schedulePreview());
+  });
+
   router.add('GET', '/api/auto-tasks', async (ctx) => {
     const { autoTaskManager } = ctx.services;
     sendJson(ctx.res, 200, autoTaskManager.getSnapshot());
@@ -25,7 +41,7 @@ function registerAutoTaskRoutes(router) {
   router.add('POST', '/api/auto-tasks/cancel-shutdown', async (ctx) => {
     const { autoTaskManager } = ctx.services;
     const result = await autoTaskManager.cancelSystemShutdown();
-    sendJson(ctx.res, 200, { ...result, ...autoTaskManager.getSnapshot() });
+    sendJson(ctx.res, result.ok ? 200 : 502, { ...result, ...autoTaskManager.getSnapshot() });
   });
 
   router.add('POST', '/api/auto-tasks/stop-all', async (ctx) => {
@@ -50,45 +66,19 @@ function registerAutoTaskRoutes(router) {
   });
 
   router.add('POST', /^\/api\/auto-tasks\/([^/]+)\/run$/, async (ctx, match) => {
-    const { autoTaskManager, childSession } = ctx.services;
+    const { autoTaskManager } = ctx.services;
     const id = decodeURIComponent(match[1]);
-    const body = await ctx.body().catch(() => ({}));
     const task = autoTaskManager.get(id);
     if (!task) { sendError(ctx.res, 404, '自动任务不存在'); return; }
-    const reqMode = String(body?.execution_mode || body?.executionMode || '').trim();
-    const validReqMode = ['local', 'child_session', 'follow_flow'].includes(reqMode) ? reqMode : '';
-    const usesChild = validReqMode === 'child_session'
-      || (!validReqMode && (task.uses_child_session || task.effective_execution_mode === 'child_session' || task.effective_execution_mode === 'mixed'));
-    if (usesChild && !body?.dry_run && childSession) {
-      const p = await childSession.ping().catch(() => ({ connected: false }));
-      if (!p?.connected) {
-        const csCfg = childSession.getConfig?.() || {};
-        if (csCfg.autoConnectOnRun === false) {
-          sendError(ctx.res, 400, 'Windows 子会话代理未连接且已关闭自动连接，请先前往「子会话」页面连接或开启自动连接');
-          return;
-        }
-      }
-    }
-    let promise;
     try {
-      promise = autoTaskManager.runNow(id, {
-        source: 'manual',
-        dryRun: Boolean(body?.dry_run),
-        executionMode: validReqMode,
-        ignoreCheckpoint: Boolean(body?.ignore_checkpoint || body?.ignoreCheckpoint),
-      });
+      const body = await ctx.body();
+      if (Object.hasOwn(body || {}, 'task_id') && body.task_id !== id) throw new Error('自动任务 ID 不匹配');
+      const result = await autoTaskManager.launch(id, { ...parseTaskRunOptions(body), source: 'manual' });
+      if (result.plan_only) return sendJson(ctx.res, 200, { ok: true, ...result });
+      sendJson(ctx.res, 200, { ok: true, ...result, ...autoTaskManager.getSnapshot() });
     } catch (e) {
-      sendError(ctx.res, 400, e.message || String(e));
-      return;
+      sendError(ctx.res, e.status || 400, e.message || String(e));
     }
-    const effMode = validReqMode || task.effective_execution_mode || task.execution_mode || 'local';
-    if (body?.wait) {
-      const record = await promise;
-      sendJson(ctx.res, 200, { ok: true, record, ...autoTaskManager.getSnapshot() });
-      return;
-    }
-    promise.catch(() => {});
-    sendJson(ctx.res, 200, { ok: true, started: true, execution_mode: effMode, ...autoTaskManager.getSnapshot() });
   });
 
   router.add('POST', /^\/api\/auto-tasks\/([^/]+)\/reset-checkpoint$/, async (ctx, match) => {

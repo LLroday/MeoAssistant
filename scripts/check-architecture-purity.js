@@ -13,6 +13,8 @@ const path = require('path');
  */
 
 const FORBIDDEN_RULES = [
+  { id: 'catalog_format', regex: /ap_products_catalog|ap_buildings_catalog|loadApCatalog|ap-catalog|buildingType|building_name|建筑类型|产物名称|可建数量|生产设施|单队列最大生产|requireFullQueue|minMaterialCount|maxProductStock|full_queue_mode/gi, label: 'Dedicated table format belongs in a catalog adapter' },
+  { id: 'project_presets', regex: /ap_sweep|ap_flat_|xysg|game_branch/gi, label: 'Project sample names or routing policy in engine' },
   { id: 'game_api_seed_cards', regex: /\b(detectSeedCards|detect_seed_cards|DetectSeedCards)\b/g, label: 'Game-specific SeedCard API' },
   { id: 'game_api_seed_slots', regex: /\b(countSeedSlots|count_seed_slots|CountSeedSlotsRpc)\b/g, label: 'Game-specific SeedSlot API' },
   { id: 'third_party_apbmarks', regex: /\bapbmarks\b/gi, label: 'Third-party apbmarks format hardcoded in engine' },
@@ -24,7 +26,7 @@ const FORBIDDEN_RULES = [
 ];
 
 const SCAN_ROOTS = ['src', 'tools'];
-const ALLOWED_EXTS = new Set(['.js', '.mjs', '.jsx', '.ts', '.tsx', '.cs', '.css']);
+const ALLOWED_EXTS = new Set(['.js', '.mjs', '.jsx', '.ts', '.tsx', '.cs', '.css', '.cjs', '.cpp', '.h', '.ps1']);
 const IGNORE_DIRS = new Set(['node_modules', 'dist', 'bin', 'obj', '.git', 'data', 'tests']);
 
 function walkFiles(dir, out = []) {
@@ -84,25 +86,67 @@ function scanProject(repoRoot) {
   return { hits: allHits, counts };
 }
 
+// Resolve literal require/import paths, including extensions and nested
+// subdirectories. Ignore comments and examples embedded in strings.
+function dependencies(file) {
+  const source = fs.readFileSync(file, 'utf8');
+  const ext = path.extname(file).slice(1);
+  const code = ['jsx', 'tsx', 'ts'].includes(ext)
+    ? require('esbuild').transformSync(source, { loader: ext, jsx: 'transform' }).code
+    : source;
+  const tree = require('acorn').parse(code, { ecmaVersion: 'latest', sourceType: 'module' });
+  const stack = [tree], paths = [];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    const target = node.type === 'CallExpression' && node.callee.name === 'require' ? node.arguments[0]
+      : node.type === 'ImportDeclaration' || node.type === 'ImportExpression' || node.type.startsWith('Export')
+        ? node.source : null;
+    const request = target?.type === 'Literal' ? target.value :
+      target?.type === 'TemplateLiteral' && !target.expressions.length ? target.quasis[0].value.cooked : null;
+    if (typeof request === 'string' && request.startsWith('.')) paths.push(request);
+    for (const child of Object.values(node)) {
+      if (Array.isArray(child)) stack.push(...child);
+      else if (child?.type) stack.push(child);
+    }
+  }
+  return paths;
+}
+
 function checkLayerBoundaries(repoRoot) {
   const violations = [];
-  const checkNoImport = (relFile, forbiddenPattern, desc) => {
-    const full = path.join(repoRoot, relFile);
-    if (!fs.existsSync(full)) return;
-    const content = fs.readFileSync(full, 'utf8');
-    if (forbiddenPattern.test(content)) {
-      violations.push({ file: relFile, desc });
+  const slash = p => p.replace(/\\/g, '/');
+  for (const file of walkFiles(path.join(repoRoot, 'src'))) {
+    if (!/\.(?:[cm]?js|jsx|tsx?)$/.test(file)) continue;
+    const relative = slash(path.relative(repoRoot, file));
+    const layer = relative.split('/')[1];
+    let deps;
+    try { deps = dependencies(file); }
+    catch (e) {
+      violations.push({ file: relative, desc: 'Cannot check dependencies: ' + e.message });
+      continue;
     }
-  };
-  // Actuator must remain pure input execution (no reverse dependency on RouteFollower/MapTracker)
-  checkNoImport('src/engine/locomotion.js', /require\(['"][^'"]*(route-follower|map-tracker)['"]\)/, 'Actuator must not depend on Policy or Perception');
-  // Perception (map-tracker) must remain pure perception (no dependency on Actuator or RouteFollower)
-  checkNoImport('src/engine/map-tracker.js', /require\(['"][^'"]*(locomotion|route-follower)['"]\)/, 'Perception (map-tracker) must not depend on Actuator or Policy');
-  // Sub-controllers under src/engine/nav/ must not depend on backend or UI
-  const navDir = path.join(repoRoot, 'src/engine/nav');
-  if (fs.existsSync(navDir)) {
-    for (const f of fs.readdirSync(navDir).filter((n) => n.endsWith('.js'))) {
-      checkNoImport(`src/engine/nav/${f}`, /require\(['"][^'"]*(backend|ui)['"]\)/, 'Navigation controller must not depend on backend/ui');
+    for (const dep of deps) {
+      const to = slash(path.relative(repoRoot, path.resolve(path.dirname(file), dep)));
+      const target = to.split('/');
+      const reject = desc => violations.push({ file: relative, desc: desc + ' (' + dep + ')' });
+      if (target[0] === 'adapters' && !['src/backend/catalog-sync.js', 'src/shared/catalog-extension.js'].includes(relative)) {
+        reject('Use the catalog extension boundary for optional adapters');
+      }
+      if (target[0] !== 'src') continue;
+      if (relative === 'src/electron/main.js' && to === 'src/backend/server') continue;
+      if (target[1] !== 'shared' && target[1] !== layer && (layer !== 'backend' || target[1] !== 'engine')) {
+        reject(layer + ' must not depend on ' + target[1]);
+      }
+      const unit = path.basename(file, path.extname(file));
+      const destination = path.basename(to, path.extname(to));
+      if (unit === 'locomotion' && ['route-follower', 'map-tracker'].includes(destination)) {
+        reject('Actuator must not depend on Policy or Perception');
+      }
+      if (['map-tracker', 'vision-backend', 'scan-utils', 'ocr'].includes(unit) &&
+          ['locomotion', 'input-owner', 'route-follower', 'realtime-controller'].includes(destination)) {
+        reject('Perception must not depend on Actuator or Policy');
+      }
     }
   }
   return violations;
@@ -145,7 +189,9 @@ if (require.main === module) {
   const baselinePath = path.join(repoRoot, 'tests', 'architecture-debt-baseline.json');
   const args = new Set(process.argv.slice(2));
   if (args.has('--write-baseline')) {
-    const { counts, hits } = scanProject(repoRoot);
+    const result = evaluateAgainstBaseline(repoRoot, baselinePath);
+    if (!result.ok) throw new Error('Cannot raise a baseline or accept a layer violation');
+    const { counts, hits } = result;
     const sorted = Object.fromEntries(Object.entries(counts).sort((a, b) => a[0].localeCompare(b[0])));
     fs.writeFileSync(baselinePath, JSON.stringify(sorted, null, 2) + '\n', 'utf8');
     console.log(`Wrote baseline (${hits.length} legacy hits across ${Object.keys(sorted).length} entries) -> ${baselinePath}`);
