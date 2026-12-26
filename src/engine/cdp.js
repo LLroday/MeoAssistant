@@ -1,7 +1,14 @@
 'use strict';
 
 const WebSocket = require('ws');
-const { sleep, num } = require('../shared/util');
+const { num } = require('../shared/util');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { sdkSleep, isStopError } = require('./primitives');
+
+// Each run owns its cancellation checks even if the session object is shared.
+const operations = new AsyncLocalStorage();
+function guarded(guard, fn) { return operations.run(guard, fn); }
+function sleep(ms) { return sdkSleep(operations.getStore(), ms / 1000); }
 const { bezierPoints } = require('./humanize');
 
 const sessions = new Map(); // wsUrl -> CdpSession
@@ -168,7 +175,10 @@ class CdpSession {
   }
 
   async send(method, params = {}, timeoutMs = 15000) {
+    const releasing = params.type === 'keyUp' || params.type === 'mouseReleased';
+    if (!releasing) operations.getStore()?.check();
     await this.ensureConnected();
+    if (!releasing) operations.getStore()?.check();
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -186,6 +196,31 @@ class CdpSession {
         reject(e);
       }
     });
+  }
+
+  async verifyTarget(expectedId) {
+    const { targetInfo } = await this.send('Target.getTargetInfo', {}, 3000);
+    if (!expectedId || expectedId !== this.target.id || targetInfo?.targetId !== expectedId || targetInfo.type !== 'page') {
+      throw new Error('CDP 页面目标已变化或身份无法确认，已停止派发');
+    }
+    return expectedId;
+  }
+
+  async frameIdentity() {
+    const { frameTree } = await this.send('Page.getFrameTree', {}, 3000);
+    const frame = frameTree?.frame;
+    if (!frame?.id || !frame.loaderId) throw new Error('CDP 主帧身份缺失');
+    return { id: frame.id, loaderId: frame.loaderId };
+  }
+
+  async verifiedCapture() {
+    const before = await this.frameIdentity();
+    const shot = await this.captureScreenshot();
+    const after = await this.frameIdentity();
+    if (before.id !== after.id || before.loaderId !== after.loaderId) {
+      throw new Error('CDP 截图期间页面发生导航，请重新采样');
+    }
+    return { ...shot, frame: after };
   }
 
   async captureScreenshot() {
@@ -215,13 +250,13 @@ class CdpSession {
       await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, button: 'none', buttons: 0 });
     }
     await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: bm.button, buttons: bm.buttons, clickCount: 1 });
-    await sleep(holdMs);
-    await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: bm.button, buttons: 0, clickCount: 1 });
+    try { await sleep(holdMs); }
+    finally { await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: bm.button, buttons: 0, clickCount: 1 }); }
     if (double) {
       await sleep(35);
       await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: bm.button, buttons: bm.buttons, clickCount: 2 });
-      await sleep(holdMs);
-      await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: bm.button, buttons: 0, clickCount: 2 });
+      try { await sleep(holdMs); }
+      finally { await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: bm.button, buttons: 0, clickCount: 2 }); }
     }
     return { ok: true, mode: 'cdp', x: cx, y: cy };
   }
@@ -298,8 +333,8 @@ class CdpSession {
     const holdMs = Math.max(10, Math.round(num(holdSec, 0.04) * 1000));
     for (let i = 0; i < count; i += 1) {
       await this.send('Input.dispatchKeyEvent', { type: downType, ...baseParams, text: def.text || undefined });
-      await sleep(holdMs);
-      await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...baseParams });
+      try { await sleep(holdMs); }
+      finally { await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...baseParams }); }
       if (i + 1 < count) await sleep(20);
     }
     return { ok: true, mode: 'cdp' };
@@ -312,14 +347,23 @@ class CdpSession {
     let mods = 0;
     const modKeys = parts.slice(0, -1);
     const mainKey = parts[parts.length - 1];
-    for (const mk of modKeys) {
-      const def = resolveCdpKey(mk);
-      if (def.mod) mods |= def.mod;
-      await this.key(mk, 'down', 0, 1, mods);
-    }
-    await this.key(mainKey, 'tap', holdSec, 1, mods);
-    for (let i = modKeys.length - 1; i >= 0; i -= 1) {
-      await this.key(modKeys[i], 'up', 0, 1, 0);
+    const held = [];
+    let failure;
+    try {
+      for (const mk of modKeys) {
+        const def = resolveCdpKey(mk);
+        if (def.mod) mods |= def.mod;
+        await this.key(mk, 'down', 0, 1, mods);
+        held.push(mk);
+      }
+      await this.key(mainKey, 'tap', holdSec, 1, mods);
+    } catch (e) {
+      failure = e;
+      throw e;
+    } finally {
+      const released = await Promise.allSettled(held.reverse().map(k => this.key(k, 'up', 0, 1, 0)));
+      const failed = released.find(r => r.status === 'rejected');
+      if (failed && !isStopError(failure)) throw failed.reason;
     }
     return { ok: true, mode: 'cdp' };
   }
@@ -357,6 +401,7 @@ function closeAll() {
 }
 
 module.exports = {
+  guarded,
   normalizeEndpoint,
   listTargets,
   findTarget,

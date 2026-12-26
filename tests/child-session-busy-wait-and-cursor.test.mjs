@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { createAutoTaskManager } = require('../src/backend/auto-tasks');
+const { createScheduler } = require('../src/backend/scheduler');
 const {
   sanitizeChildConfig,
   createChildSessionAgentServer,
@@ -211,6 +212,63 @@ test('stopping the task while it waits returns promptly without launching the st
     assert.notEqual(rec.status, 'success');
   } finally {
     mgr.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const busyError = () => Object.assign(new Error('子会话仍在收尾'), { code: 'RESOURCE_BUSY' });
+
+test('a run that is still cleaning up refuses the start; the default policy waits it out, skip does not', async () => {
+  const dir = makeTmpDir();
+  const runner = makeBusyRunner();
+  const start = runner.start.bind(runner);
+  let refusals = 1;
+  runner.start = async (...args) => {
+    if (refusals-- > 0) throw busyError();
+    return start(...args);
+  };
+  const mgr = createAutoTaskManager({
+    dataDir: dir, runner, childSessionManager: makeChildSessionStub(240), autoStartTick: false, childSessionBusyPollMs: 5,
+  });
+  try {
+    const rec = await mgr.runNow(childStepTask(mgr).id);
+    assert.equal(rec.status, 'success', rec.error);
+    assert.equal(runner.starts.length, 1);
+
+    refusals = 1;
+    const skipping = childStepTask(mgr, '跳过');
+    mgr.update(skipping.id, { conflict_policy: 'skip' });
+    assert.equal((await mgr.runNow(skipping.id, { source: 'schedule' })).status, 'skipped');
+    assert.equal(runner.starts.length, 1);
+  } finally {
+    mgr.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('one-shot schedules: "fail" keeps deferring and retrying, an explicit skip does neither', async () => {
+  const dir = makeTmpDir();
+  const runner = makeBusyRunner();
+  const sched = createScheduler({ dataDir: dir, runner, storage: null });
+  const add = (flowId, conflict_policy) => sched.schedule({ flowId, delaySec: 300, executionMode: 'child_session', conflict_policy });
+  try {
+    // The schedule node always sends its default "fail", so it must behave like an unset policy.
+    const kept = await add('flow_kept', 'fail');
+    const skipped = await add('flow_skipped', 'skip');
+    runner.start = async () => { throw busyError(); };
+    assert.equal((await sched.runNow(kept.id)).deferred, true);
+    assert.equal(sched.get(kept.id).status, 'pending');
+    assert.equal(sched.get(kept.id).attempts, undefined);
+    assert.equal((await sched.runNow(skipped.id)).skipped, true);
+
+    runner.start = async () => { throw new Error('连接失败'); };
+    await sched.runNow(kept.id);
+    assert.equal(sched.get(kept.id).attempts, 1);
+    const failed = await add('flow_failed', 'skip');
+    await sched.runNow(failed.id);
+    assert.equal(sched.get(failed.id).status, 'failed');
+  } finally {
+    sched.shutdown();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

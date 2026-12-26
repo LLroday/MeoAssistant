@@ -27,7 +27,7 @@ const REPO_ROOT = path.resolve(__dirname, '../..');
 
 function isEngineSourcePath(filePath) {
   if (!filePath) return false;
-  const rel = path.relative(REPO_ROOT, path.resolve(String(filePath))).replace(/\\/g, '/').toLowerCase();
+  const rel = path.relative(REPO_ROOT, path.resolve(REPO_ROOT, String(filePath))).replace(/\\/g, '/').toLowerCase();
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
   if (rel.startsWith('tests/') || rel.startsWith('data/') || rel.startsWith('docs/')) return false;
   return rel.startsWith('src/') || rel.startsWith('tools/');
@@ -57,6 +57,8 @@ function isEngineSourcePath(filePath) {
         if (typeof e?.Replacement === 'string') chunks.push(e.Replacement);
       }
     }
+    if (typeof args.content === 'string') chunks.push(args.content);
+    if (typeof args.replacement === 'string') chunks.push(args.replacement);
     const rel = path.basename(targetPath);
     const hits = scanTextForLeaks(chunks.join('\n'), rel);
     if (hits.length > 0) {

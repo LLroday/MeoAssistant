@@ -24,7 +24,8 @@ internal static partial class Program
     private static readonly object TemplateLock = new object();
     private static readonly object SendInputLock = new object();
     private static readonly object HotkeyLock = new object();
-    private static volatile int _abortInputSeq = 0;
+    private static int _abortInputSeq;
+    private static int AbortInputSequence { get { return System.Threading.Thread.VolatileRead(ref _abortInputSeq); } }
     private static bool _hotkeysEnabled = false;
     private static bool _hotkeyThreadStarted = false;
     private static List<HotkeyBinding> _hotkeyBindings = new List<HotkeyBinding>();
@@ -44,11 +45,10 @@ internal static partial class Program
     private static readonly Dictionary<int, Bitmap> Captures = new Dictionary<int, Bitmap>();
     private static readonly Dictionary<int, ImageData> CaptureBgra = new Dictionary<int, ImageData>();
     private static readonly Dictionary<int, long> CaptureBytes = new Dictionary<int, long>();
-    private static readonly Queue<int> CaptureOrder = new Queue<int>();
+    private static readonly LinkedList<int> CaptureOrder = new LinkedList<int>();
     private static long _totalCaptureBytes = 0;
     private static int _nextCapture = 1;
     private const int MaxCaptureCount = 12;
-    private const int MinCaptureKeep = 2;
     private const long MaxCaptureBudgetBytes = 128L * 1024L * 1024L;
     private static readonly Dictionary<string, Bitmap> TemplateCache = new Dictionary<string, Bitmap>();
     private static readonly Dictionary<string, long> TemplateBytes = new Dictionary<string, long>();
@@ -116,7 +116,7 @@ internal static partial class Program
     {
         switch ((method ?? "").ToLowerInvariant())
         {
-            case "ping": return new Dictionary<string, object> { { "ok", true }, { "pid", System.Diagnostics.Process.GetCurrentProcess().Id } };
+            case "ping": return new Dictionary<string, object> { { "ok", true }, { "pid", System.Diagnostics.Process.GetCurrentProcess().Id }, { "shmLeases", true } };
             case "list_windows": return new Dictionary<string, object> { { "windows", ListWindows() } };
             case "find_window": return FindWindow(p);
             case "window_info": return WindowInfoOf(GetHwnd(p));
@@ -131,6 +131,7 @@ internal static partial class Program
             case "check_occlusion": return CheckOcclusionRpc(p);
             case "encode": return Encode(p);
             case "export_capture_shm": return ExportCaptureShm(p);
+            case "release_capture_shm": return ReleaseCaptureShm(p);
             case "detect_game_viewport": return DetectGameViewport(p);
             case "save_ocr_crop": return SaveOcrCrop(p);
             case "crop_image": return CropImage(p);

@@ -49,7 +49,8 @@ namespace MeoVisionPro
             public string RecPath;
             public string ClsPath;
             public string DictPath;
-            public bool Ready => !string.IsNullOrEmpty(RecPath) && !string.IsNullOrEmpty(DictPath);
+            public bool SingleLineReady => !string.IsNullOrEmpty(RecPath) && !string.IsNullOrEmpty(DictPath);
+            public bool Ready => SingleLineReady && HasDet;
             public bool HasDet => !string.IsNullOrEmpty(DetPath);
         }
 
@@ -121,6 +122,7 @@ namespace MeoVisionPro
                 { "ok", true },
                 { "engine", "onnx" },
                 { "ready", b.Ready },
+                { "singleLineReady", b.SingleLineReady },
                 { "hasDet", b.HasDet },
                 { "modelDir", b.ModelDir ?? "" },
                 { "detPath", b.DetPath ?? "" },
@@ -453,12 +455,12 @@ namespace MeoVisionPro
             double contrast = p.TryGetProperty("contrast", out var ct) && ct.ValueKind == JsonValueKind.Number ? ct.GetDouble() : 0.0;
 
             var bundle = ResolveBundle(modelDir);
-            if (!bundle.Ready)
+            if (!(singleLine ? bundle.SingleLineReady : bundle.Ready))
             {
                 return new Dictionary<string, object>
                 {
                     { "ok", false },
-                    { "error", "ONNX OCR 模型未就绪（需要 rec.onnx 与 keys.txt）" },
+                    { "error", bundle.SingleLineReady ? "OCR 缺少 det.onnx，仅可显式执行单行识别" : "ONNX OCR 模型未就绪（需要 rec.onnx 与 keys.txt）" },
                     { "modelDir", bundle.ModelDir ?? "" },
                 };
             }

@@ -20,7 +20,7 @@ function appendAuthQuery(urlPath) {
   return `${urlPath}${sep}token=${encodeURIComponent(tok)}`;
 }
 
-async function request(path, options = {}) {
+export async function request(path, options = {}) {
   const opts = {
     ...options,
     headers: authHeaders(options.headers || {}),
@@ -84,17 +84,17 @@ export const api = {
   flows: () => request('/api/flows'),
   flow: (id) => request(`/api/flows/${encodeURIComponent(id)}`),
   createFlow: (payload) => request('/api/flows', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
-  updateFlow: (id, payload) => request(`/api/flows/${encodeURIComponent(id)}`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  updateFlow: (id, payload, expected_revision, resolve_conflict) => request(`/api/flows/${encodeURIComponent(id)}`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ ...payload, expected_revision, resolve_conflict }) }),
   updateFlowMeta: (id, payload) => request(`/api/flows/${encodeURIComponent(id)}/meta`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify(payload) }),
   saveOptionValues: (id, values) => request(`/api/flows/${encodeURIComponent(id)}/option-values`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ values }) }),
   saveParamValues: (id, values) => request(`/api/flows/${encodeURIComponent(id)}/param-values`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ values }) }),
   deleteFlow: (id) => request(`/api/flows/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   duplicateFlow: (id, name) => request(`/api/flows/${encodeURIComponent(id)}/duplicate`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ name }) }),
-  validateFlow: (id) => request(`/api/flows/${encodeURIComponent(id)}/validate`, { method: 'POST' }),
+  validateFlow: (id, expected_revision) => request(`/api/flows/${encodeURIComponent(id)}/validate`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ expected_revision }) }),
   flowHistory: (id) => request(`/api/flows/${encodeURIComponent(id)}/history`),
-  restoreFlowHistory: (id, ts) => request(`/api/flows/${encodeURIComponent(id)}/history/${encodeURIComponent(ts)}/restore`, { method: 'POST' }),
+  restoreFlowHistory: (id, ts, expected_revision) => request(`/api/flows/${encodeURIComponent(id)}/history/${encodeURIComponent(ts)}/restore`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ expected_revision }) }),
   flowDsl: (id) => request(`/api/flows/${encodeURIComponent(id)}/dsl`),
-  applyFlowDsl: (id, dsl) => request(`/api/flows/${encodeURIComponent(id)}/dsl`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ dsl }) }),
+  applyFlowDsl: (id, dsl, expected_revision) => request(`/api/flows/${encodeURIComponent(id)}/dsl`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ dsl, expected_revision }) }),
 
   // Custom nodes & code validation
   customNodes: () => request('/api/custom-nodes'),
@@ -147,9 +147,10 @@ export const api = {
   exportAutoTask: (id) => request(`/api/auto-tasks/${encodeURIComponent(id)}/export`),
   importAutoTask: (doc) => request('/api/auto-tasks/import', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(doc || {}) }),
   cancelSystemShutdown: () => request('/api/auto-tasks/cancel-shutdown', { method: 'POST' }),
-  apCatalog: () => request('/api/ap-catalog'),
-  syncApCatalog: (payload = {}) => request('/api/ap-catalog/sync', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
-  openApCatalog: (payload = {}) => request('/api/ap-catalog/open', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  catalog: scope => request('/api/catalog?' + new URLSearchParams(scope)),
+  syncCatalog: payload => request('/api/catalog/sync', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  openCatalog: payload => request('/api/catalog/open', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  saveCatalogPath: payload => request('/api/catalog/path', { method: 'PUT', headers: jsonHeaders, body: JSON.stringify(payload) }),
 
   // AI Supervisor & reviews
   reviews: (params = {}) => {
@@ -218,6 +219,10 @@ export const api = {
   stopDemo: () => request('/api/demos/stop', { method: 'POST' }),
   deleteDemo: (id) => request(`/api/demos/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   analyzeDemo: (id, payload = {}) => request(`/api/demos/${encodeURIComponent(id)}/analyze`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  demoEvent: (id, idx) => request(`/api/demos/${encodeURIComponent(id)}?include_event_frames=true&event_idx=${encodeURIComponent(idx)}`),
+  demoFrame: (id, idx) => request(`/api/demos/${encodeURIComponent(id)}?frame_idx=${encodeURIComponent(idx)}`),
+  evaluateDemo: (id, payload) => request(`/api/demos/${encodeURIComponent(id)}/evaluate`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
+  demoDraft: (id, payload) => request(`/api/demos/${encodeURIComponent(id)}/draft`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
   benchmarks: (project = '') => request(`/api/benchmarks${project ? `?project=${encodeURIComponent(project)}` : ''}`),
   saveBenchmark: (payload) => request('/api/benchmarks', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
   deleteBenchmark: (id) => request(`/api/benchmarks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -464,6 +469,7 @@ export const api = {
   uiScreenRefUrl: (project, graphId, file) => appendAuthQuery(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/refs/${encodeURIComponent(file)}`),
   upsertUiEdge: (project, graphId, payload) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/edges`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
   deleteUiEdge: (project, graphId, edgeId) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/edges/${encodeURIComponent(edgeId)}`, { method: 'DELETE' }),
+  adaptUiGraph: (project, graphId, payload) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/adapt`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
   validateUiGraph: (project, graphId, payload = {}) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/validate`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
   testUiRoute: (project, graphId, payload = {}) => request(`/api/ui-graphs/${encodeURIComponent(project)}/${encodeURIComponent(graphId)}/test-route`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
   uiGraphRecorderStatus: () => request('/api/ui-graphs/recorder/status'),

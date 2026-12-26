@@ -167,7 +167,7 @@ export default function AIChatDrawer({
     }
     setPushing(true);
     try {
-      if (flow) await ensureSaved?.();
+      if (flow && await ensureSaved?.() === false) return;
       const isCreate = taskMode === 'create' || !flow;
       const res = await api.createAgentHandoff({
         kind: isCreate ? 'create_flow' : 'edit_flow',

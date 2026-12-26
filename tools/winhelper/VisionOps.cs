@@ -23,18 +23,40 @@ internal static partial class Program
         public int W;
         public int H;
         public byte[] Bgra;
+        public long SourceVersion;
+    }
+
+    // Scan is synchronous on the helper's dispatch thread. Never attach this buffer to a cached frame.
+    private static byte[] _scanBgraScratch;
+    private static int _scanBufferGrows;
+    private static ImageData ToScanBgra(Bitmap bmp, Rectangle rect)
+    {
+        int length = checked(rect.Width * rect.Height * 4);
+        if (length <= 0 || length > MaxCaptureBudgetBytes) throw new Exception("scan: ROI exceeds capture budget");
+        if (_scanBgraScratch == null || _scanBgraScratch.Length < length)
+        {
+            _scanBgraScratch = new byte[length];
+            _scanBufferGrows++;
+        }
+        return CopyBgra(bmp, rect, _scanBgraScratch);
     }
 
     private static ImageData ToBgra(Bitmap bmp)
     {
         var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+        return CopyBgra(bmp, rect, new byte[checked(rect.Width * rect.Height * 4)]);
+    }
+
+    private static ImageData CopyBgra(Bitmap bmp, Rectangle rect, byte[] bytes)
+    {
         var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try
         {
-            var bytes = new byte[bmp.Width * bmp.Height * 4];
-            for (int y = 0; y < bmp.Height; y++)
-                Marshal.Copy(new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride), bytes, y * bmp.Width * 4, bmp.Width * 4);
-            return new ImageData { W = bmp.Width, H = bmp.Height, Bgra = bytes };
+            int stride = rect.Width * 4;
+            if (data.Stride == stride) Marshal.Copy(data.Scan0, bytes, 0, stride * rect.Height);
+            else for (int y = 0; y < rect.Height; y++)
+                Marshal.Copy(new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride), bytes, y * stride, stride);
+            return new ImageData { W = rect.Width, H = rect.Height, Bgra = bytes };
         }
         finally { bmp.UnlockBits(data); }
     }
@@ -388,10 +410,28 @@ internal static partial class Program
 
     /* ───────────────────────── Template matching ───────────────────────── */
 
+    // Replacing the oldest entry must not orphan it in the eviction queue.
+    private static void QueueNewest(Queue<string> order, string key)
+    {
+        int count = order.Count;
+        for (int i = 0; i < count; ++i)
+        {
+            string prior = order.Dequeue();
+            if (prior != key) order.Enqueue(prior);
+        }
+        order.Enqueue(key);
+    }
+
     private static void StoreTemplateCached(string cacheKey, Bitmap copy)
     {
         lock (TemplateLock)
         {
+            long bytes = (long)copy.Width * copy.Height * 4L + 2L * cacheKey.Length;
+            if (bytes > MaxTemplateBudgetBytes)
+            {
+                copy.Dispose();
+                throw new Exception("template exceeds byte budget");
+            }
             Bitmap existing;
             if (TemplateCache.TryGetValue(cacheKey, out existing))
             {
@@ -403,11 +443,7 @@ internal static partial class Program
                     TemplateBytes.Remove(cacheKey);
                 }
             }
-            else
-            {
-                TemplateOrder.Enqueue(cacheKey);
-            }
-            long bytes = Math.Max(0L, (long)copy.Width * copy.Height * 4L);
+            QueueNewest(TemplateOrder, cacheKey);
             TemplateCache[cacheKey] = copy;
             TemplateBytes[cacheKey] = bytes;
             _totalTemplateBytes += bytes;
@@ -415,11 +451,10 @@ internal static partial class Program
             while (TemplateOrder.Count > 0 && !TemplateCache.ContainsKey(TemplateOrder.Peek()))
                 TemplateOrder.Dequeue();
 
-            while (TemplateCache.Count > MaxTemplateCount || (TemplateCache.Count > 1 && _totalTemplateBytes > MaxTemplateBudgetBytes))
+            while (TemplateCache.Count > MaxTemplateCount || _totalTemplateBytes > MaxTemplateBudgetBytes)
             {
                 if (TemplateOrder.Count == 0) break;
                 string old = TemplateOrder.Dequeue();
-                if (old == cacheKey) continue;
                 Bitmap oldBmp;
                 if (TemplateCache.TryGetValue(old, out oldBmp))
                 {
@@ -663,30 +698,29 @@ internal static partial class Program
         finally { copy.Dispose(); }
     }
 
+    private static long _nextSourceVersion;
     private static void CacheSourceImage(string key, ImageData data)
     {
         if (string.IsNullOrEmpty(key) || data == null) return;
+        long bytes = (data.Bgra != null ? data.Bgra.LongLength : 0L) + 2L * key.Length;
+        if (bytes > MaxSourceImageBudgetBytes) throw new Exception("source image exceeds byte budget");
+        data.SourceVersion = ++_nextSourceVersion;
         long oldBytes;
         if (SourceImageBytes.TryGetValue(key, out oldBytes))
         {
             _totalSourceImageBytes = Math.Max(0L, _totalSourceImageBytes - oldBytes);
             SourceImageBytes.Remove(key);
         }
-        else
-        {
-            SourceImageOrder.Enqueue(key);
-        }
-        long bytes = data.Bgra != null ? data.Bgra.Length : 0L;
+        QueueNewest(SourceImageOrder, key);
         SourceImageCache[key] = data;
         SourceImageBytes[key] = bytes;
         _totalSourceImageBytes += bytes;
         while (SourceImageOrder.Count > 0 && !SourceImageCache.ContainsKey(SourceImageOrder.Peek()))
             SourceImageOrder.Dequeue();
-        while (SourceImageCache.Count > MaxSourceImageCount || (SourceImageCache.Count > 1 && _totalSourceImageBytes > MaxSourceImageBudgetBytes))
+        while (SourceImageCache.Count > MaxSourceImageCount || _totalSourceImageBytes > MaxSourceImageBudgetBytes)
         {
             if (SourceImageOrder.Count == 0) break;
             string old = SourceImageOrder.Dequeue();
-            if (old == key) continue;
             SourceImageCache.Remove(old);
             long b;
             if (SourceImageBytes.TryGetValue(old, out b))

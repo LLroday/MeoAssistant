@@ -3,6 +3,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { sendJson, sendError } = require('../http/util');
+const { isStopError } = require('../../engine/primitives');
+const { compareFlowOffline } = require('../offline-comparison');
+const { inspectUiControls } = require('../ui-automation');
 
 function toUserDataMediaUrl(rel) {
   const clean = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
@@ -172,7 +175,10 @@ function registerRunRoutes(router) {
               flow_name: String(r.flow_name || fm?.name || fid || ent.name),
               project: String(r.project || fm?.project || 'global'),
               flow_kind: String(r.flow_kind || fm?.kind || 'sub'),
-              status: String(r.status || 'success'),
+              status: String(r.status || 'unknown'),
+              dry_run: Boolean(r.dry_run),
+              acceptance_status: r.acceptance?.status || 'unchecked',
+              has_error_frame: arts.some(a => a.kind === 'error_frame'),
               started_at: Number(r.started_at || 0),
               finished_at: Number(r.finished_at || 0),
               duration_ms: Number(r.duration_ms || 0),
@@ -199,7 +205,8 @@ function registerRunRoutes(router) {
               flow_name: String(p.flow_name || fm?.name || fid || ent.name),
               project: String(fm?.project || 'global'),
               flow_kind: String(fm?.kind || 'sub'),
-              status: 'success',
+              status: 'unknown',
+              acceptance_status: 'unchecked',
               started_at: Number(p.updated_at || arts[0]?.ts || 0),
               finished_at: Number(p.updated_at || 0),
               duration_ms: 0,
@@ -233,6 +240,9 @@ function registerRunRoutes(router) {
         project: String(r.project || fm?.project || 'global'),
         flow_kind: String(r.flow_kind || fm?.kind || 'sub'),
         status: String(r.status || 'running'),
+        dry_run: Boolean(r.dry_run),
+        acceptance_status: r.acceptance?.status || 'unchecked',
+        has_error_frame: arts.some(a => a.kind === 'error_frame'),
         started_at: Number(r.started_at || 0),
         finished_at: Number(r.finished_at || 0),
         duration_ms: r.finished_at && r.started_at ? Math.max(0, r.finished_at - r.started_at) : (r.started_at ? Math.max(0, Date.now() - r.started_at) : 0),
@@ -250,7 +260,9 @@ function registerRunRoutes(router) {
     let list = [...byRunId.values()];
     if (filterProject && filterProject !== 'all') list = list.filter((r) => r.project === filterProject);
     if (filterFlowId) list = list.filter((r) => r.flow_id === filterFlowId);
-    if (filterStatus && filterStatus !== 'all') list = list.filter((r) => r.status === filterStatus);
+    if (filterStatus && filterStatus !== 'all') {
+      list = list.filter(r => filterStatus === 'error' ? ['error', 'failed'].includes(r.status) : r.status === filterStatus);
+    }
     list.sort((a, b) => (b.started_at || b.finished_at || 0) - (a.started_at || a.finished_at || 0));
 
     // Read user-customized report templates per flow
@@ -299,6 +311,12 @@ function registerRunRoutes(router) {
     sendJson(ctx.res, 200, { ok: true, flow_id: flowId, config: templates[flowId] });
   });
 
+  router.add('POST', /^\/api\/runs\/([^/]+)\/acceptance$/, async (ctx, match) => {
+    const result = ctx.services.runner.submitManualAcceptance(decodeURIComponent(match[1]), await ctx.body());
+    if (!result.ok) { sendError(ctx.res, result.code, result.error); return; }
+    sendJson(ctx.res, 200, result);
+  });
+
   router.add('GET', /^\/api\/runs\/([^/]+)\/report$/, async (ctx, match) => {
     const runId = decodeURIComponent(match[1]);
     const dataDir = ctx.services.dataDir;
@@ -323,10 +341,13 @@ function registerRunRoutes(router) {
       report = {
         run_id: live.run_id,
         flow_id: live.flow_id || '',
+        flow_revision: live.flow_revision,
         flow_name: live.flow_name || live.run_id,
         project: live.project || 'global',
         flow_kind: live.flow_kind || 'sub',
         status: live.status,
+        dry_run: Boolean(live.dry_run),
+        acceptance: live.acceptance,
         started_at: live.started_at,
         finished_at: live.finished_at,
         duration_ms: live.finished_at && live.started_at ? Math.max(0, live.finished_at - live.started_at) : (live.started_at ? Math.max(0, Date.now() - live.started_at) : 0),
@@ -352,7 +373,7 @@ function registerRunRoutes(router) {
             flow_name: String(p.flow_name || p.run_id || safeId),
             project: 'global',
             flow_kind: 'sub',
-            status: 'success',
+            status: 'unknown',
             started_at: Number(p.updated_at || 0),
             finished_at: Number(p.updated_at || 0),
             duration_ms: 0,
@@ -384,6 +405,7 @@ function registerRunRoutes(router) {
       return a;
     });
     report.artifacts = enrichedArtifacts;
+    report.acceptance ??= { status: 'unchecked', checks: [] };
     sendJson(ctx.res, 200, { ok: true, report });
   });
 
@@ -401,8 +423,11 @@ function registerRunRoutes(router) {
       report = {
         run_id: live.run_id,
         flow_id: live.flow_id,
+        flow_revision: live.flow_revision,
         flow_name: live.flow_name,
         status: live.status,
+        dry_run: Boolean(live.dry_run),
+        acceptance: live.acceptance,
         started_at: live.started_at,
         finished_at: live.finished_at,
         error: live.error,
@@ -415,6 +440,7 @@ function registerRunRoutes(router) {
     }
     if (!report) { sendError(ctx.res, 404, '运行报告不存在'); return; }
 
+    report.acceptance ??= { status: 'unchecked', checks: [] };
     if (format === 'markdown' || format === 'md') {
       const lines = [
         `# 运行报告：${report.flow_name || report.run_id}`,
@@ -424,6 +450,11 @@ function registerRunRoutes(router) {
         `- **开始时间**: ${report.started_at ? new Date(report.started_at).toISOString() : '-'}`,
         `- **错误**: ${report.error || '无'}`,
         `- **日志数**: ${(report.logs || []).length} · **成果数**: ${(report.artifacts || []).length}`,
+        '',
+        '## 目标验收 · ' + report.acceptance.status,
+        ...(report.flow_revision ? ['流程版本 ' + report.flow_revision] : []),
+        report.dry_run ? '试运行，不作为实跑证据' : report.acceptance.reason || '',
+        ...(report.acceptance.checks || []).map(c => '- [' + c.status + '] ' + c.label + ' · ' + (c.evidence || '待核实') + (c.reviewed_at ? ' · ' + c.reviewed_at : '')),
         '',
         '## 执行日志',
         ...(report.logs || []).map((l) => `- [${String(l.level || 'info').toUpperCase()}] ${l.message}`),
@@ -543,6 +574,24 @@ function registerRunRoutes(router) {
       return;
     }
     sendJson(ctx.res, 200, { run_id: runId, count: artifacts.length, artifacts });
+  });
+
+  router.add('POST', '/api/runs/ui-controls', async (ctx) => {
+    try {
+      sendJson(ctx.res, 200, await inspectUiControls(await ctx.body()));
+    } catch (e) {
+      if (isStopError(e)) throw e;
+      sendError(ctx.res, 400, e.message);
+    }
+  });
+
+  router.add('POST', '/api/runs/compare-offline', async (ctx) => {
+    try {
+      sendJson(ctx.res, 200, await compareFlowOffline(ctx.services, await ctx.body(24 * 1024 * 1024)));
+    } catch (e) {
+      if (isStopError(e)) throw e;
+      sendError(ctx.res, 400, e.code === 'ENOENT' ? '找不到对应的历史版本' : e.message);
+    }
   });
 
   router.add('POST', '/api/runs/replay', async (ctx) => {

@@ -1,5 +1,7 @@
 'use strict';
 
+const { coordinatesFor } = require('./target-coordinates');
+
 const { nowIso, newId, num } = require('./util');
 
 const START_TYPE = 'control.start';
@@ -33,13 +35,15 @@ function normalizeFlowSpec(raw) {
     priorities,
     target_cycle_sec: Number.isFinite(targetCycleSec) && targetCycleSec > 0 ? Math.round(targetCycleSec * 10) / 10 : 0,
     acceptance_criteria: normalizeStringList(s.acceptance_criteria, 30),
+    // Preserve malformed rules so validation can report them instead of erasing the contract.
+    ...(s.acceptance_rules !== undefined ? { acceptance_rules: s.acceptance_rules } : {}),
     strategy_notes: String(s.strategy_notes || '').trim(),
   };
 }
 
 function hasFlowSpec(spec) {
   const s = normalizeFlowSpec(spec);
-  return Boolean(s.user_goal || s.non_negotiables.length > 0 || s.acceptance_criteria.length > 0);
+  return Boolean(s.user_goal || s.non_negotiables.length > 0 || s.acceptance_criteria.length > 0 || s.acceptance_rules?.length);
 }
 
 function cleanFolder(folder) {
@@ -77,11 +81,9 @@ function newFlow(nameOrOpts = '未命名任务流', description = '', windowTitl
       ? opts.bundle_files.map((p) => String(p || '').replace(/\\/g, '/').trim()).filter(Boolean)
       : [],
     target: {
-      window_title: String(opts.window_title || ''),
+      window_title: String(opts.window_title ?? opts.target?.window_title ?? ''),
       hwnd: 0,
-      ...(Number(opts.reference_width) > 0 && Number(opts.reference_height) > 0
-        ? { reference_width: Math.round(Number(opts.reference_width)), reference_height: Math.round(Number(opts.reference_height)) }
-        : {}),
+      ...coordinatesFor(opts),
     },
     options: Array.isArray(opts.options) ? opts.options : [],
     option_values: (opts.option_values && typeof opts.option_values === 'object' && !Array.isArray(opts.option_values))
@@ -141,10 +143,8 @@ function normalizeFlow(flow) {
   if (!f.supervisor || typeof f.supervisor !== 'object' || Array.isArray(f.supervisor)) f.supervisor = {};
   if (!Array.isArray(f.watchers)) f.watchers = [];
   if (!f.target || typeof f.target !== 'object') f.target = { window_title: '', hwnd: 0 };
-  if (Number(f.target.reference_width) > 0 && Number(f.target.reference_height) > 0) {
-    f.target.reference_width = Math.round(Number(f.target.reference_width));
-    f.target.reference_height = Math.round(Number(f.target.reference_height));
-  } else {
+  // Preserve a malformed pair for validate_flow instead of silently discarding it.
+  if (f.target.reference_width === 0 && f.target.reference_height === 0) {
     delete f.target.reference_width;
     delete f.target.reference_height;
   }
@@ -153,7 +153,7 @@ function normalizeFlow(flow) {
   if (!Array.isArray(f.edges)) f.edges = [];
   if (!f.viewport || typeof f.viewport !== 'object') f.viewport = { x: 0, y: 0, zoom: 0.9 };
   if (!f.settings || typeof f.settings !== 'object') f.settings = { step_delay_ms: 0 };
-  if (!['local', 'child_session'].includes(f.settings.execution_mode)) {
+  if (!f.settings.execution_mode) {
     f.settings.execution_mode = 'local';
   }
   if (!f.supports_child_session && f.settings.execution_mode === 'child_session') {
@@ -210,7 +210,7 @@ function flowSummary(flow, fallbackId = '') {
     tags: Array.isArray(flow.tags) ? flow.tags : [],
     options_count: Array.isArray(flow.options) ? flow.options.length : 0,
     params_count: Array.isArray(flow.params) ? flow.params.length : 0,
-    has_catalog_strategy: Array.isArray(flow.options) && flow.options.some((o) => o && o.type === 'strategy_list' && Boolean(o.buildingType)),
+    has_catalog_strategy: Boolean(require('./catalog-extension').extension?.bindings(flow).length),
     supports_child_session: flow.supports_child_session !== false,
     readonly: Boolean(flow.readonly),
     author_version: flow.author_version || '',

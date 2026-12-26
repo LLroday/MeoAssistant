@@ -5,6 +5,20 @@ const { exportBundle, importBundle } = require('../bundles');
 const { runBundleEnvCheck } = require('../bundle-env-check');
 
 function registerBundleRoutes(router) {
+  const change = require('../bundle-changes');
+  router.add('POST', '/api/bundles/preview', async ctx => {
+    const body = await ctx.body(140 * 1024 * 1024);
+    sendJson(ctx.res, 200, await change.previewBundle(ctx.services, body.bundle));
+  });
+  router.add('GET', '/api/bundles/last', async ctx => {
+    sendJson(ctx.res, 200, { ok: true, version: change.lastBundle(ctx.services) });
+  });
+  router.add('POST', '/api/bundles/apply', async ctx => {
+    sendJson(ctx.res, 200, await change.applyBundle(ctx.services, (await ctx.body()).preview_id));
+  });
+  router.add('POST', '/api/bundles/undo', async ctx => {
+    sendJson(ctx.res, 200, await change.undoBundle(ctx.services, (await ctx.body()).rollback_id));
+  });
   router.add('POST', '/api/bundles/export', async (ctx) => {
     const body = await ctx.body();
     const {

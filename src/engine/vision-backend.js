@@ -4,6 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const winhelper = require('./winhelper');
+const { frameConsumer, discardPendingFrames } = require('./frame-lease');
+const { isStopError } = require('./primitives');
 
 let proChild = null;
 let proBuffer = '';
@@ -23,11 +25,22 @@ let proIdleTimeoutMs = (() => {
   return 180_000; // Default 3 min idle auto-release (0 = disabled)
 })();
 const proPending = new Map();
-const proSourceKeys = new Set();
-const proTemplateKeys = new Set();
-const builtinSourceKeys = new Set();
-const deferredBuiltinImages = new Map(); // key -> original register params for lazy Tier 0 fallback
-let lastHelperRestart = winhelper.restartCount();
+const PASSIVE_PRO = new Set(['ping', 'memory_stats', 'trim_memory', 'ocr_onnx_status']);
+const { ImageCache, templateKeys, invokeImageOperation } = require('./image-cache');
+const proTemplateKeys = templateKeys();
+const deferredImages = new ImageCache();
+
+function callWithSource(method, payload, timeout, customPath, image = null) {
+  const backend = customPath == null ? 'builtin' : 'pro';
+  const source = payload?.sourceKey && !payload.sourceImage && !payload.sourcePath
+    ? deferredImages.get(payload.sourceKey) : null;
+  return invokeImageOperation({
+    method, payload, source, backend, image, templateKeys: proTemplateKeys,
+    invoke: (name, args) => backend === 'pro'
+      ? callPro(name, args, name === 'register_image' ? 30000 : timeout, customPath)
+      : winhelper.call(name, args, name === 'register_image' ? 30000 : timeout),
+  });
+}
 
 function clearProIdleTimer() {
   if (proIdleTimer) {
@@ -47,13 +60,12 @@ function scheduleProIdleRelease() {
       scheduleProIdleRelease();
       return;
     }
-    const elapsed = Date.now() - lastProActivityAt;
-    if (elapsed + 50 < proIdleTimeoutMs) {
+    if (Date.now() - lastProActivityAt < proIdleTimeoutMs) {
       scheduleProIdleRelease();
       return;
     }
     shutdownPro({ preserveStatusCache: true, reason: 'idle_release' });
-  }, proIdleTimeoutMs);
+  }, Math.max(20, proIdleTimeoutMs - (Date.now() - lastProActivityAt)));
   proIdleTimer.unref?.();
 }
 
@@ -71,24 +83,6 @@ function setIdleTimeoutMs(ms) {
   proIdleTimeoutMs = (Number.isFinite(n) && n >= 0) ? Math.round(n) : 180_000;
   if (isProRunning()) scheduleProIdleRelease();
   return proIdleTimeoutMs;
-}
-
-function syncBuiltinCache() {
-  const cur = winhelper.restartCount();
-  if (cur !== lastHelperRestart) {
-    builtinSourceKeys.clear();
-    lastHelperRestart = cur;
-  }
-}
-
-async function ensureBuiltinRegistered(sourceKey) {
-  if (!sourceKey) return;
-  syncBuiltinCache();
-  if (builtinSourceKeys.has(sourceKey)) return;
-  const spec = deferredBuiltinImages.get(sourceKey);
-  if (!spec) return;
-  await winhelper.call('register_image', spec, 30000);
-  builtinSourceKeys.add(sourceKey);
 }
 
 function resolveProExePath(customPath = '') {
@@ -129,15 +123,18 @@ function isProAvailable(customPath = '') {
 }
 
 function ensureProChild(customPath = '') {
-  if (proChild && !proChild.killed) return proChild;
   const exe = resolveProExePath(customPath);
+  if (isProRunning()) {
+    if (proChild.spawnfile === exe) return proChild;
+    if (proPending.size) throw new Error('视觉内核有正在执行的请求，暂时不能切换路径');
+    shutdownPro();
+  }
   if (!exe) {
     throw new Error('未安装视觉加速内核 (native/visionpro/meo-vision-pro.exe)，请运行 npm run build:visionpro 或安装官方 Pro 视觉扩展包');
   }
   proRestarts += 1;
   proIdleReleased = false;
   lastProActivityAt = Date.now();
-  proSourceKeys.clear();
   proTemplateKeys.clear();
   proChild = spawn(exe, [], {
     cwd: path.dirname(exe),
@@ -148,6 +145,7 @@ function ensureProChild(customPath = '') {
   proChild.stdin.on('error', () => {});
   proChild.stdout.setEncoding('utf8');
   proChild.stdout.on('data', (chunk) => {
+    if (proChild !== proc) return;
     proBuffer += chunk;
     let idx;
     while ((idx = proBuffer.indexOf('\n')) >= 0) {
@@ -160,7 +158,7 @@ function ensureProChild(customPath = '') {
       if (!item) continue;
       proPending.delete(msg.id);
       clearTimeout(item.timer);
-      lastProActivityAt = Date.now();
+      if (!item.passive) lastProActivityAt = Date.now();
       if (proPending.size === 0) scheduleProIdleRelease();
       if (msg.ok) item.resolve(msg.result);
       else item.reject(new Error(msg.error || 'VisionPro 执行失败'));
@@ -174,7 +172,7 @@ function ensureProChild(customPath = '') {
   const proc = proChild;
   proc.on('error', (err) => {
     if (proChild === proc) {
-      for (const item of proPending.values()) { clearTimeout(item.timer); item.reject(err); }
+      for (const item of proPending.values()) { clearTimeout(item.timer); discardPendingFrames(item.params); item.reject(err); }
       proPending.clear();
       proChild = null;
     }
@@ -183,7 +181,7 @@ function ensureProChild(customPath = '') {
     if (proChild === proc) {
       clearProIdleTimer();
       const err = new Error('VisionPro 进程已退出');
-      for (const item of proPending.values()) { clearTimeout(item.timer); item.reject(err); }
+      for (const item of proPending.values()) { clearTimeout(item.timer); discardPendingFrames(item.params); item.reject(err); }
       proPending.clear();
       proChild = null;
     }
@@ -196,17 +194,21 @@ function callPro(method, params = {}, timeout = 60000, customPath = '') {
   return new Promise((resolve, reject) => {
     let proc;
     try { proc = ensureProChild(customPath); } catch (e) { reject(e); return; }
-    lastProActivityAt = Date.now();
-    clearProIdleTimer();
+    const passive = PASSIVE_PRO.has(method);
+    if (!passive) {
+      lastProActivityAt = Date.now();
+      clearProIdleTimer();
+    }
     const id = ++proSeq;
     const timer = setTimeout(() => {
       if (proPending.has(id)) {
+        discardPendingFrames(params);
         proPending.delete(id);
         if (proPending.size === 0) scheduleProIdleRelease();
         reject(new Error(`VisionPro 响应超时：${method}`));
       }
     }, timeout);
-    proPending.set(id, { resolve, reject, timer });
+    proPending.set(id, { resolve, reject, timer, passive, params });
     try {
       proc.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
     } catch (e) {
@@ -224,6 +226,12 @@ function shutdownPro(opts = {}) {
   clearProIdleTimer();
   const ref = proChild;
   proChild = null;
+  for (const item of proPending.values()) {
+    clearTimeout(item.timer);
+    discardPendingFrames(item.params);
+    item.reject(new Error('VisionPro 已关闭'));
+  }
+  proPending.clear();
   if (!preserveStatusCache) {
     proInfoCache = null;
     proInfoCacheExe = '';
@@ -234,7 +242,6 @@ function shutdownPro(opts = {}) {
     proIdleReleased = true;
     proIdleReleaseCount += 1;
   }
-  proSourceKeys.clear();
   proTemplateKeys.clear();
   if (ref && !ref.killed) {
     try {
@@ -258,7 +265,6 @@ async function trimProMemory(opts = {}, { customPath = '' } = {}) {
       trimWorkingSet: opts?.trimWorkingSet !== false,
     }, 10000, customPath);
     if (clearCaches) {
-      proSourceKeys.clear();
       proTemplateKeys.clear();
     }
     return res;
@@ -284,7 +290,10 @@ async function getStatus({ mode = 'auto', customPath = '' } = {}) {
   try {
     const p = await winhelper.call('ping', {}, 3000);
     tier0.ok = Boolean(p?.ok);
-  } catch {
+    tier0.shmLeases = Boolean(p?.shmLeases);
+  } catch (e) {
+    if (isStopError(e)) throw e;
+    tier0.error = e.message;
     tier0.ok = false;
   }
 
@@ -342,17 +351,15 @@ async function exportCaptureRegionBase64(captureId, region = '') {
   return enc;
 }
 
-async function exportCaptureToProFrame(captureId, region = '', slot = 'frame') {
-  try {
-    const shm = await winhelper.call('export_capture_shm', {
-      captureId: Number(captureId) || 0,
-      region: String(region || ''),
-      slot,
-    }, 10000);
-    if (shm && shm.ok && shm.shmName) {
-      return { kind: 'shm', shmName: shm.shmName, width: shm.width, height: shm.height };
+async function exportCaptureToProFrame(captureId, region = '', slot = 'frame', borrow = null) {
+  if (borrow) {
+    try {
+      return { ...await borrow(captureId, region, slot), kind: 'shm' };
+    } catch (e) {
+      if (isStopError(e)) throw e;
+      // Older helpers and exhausted pools use an immutable PNG instead of an unowned mapping.
     }
-  } catch { /* fallback to PNG base64 if older winhelper */ }
+  }
   const enc = await exportCaptureRegionBase64(captureId, region);
   return { kind: 'b64', base64: enc.png, width: enc.width, height: enc.height };
 }
@@ -365,30 +372,27 @@ function parseRegionOrigin(regionStr) {
 
 async function registerImage(params, { mode = 'auto', customPath = '' } = {}) {
   const key = String(params?.key || params?.sourceKey || '').trim();
-  if (key) deferredBuiltinImages.set(key, { ...(params || {}) });
-
-  // Lazy Tier 0 optimization: when Tier 1 Pro is available & active, register ONLY on Pro immediately
-  // and defer Tier 0 BGRA decoding until a fallback or explicit 'builtin' call actually needs it.
+  const remember = backend => {
+    if (key && (params?.image || params?.path)) deferredImages.add(key, params, backend);
+  };
   if (mode !== 'builtin' && isProAvailable(customPath)) {
     try {
-      const res1 = await callPro('register_image', params, 30000, customPath);
-      if (key) proSourceKeys.add(key);
-      return { ...res1, proCached: Boolean(res1?.ok), builtinLazy: true, backend: 'pro' };
-    } catch {
-      // Fall through to Tier 0 if Pro failed
+      const res = await callPro('register_image', params, 30000, customPath);
+      if (res?.ok) remember('pro');
+      return { ...res, proCached: Boolean(res?.ok), builtinLazy: true, backend: 'pro' };
+    } catch (e) {
+      if (mode === 'pro' || isStopError(e)) throw e;
     }
   }
-  syncBuiltinCache();
-  const res0 = await winhelper.call('register_image', params, 30000);
-  if (key && res0?.ok) builtinSourceKeys.add(key);
-  return { ...res0, proCached: false, backend: 'builtin' };
+  const res = await winhelper.call('register_image', params, 30000);
+  if (res?.ok) remember('builtin');
+  return { ...res, proCached: false, backend: 'builtin' };
 }
 
-async function matchTemplate(params, { mode = 'auto', customPath = '' } = {}) {
+async function matchTemplate(borrow, params, { mode = 'auto', customPath = '' } = {}) {
   const usePro = shouldUseProForMatch(params, mode, customPath);
   if (!usePro) {
-    if (params?.sourceKey) await ensureBuiltinRegistered(params.sourceKey);
-    return winhelper.call('match_template', params, 60000);
+    return callWithSource('match_template', params, 60000);
   }
   try {
     const payload = { ...(params || {}) };
@@ -397,12 +401,12 @@ async function matchTemplate(params, { mode = 'auto', customPath = '' } = {}) {
     // If source is a live winhelper capture (not an offline sourceKey), transfer via Shared Memory (zero PNG/base64!)
     if (!payload.sourceKey && !payload.sourceImage && !payload.sourcePath && payload.captureId) {
       const reg = parseRegionOrigin(payload.region);
-      const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'src');
+      const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'src', borrow);
       if (frame.kind === 'shm') payload.sourceShm = frame.shmName;
       else payload.sourceImage = frame.base64;
       if (payload.region) {
-        regionOffsetX = reg.x;
-        regionOffsetY = reg.y;
+        regionOffsetX = frame.offsetX ?? reg.x;
+        regionOffsetY = frame.offsetY ?? reg.y;
         payload.region = '';
       }
       delete payload.captureId;
@@ -410,7 +414,7 @@ async function matchTemplate(params, { mode = 'auto', customPath = '' } = {}) {
 
     // If template comes from a live capture ROI, transfer via Shared Memory (<0.2ms!)
     if (payload.templateCaptureId > 0) {
-      const frame = await exportCaptureToProFrame(payload.templateCaptureId, payload.templateRegion || '', 'tpl');
+      const frame = await exportCaptureToProFrame(payload.templateCaptureId, payload.templateRegion || '', 'tpl', borrow);
       if (frame.kind === 'shm') payload.templateShm = frame.shmName;
       else payload.image = frame.base64;
       delete payload.templateCaptureId;
@@ -422,24 +426,7 @@ async function matchTemplate(params, { mode = 'auto', customPath = '' } = {}) {
       delete payload.image;
     }
 
-    let res;
-    try {
-      res = await callPro('match_template', payload, 60000, customPath);
-    } catch (e) {
-      const msg = String(e?.message || '');
-      if (msg.includes('source_not_cached') && payload.sourceKey && deferredBuiltinImages.has(payload.sourceKey)) {
-        await callPro('register_image', deferredBuiltinImages.get(payload.sourceKey), 30000, customPath);
-        proSourceKeys.add(payload.sourceKey);
-        res = await callPro('match_template', payload, 60000, customPath);
-      } else if (msg.includes('template_not_cached') && params?.image) {
-        proTemplateKeys.delete(payload.templateKey);
-        payload.image = params.image;
-        res = await callPro('match_template', payload, 60000, customPath);
-      } else {
-        throw e;
-      }
-    }
-
+    const res = await callWithSource('match_template', payload, 60000, customPath, params?.image);
     if (payload.templateKey && params?.image) proTemplateKeys.add(payload.templateKey);
     if (regionOffsetX || regionOffsetY) {
       if (res && res.found) {
@@ -459,45 +446,32 @@ async function matchTemplate(params, { mode = 'auto', customPath = '' } = {}) {
     }
     return res;
   } catch (e) {
-    if (mode === 'pro') throw e;
+    if (isStopError(e) || mode === 'pro') throw e;
     // Seamless lazy fallback to Tier 0 builtin winhelper in 'auto' mode
-    if (params?.sourceKey) await ensureBuiltinRegistered(params.sourceKey);
-    return winhelper.call('match_template', params, 60000);
+    return callWithSource('match_template', params, 60000);
   }
 }
 
-async function hsvBlobAnalyze(params, { mode = 'auto', customPath = '' } = {}) {
+async function hsvBlobAnalyze(borrow, params, { mode = 'auto', customPath = '' } = {}) {
   const preferPro = mode === 'pro' && isProAvailable(customPath);
   if (!preferPro) {
-    if (params?.sourceKey) await ensureBuiltinRegistered(params.sourceKey);
-    return winhelper.call('hsv_blob_analyze', params || {}, 30000);
+    return callWithSource('hsv_blob_analyze', params || {}, 30000);
   }
   try {
     const payload = { ...(params || {}) };
     let ox = 0, oy = 0;
     if (!payload.sourceKey && !payload.sourceImage && !payload.sourcePath && payload.captureId) {
       const reg = parseRegionOrigin(payload.region);
-      const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'src');
+      const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'src', borrow);
       if (frame.kind === 'shm') payload.sourceShm = frame.shmName;
       else payload.sourceImage = frame.base64;
       if (payload.region) {
-        ox = reg.x; oy = reg.y;
+        ox = frame.offsetX ?? reg.x; oy = frame.offsetY ?? reg.y;
         payload.region = '';
       }
       delete payload.captureId;
     }
-    let res;
-    try {
-      res = await callPro('hsv_blob_analyze', payload, 30000, customPath);
-    } catch (e) {
-      if (String(e?.message || '').includes('source_not_cached') && payload.sourceKey && deferredBuiltinImages.has(payload.sourceKey)) {
-        await callPro('register_image', deferredBuiltinImages.get(payload.sourceKey), 30000, customPath);
-        proSourceKeys.add(payload.sourceKey);
-        res = await callPro('hsv_blob_analyze', payload, 30000, customPath);
-      } else {
-        throw e;
-      }
-    }
+    const res = await callWithSource('hsv_blob_analyze', payload, 30000, customPath);
     if (res && (ox || oy)) {
       if (res.found) {
         res.x = Math.round((Number(res.x || 0) + ox) * 100) / 100;
@@ -513,45 +487,33 @@ async function hsvBlobAnalyze(params, { mode = 'auto', customPath = '' } = {}) {
     }
     return res;
   } catch (e) {
-    if (mode === 'pro') throw e;
-    if (params?.sourceKey) await ensureBuiltinRegistered(params.sourceKey);
-    return winhelper.call('hsv_blob_analyze', params || {}, 30000);
+    if (isStopError(e) || mode === 'pro') throw e;
+    return callWithSource('hsv_blob_analyze', params || {}, 30000);
   }
 }
 
-async function featureMatch(params, { customPath = '' } = {}) {
+async function featureMatch(borrow, params, { customPath = '' } = {}) {
   const payload = { ...(params || {}) };
   let ox = 0, oy = 0;
   if (!payload.sourceKey && !payload.sourceImage && !payload.sourcePath && payload.captureId) {
     const reg = parseRegionOrigin(payload.region);
-    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'src');
+    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'src', borrow);
     if (frame.kind === 'shm') payload.sourceShm = frame.shmName;
     else payload.sourceImage = frame.base64;
     if (payload.region) {
-      ox = reg.x; oy = reg.y;
+      ox = frame.offsetX ?? reg.x; oy = frame.offsetY ?? reg.y;
       payload.region = '';
     }
     delete payload.captureId;
   }
   if (payload.templateCaptureId > 0) {
-    const frame = await exportCaptureToProFrame(payload.templateCaptureId, payload.templateRegion || '', 'tpl');
+    const frame = await exportCaptureToProFrame(payload.templateCaptureId, payload.templateRegion || '', 'tpl', borrow);
     if (frame.kind === 'shm') payload.templateShm = frame.shmName;
     else payload.image = frame.base64;
     delete payload.templateCaptureId;
     delete payload.templateRegion;
   }
-  let res;
-  try {
-    res = await callPro('feature_match', payload, 60000, customPath);
-  } catch (e) {
-    if (String(e?.message || '').includes('source_not_cached') && payload.sourceKey && deferredBuiltinImages.has(payload.sourceKey)) {
-      await callPro('register_image', deferredBuiltinImages.get(payload.sourceKey), 30000, customPath);
-      proSourceKeys.add(payload.sourceKey);
-      res = await callPro('feature_match', payload, 60000, customPath);
-    } else {
-      throw e;
-    }
-  }
+  const res = await callWithSource('feature_match', payload, 60000, customPath);
   if (res && res.found && (ox || oy)) {
     res.centerX = Math.round((Number(res.centerX || 0) + ox) * 100) / 100;
     res.centerY = Math.round((Number(res.centerY || 0) + oy) * 100) / 100;
@@ -562,32 +524,21 @@ async function featureMatch(params, { customPath = '' } = {}) {
   return res;
 }
 
-async function detectOnnx(params, { customPath = '' } = {}) {
+async function detectOnnx(borrow, params, { customPath = '' } = {}) {
   const payload = { ...(params || {}) };
   let ox = 0, oy = 0;
   if (!payload.sourceKey && !payload.sourceImage && !payload.sourcePath && payload.captureId) {
     const reg = parseRegionOrigin(payload.region);
-    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'src');
+    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'src', borrow);
     if (frame.kind === 'shm') payload.sourceShm = frame.shmName;
     else payload.sourceImage = frame.base64;
     if (payload.region) {
-      ox = reg.x; oy = reg.y;
+      ox = frame.offsetX ?? reg.x; oy = frame.offsetY ?? reg.y;
       payload.region = '';
     }
     delete payload.captureId;
   }
-  let res;
-  try {
-    res = await callPro('detect_onnx', payload, 60000, customPath);
-  } catch (e) {
-    if (String(e?.message || '').includes('source_not_cached') && payload.sourceKey && deferredBuiltinImages.has(payload.sourceKey)) {
-      await callPro('register_image', deferredBuiltinImages.get(payload.sourceKey), 30000, customPath);
-      proSourceKeys.add(payload.sourceKey);
-      res = await callPro('detect_onnx', payload, 60000, customPath);
-    } else {
-      throw e;
-    }
-  }
+  const res = await callWithSource('detect_onnx', payload, 60000, customPath);
   if (res && Array.isArray(res.boxes) && (ox || oy)) {
     for (const b of res.boxes) {
       b.x = Math.round((Number(b.x || 0) + ox) * 10) / 10;
@@ -603,7 +554,7 @@ async function buildPyramid(params, { customPath = '' } = {}) {
   return callPro('build_pyramid', params || {}, 180000, customPath);
 }
 
-async function forwardProbe(params, { customPath = '' } = {}) {
+async function forwardProbe(borrow, params, { customPath = '' } = {}) {
   if (!isProAvailable(customPath)) {
     return {
       ok: false,
@@ -621,13 +572,13 @@ async function forwardProbe(params, { customPath = '' } = {}) {
   }
   const payload = { ...(params || {}) };
   if (!payload.sourceKey && !payload.sourceImage && !payload.sourcePath && !payload.sourceShm && payload.captureId) {
-    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'fwd');
+    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'fwd', borrow);
     if (frame.kind === 'shm') payload.sourceShm = frame.shmName;
     else payload.sourceImage = frame.base64;
     if (payload.region) payload.region = '';
     delete payload.captureId;
   }
-  return callPro('forward_probe', payload, 15000, customPath);
+  return callWithSource('forward_probe', payload, 15000, customPath);
 }
 
 async function forwardProbeReset(slot = '', { customPath = '' } = {}) {
@@ -635,46 +586,43 @@ async function forwardProbeReset(slot = '', { customPath = '' } = {}) {
   return callPro('forward_probe_reset', { slot: String(slot || '') }, 5000, customPath);
 }
 
-async function estimateGroundHeight(params, { customPath = '' } = {}) {
+async function estimateGroundHeight(borrow, params, { customPath = '' } = {}) {
   if (!isProAvailable(customPath)) {
     return { ok: false, available: false, valid: false, reason: 'visionpro_unavailable', backend: 'none' };
   }
   const payload = { ...(params || {}) };
   if (!payload.sourceKey && !payload.sourceImage && !payload.sourcePath && !payload.sourceShm && payload.captureId) {
-    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'gh');
+    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'gh', borrow);
     if (frame.kind === 'shm') payload.sourceShm = frame.shmName;
     else payload.sourceImage = frame.base64;
     if (payload.region) payload.region = '';
     delete payload.captureId;
   }
-  return callPro('estimate_ground_height', payload, 15000, customPath);
+  return callWithSource('estimate_ground_height', payload, 15000, customPath);
 }
 
-async function verticalMotionProbe(params, { customPath = '' } = {}) {
+async function verticalMotionProbe(borrow, params, { customPath = '' } = {}) {
   if (!isProAvailable(customPath)) {
     return { ok: false, available: false, valid: false, isStill: false, direction: 'unknown', backend: 'none' };
   }
   const payload = { ...(params || {}) };
   if (!payload.sourceKey && !payload.sourceImage && !payload.sourcePath && !payload.sourceShm && payload.captureId) {
-    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'vm');
+    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'vm', borrow);
     if (frame.kind === 'shm') payload.sourceShm = frame.shmName;
     else payload.sourceImage = frame.base64;
     if (payload.region) payload.region = '';
     delete payload.captureId;
   }
-  return callPro('vertical_motion_probe', payload, 15000, customPath);
+  return callWithSource('vertical_motion_probe', payload, 15000, customPath);
 }
 
-function isCachedOcrFilesValid(cachedStatus) {
-  if (!cachedStatus || !cachedStatus.ready) return false;
-  try {
-    if (cachedStatus.recPath && !fs.existsSync(cachedStatus.recPath)) return false;
-    if (cachedStatus.dictPath && !fs.existsSync(cachedStatus.dictPath)) return false;
-    if (cachedStatus.hasDet && cachedStatus.detPath && !fs.existsSync(cachedStatus.detPath)) return false;
-    return true;
-  } catch {
-    return false;
-  }
+function modelStamp(status, modelDir) {
+  return [status?.modelDir || modelDir, status?.recPath, status?.detPath, status?.dictPath, status?.clsPath]
+    .map(p => {
+      if (!p) return '-';
+      const stat = fs.statSync(p, { throwIfNoEntry: false });
+      return stat ? stat.mtimeMs + '/' + stat.size : 'missing';
+    }).join('|');
 }
 
 async function ocrOnnxStatus(modelDir = '', { customPath = '', force = false } = {}) {
@@ -685,14 +633,13 @@ async function ocrOnnxStatus(modelDir = '', { customPath = '', force = false } =
   const exeMtime = getExeMtime(exe);
   const cacheKey = `${String(modelDir || '')}|${exe}`;
   const cached = proOcrStatusCache.get(cacheKey);
-  // When VisionPro has been idle-released, serve verified ready status without waking the process
-  // as long as the binary & model files remain intact on disk (unless force=true).
-  if (!force && !isProRunning() && cached && cached.mtime === exeMtime && isCachedOcrFilesValid(cached.status)) {
-    return { available: true, ...cached.status, idle_released: true };
-  }
   try {
+    if (!force && cached && cached.mtime === exeMtime && cached.stamp === modelStamp(cached.status, modelDir)) {
+      return { available: true, ...cached.status, idle_released: !isProRunning() && proIdleReleased };
+    }
     const res = await callPro('ocr_onnx_status', { modelDir: String(modelDir || '') }, 10000, customPath);
-    proOcrStatusCache.set(cacheKey, { status: res, exe, mtime: exeMtime });
+    if (proOcrStatusCache.size >= 32) proOcrStatusCache.delete(proOcrStatusCache.keys().next().value);
+    proOcrStatusCache.set(cacheKey, { status: res, mtime: exeMtime, stamp: modelStamp(res, modelDir) });
     return { available: true, ...res, idle_released: false };
   } catch (e) {
     return { ok: false, ready: false, available: true, engine: 'onnx-ocr', error: e.message || String(e) };
@@ -717,15 +664,15 @@ module.exports = {
   releaseIdleNow,
   getStatus,
   registerImage,
-  matchTemplate,
-  hsvBlobAnalyze,
-  featureMatch,
-  detectOnnx,
+  matchTemplate: frameConsumer(matchTemplate),
+  hsvBlobAnalyze: frameConsumer(hsvBlobAnalyze),
+  featureMatch: frameConsumer(featureMatch),
+  detectOnnx: frameConsumer(detectOnnx),
   buildPyramid,
-  forwardProbe,
+  forwardProbe: frameConsumer(forwardProbe),
   forwardProbeReset,
-  estimateGroundHeight,
-  verticalMotionProbe,
+  estimateGroundHeight: frameConsumer(estimateGroundHeight),
+  verticalMotionProbe: frameConsumer(verticalMotionProbe),
   ocrOnnxStatus,
   ocrOnnx,
   exportCaptureToProFrame,

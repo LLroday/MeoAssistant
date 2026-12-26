@@ -1,12 +1,14 @@
 'use strict';
 
-const { NodeError, Result, ok } = require('../primitives');
+const { NodeError, isStopError, Result, ok } = require('../primitives');
 const { num, integer, boolean, text, parseRegion, safeName, extractJson } = require('../../shared/util');
 const { findText: matchText, extractNumber } = require('../ocr');
 const {
   regionOf, regionToStr, fmtImageResult, coordsOf,
   focusIfNeeded, requireAsset, captureOrThrow, tryCapture, ocrCapture, evalVerify,
 } = require('./common');
+
+const { toLogicalPoint } = require('../coord-space');
 
 const HANDLERS = {};
 
@@ -76,7 +78,7 @@ HANDLERS['ai.judge'] = async (ctx, node, p, inputs) => {
     try {
       const lines = await ocrCapture(ctx, cap, '');
       screenText = lines.map((ln) => ln.text).join('\n').slice(0, 6000);
-    } catch { screenText = ''; }
+    } catch (e) { if (isStopError(e)) throw e; screenText = ''; }
     const fallbackPrompt = [
       '下面是游戏画面的本地 OCR 文字，请只基于文字判断是否符合审查要求。',
       `审查要求：${prompt}`,
@@ -117,6 +119,7 @@ HANDLERS['ai.ask'] = async (ctx, node, p, inputs) => {
         content.push({ type: 'image', mime: 'image/jpeg', data: encoded.data });
       }
     } catch (e) {
+      if (isStopError(e)) throw e;
       content[0].text += `\n（截图失败：${e.message}）`;
     }
   }
@@ -139,12 +142,17 @@ HANDLERS['ai.execute'] = async (ctx, node, p, inputs) => {
   if (!ctx.hasAi(providerId)) {
     throw new NodeError('尚未配置 AI 模型，请到设置中填写 API 地址和 Key');
   }
-  if (boolean(p.focus, true)) await ctx.focusTarget();
+  const token = ctx.activeStepCancel;
+  const check = () => ctx.checkStop(token);
+  check();
+  if (boolean(p.focus, true) && !(await ctx.focusTarget())) throw new NodeError('AI 操作无法聚焦目标窗口');
   const history = [];
   for (let step = 1; step <= maxSteps; step += 1) {
-    ctx.checkStop();
+    check();
     const cap = captureOrThrow(ctx, await ctx.capture(true));
+    check();
     const encoded = await ctx.host.encodeCapture(cap.captureId, '', 1200, 'jpeg', 78);
+    check();
     const historyText = history.length
       ? history.map((h, i) => `${i + 1}. ${JSON.stringify(h)}`).join('\n')
       : '（无）';
@@ -164,11 +172,13 @@ HANDLERS['ai.execute'] = async (ctx, node, p, inputs) => {
       },
     ];
     const resp = await ctx.llm(messages, { providerId, temperature: 0.1, maxTokens: 500 });
+    check();
     if (resp.error) {
       return ok('failed', { summary: `AI 调用失败: ${resp.error}`, steps: step, history });
     }
     let action = extractJson(resp.text || '') || {};
     if (!action.action) {
+      check();
       const retry = await ctx.llm(
         [
           ...messages,
@@ -177,6 +187,8 @@ HANDLERS['ai.execute'] = async (ctx, node, p, inputs) => {
         ],
         { providerId, temperature: 0.0, maxTokens: 300 },
       );
+      check();
+      if (retry.error) return ok('failed', { summary: retry.error, steps: step, history });
       action = extractJson(retry.text || '') || {};
     }
     const act = text(action.action).toLowerCase();
@@ -194,34 +206,41 @@ HANDLERS['ai.execute'] = async (ctx, node, p, inputs) => {
       });
     }
     try {
-      const useScancode = boolean(ctx.settings.use_scancode, true);
+      check();
       if (act === 'click') {
         if (action.x === undefined || action.x === null || action.y === undefined || action.y === null) {
           throw new NodeError('click 动作缺少 x/y');
         }
         const scaleX = encoded && encoded.width ? cap.width / encoded.width : 1;
         const scaleY = encoded && encoded.height ? cap.height / encoded.height : 1;
-        const [sx, sy] = await ctx.toScreen(num(action.x, 0) * scaleX, num(action.y, 0) * scaleY);
-        await ctx.host.click(sx, sy, text(action.button, 'left'), false, 0.04);
+        const x = Number(action.x) * scaleX, y = Number(action.y) * scaleY;
+        if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= cap.width || y >= cap.height) {
+          throw new NodeError('AI 点击坐标超出截图范围');
+        }
+        const pt = toLogicalPoint(x, y, ctx.getCoordScale(cap));
+        await ctx.dispatchClick(pt.x, pt.y, { button: text(action.button, 'left'), hold: 0.04, jitterPx: 0 });
       } else if (act === 'key') {
         const k = text(action.key).trim();
         if (!k) throw new NodeError('key 动作缺少按键');
-        await ctx.host.key(k, 'tap', 0.04, 1, useScancode);
+        await ctx.dispatchKey(k, 'tap', 0.04, 1);
       } else if (act === 'combo') {
         const combo = text(action.combo).trim();
         if (!combo) throw new NodeError('combo 动作缺少组合键');
-        await ctx.host.combo(combo, 0.04, useScancode);
+        await ctx.dispatchCombo(combo, 0.04);
       } else if (act === 'type') {
-        await ctx.host.typeText(text(action.text), 0.02, useScancode);
+        await ctx.dispatchText(text(action.text), 0.02);
       } else if (act === 'wait') {
         await ctx.sleep(Math.max(0.1, Math.min(30, num(action.seconds, 1))));
       } else if (act === 'scroll') {
-        await ctx.host.scroll(integer(action.amount, 0), false);
+        await ctx.dispatchScroll(integer(action.amount, 0), false);
       } else {
-        ctx.log(`未知 AI 动作: ${act}`, 'warn', node.id);
+        throw new NodeError(`未知 AI 动作: ${act}`);
       }
     } catch (e) {
+      if (isStopError(e)) throw e;
+      check();
       ctx.log(`执行 AI 动作失败: ${e.message}`, 'warn', node.id);
+      return ok('failed', { summary: e.message, steps: step, history });
     }
     await ctx.sleep(interval);
   }
@@ -256,6 +275,7 @@ HANDLERS['ai.request_review'] = async (ctx, node, p) => {
       review_id: text(res.id || ''),
     });
   } catch (e) {
+    if (isStopError(e)) throw e;
     ctx.log(`AI 审查异常：${e.message}`, 'warn', node.id);
     return ok('failed', { diagnosis: e.message, decision: '', review_id: '' });
   }

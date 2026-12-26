@@ -4,39 +4,48 @@ import {
   flowToNodes, flowToEdges, serializeFlow, findPin, uid, isTypingTarget, layoutNodes,
 } from '../helpers.js';
 
+// A change and a save can occur in the same turn, before a new React render.
+// Keep the serialization source current even when React batches those changes.
+function useLiveState(initial) {
+  const [value, publish] = useState(initial);
+  const current = useRef(value);
+  const update = useCallback(change => {
+    const next = typeof change === 'function' ? change(current.current) : change;
+    current.current = next;
+    publish(next);
+  }, []);
+  return [value, update, current];
+}
+
 export function useFlowEditor({ metaMap, toast, onLibraryRefresh }) {
-  const [flow, setFlow] = useState(null);
-  const [openTabs, setOpenTabs] = useState([]); // [{ id, name, kind }]
-  const [nodes, setNodes] = useState([]);
-  const [edges, setEdges] = useState([]);
+  const [flow, setFlow, flowRef] = useLiveState(null);
+  const [openTabs, setOpenTabs, tabsRef] = useLiveState([]);
+  const [nodes, setNodes, nodesRef] = useLiveState([]);
+  const [edges, setEdges, edgesRef] = useLiveState([]);
   const [selection, setSelection] = useState({ nodeIds: [], edgeIds: [] });
-  const [dirty, setDirty] = useState(false);
+  const [dirty, setDirty, dirtyRef] = useLiveState(false);
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState('');
   const [validation, setValidation] = useState(null);
+  const [conflict, setConflict, conflictRef] = useLiveState(false);
+  const [dslDraft, setDslDraft, dslRef] = useLiveState(null);
 
   const rfRef = useRef(null);
-  const nodesRef = useRef(nodes);
-  const edgesRef = useRef(edges);
-  const flowRef = useRef(flow);
   const metaMapRef = useRef(metaMap);
-  const dirtyRef = useRef(dirty);
   const selectionRef = useRef(selection);
-  const savePromiseRef = useRef(null);
-  const changeVersionRef = useRef(0);
+  const sessionRef = useRef(null);
+  const navigation = useRef(0);
+  const refresh = useRef(0);
 
-  nodesRef.current = nodes;
-  edgesRef.current = edges;
-  flowRef.current = flow;
   metaMapRef.current = metaMap;
-  dirtyRef.current = dirty;
   selectionRef.current = selection;
 
   const markDirty = useCallback(() => {
-    changeVersionRef.current += 1;
-    dirtyRef.current = true;
+    if (!sessionRef.current) return;
+    sessionRef.current.version += 1;
     setDirty(true);
-  }, []);
+    setValidation(null);
+  }, [setDirty]);
 
   const fitSoon = useCallback((delay = 80) => {
     let tries = 0;
@@ -51,111 +60,218 @@ export function useFlowEditor({ metaMap, toast, onLibraryRefresh }) {
     setTimeout(tick, delay);
   }, []);
 
-  const saveFlow = useCallback(async ({ force = false } = {}) => {
-    const f = flowRef.current;
-    if (!f) return true;
-    if (!force && !dirtyRef.current) return true;
-    if (savePromiseRef.current) return savePromiseRef.current;
-    const version = changeVersionRef.current;
-    const payload = serializeFlow(f, nodesRef.current, edgesRef.current);
-    setSaving(true);
-    const promise = (async () => {
-      try {
-        const res = await api.updateFlow(f.id, payload);
-        setValidation(res.validation);
-        setSavedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
-        if (changeVersionRef.current === version) {
-          flowRef.current = res.flow;
-          setFlow(res.flow);
-          dirtyRef.current = false;
-          setDirty(false);
-        }
-        setOpenTabs((prev) => prev.map((t) => (t.id === res.flow.id ? { ...t, name: res.flow.name, kind: res.flow.kind, mode: res.flow.mode } : t)));
-        return true;
-      } catch (e) {
-        toast?.(`保存失败：${e.message}`, 'error');
-        return false;
-      } finally {
-        setSaving(false);
-        savePromiseRef.current = null;
-      }
-    })();
-    savePromiseRef.current = promise;
-    return promise;
-  }, [toast]);
+  const showConflict = useCallback(() => {
+    if (!conflictRef.current) toast?.('任务流已在其他位置修改，已保留本地草稿。请核对后处理版本冲突。', 'warn');
+    setConflict(true);
+  }, [toast, setConflict]);
 
-  const loadFlowData = useCallback((loadedFlow, loadedValidation, shouldFit = true) => {
+  const syncCanvas = useCallback((next, preserveSelection = false) => {
     const mm = metaMapRef.current;
-    const nodeMap = Object.fromEntries((loadedFlow.nodes || []).map((n) => [n.id, n]));
-    const rfNodes = flowToNodes(loadedFlow, mm);
-    const rfEdges = flowToEdges(loadedFlow, nodeMap, mm);
-    flowRef.current = loadedFlow;
-    nodesRef.current = rfNodes;
-    edgesRef.current = rfEdges;
-    setFlow(loadedFlow);
-    setNodes(rfNodes);
-    setEdges(rfEdges);
-    setValidation(loadedValidation || null);
+    const nodeMap = Object.fromEntries((next.nodes || []).map(n => [n.id, n]));
+    const selected = new Set(preserveSelection ? selectionRef.current.nodeIds : []);
+    setNodes(flowToNodes(next, mm).map(n => selected.has(n.id) ? { ...n, selected: true } : n));
+    setEdges(flowToEdges(next, nodeMap, mm));
+  }, [setNodes, setEdges]);
+
+  const saveFlow = useCallback(async ({ force = false, resolveRevision } = {}) => {
+    const session = sessionRef.current;
+    if (!session) return true;
+    if (session.pending) return session.pending;
+    if (conflictRef.current && !resolveRevision) {
+      toast?.('存在外部修改，请先处理版本冲突。', 'warn');
+      return false;
+    }
+    if (!force && !dirtyRef.current) return true;
+    setSaving(true);
+    // Only this session may acknowledge its snapshots. Drain edits made during
+    // each request before navigation, validation or launch sees a successful save.
+    session.pending = Promise.resolve().then(async () => {
+      let expected = resolveRevision || session.revision;
+      do {
+        const { id, version } = session;
+        if (sessionRef.current !== session) return false;
+        const dsl = dslRef.current;
+        const res = dsl
+          ? await api.applyFlowDsl(id, dsl.code, expected)
+          : await api.updateFlow(id, serializeFlow(flowRef.current, nodesRef.current, edgesRef.current),
+              expected, Boolean(resolveRevision));
+        if (sessionRef.current !== session) return false;
+        if (res?.ok === false || res?.flow?.id !== id) throw new Error(res?.error || '没有收到对应任务流的写入确认');
+        session.revision = expected = res.revision;
+        if (version !== session.version) continue;
+        if (dsl) {
+          syncCanvas(res.flow);
+          setDslDraft(null);
+          setSelection({ nodeIds: [], edgeIds: [] });
+        }
+        setFlow(res.flow);
+        setValidation(res.validation || null);
+        setSavedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+        setDirty(false);
+        setConflict(false);
+        setOpenTabs(prev => prev.map(t => t.id === id
+          ? { ...t, name: res.flow.name, kind: res.flow.kind, mode: res.flow.mode } : t));
+        return true;
+      } while (dirtyRef.current);
+      return false;
+    }).catch(e => {
+      if (e.status === 409) showConflict();
+      else toast?.(`保存失败：${e.message}`, 'error');
+      return false;
+    }).finally(() => {
+      session.pending = null;
+      if (sessionRef.current === session) setSaving(false);
+    });
+    return session.pending;
+  }, [toast, showConflict, syncCanvas, setConflict, setDirty, setDslDraft, setFlow, setOpenTabs]);
+
+  const prepareAction = useCallback(async id => {
+    const session = sessionRef.current;
+    if (!session || session.id !== id) return null;
+    if (!await saveFlow() || sessionRef.current !== session || dirtyRef.current || conflictRef.current) return null;
+    return { id, revision: session.revision, version: session.version };
+  }, [saveFlow]);
+
+  const loadFlowData = useCallback(({ flow: loaded, validation: report, revision }, shouldFit = true) => {
+    sessionRef.current = { id: loaded.id, version: 0, revision, pending: null };
+    setFlow(loaded);
+    syncCanvas(loaded);
+    setValidation(report || null);
     setSelection({ nodeIds: [], edgeIds: [] });
-    dirtyRef.current = false;
     setDirty(false);
-    setOpenTabs((prev) => {
-      const filtered = prev.filter((t) => t.id !== loadedFlow.id);
-      return [{ id: loadedFlow.id, name: loadedFlow.name, kind: loadedFlow.kind, mode: loadedFlow.mode }, ...filtered].slice(0, 8);
+    setConflict(false);
+    setDslDraft(null);
+    setSavedAt('');
+    setOpenTabs(prev => {
+      const filtered = prev.filter(t => t.id !== loaded.id);
+      return [{ id: loaded.id, name: loaded.name, kind: loaded.kind, mode: loaded.mode }, ...filtered].slice(0, 8);
     });
     if (shouldFit) fitSoon(90);
-  }, [fitSoon]);
+  }, [fitSoon, syncCanvas, setFlow, setConflict, setDirty, setDslDraft, setOpenTabs]);
 
-  const openFlow = useCallback(async (flowId, { shouldFit = true, skipSave = false } = {}) => {
+  const openFlow = useCallback(async (flowId, { shouldFit = true } = {}) => {
     if (!flowId) return null;
-    if (!skipSave && dirtyRef.current && flowRef.current && flowRef.current.id !== flowId) {
-      await saveFlow();
-    }
+    const request = ++navigation.current;
+    if (flowRef.current?.id === flowId) return flowRef.current;
+    if (!await saveFlow() || request !== navigation.current) return null;
     try {
       const res = await api.flow(flowId);
-      loadFlowData(res.flow, res.validation, shouldFit);
+      if (request !== navigation.current) return null;
+      if (res?.flow?.id !== flowId) throw new Error('服务端返回了其他任务流');
+      // A long read must not discard edits made while the old tab was still visible.
+      if (sessionRef.current && !await prepareAction(sessionRef.current.id)) return null;
+      if (request !== navigation.current || dirtyRef.current) return null;
+      loadFlowData(res, shouldFit);
       return res.flow;
     } catch (e) {
       toast?.(`打开任务流失败：${e.message}`, 'error');
       return null;
     }
-  }, [loadFlowData, saveFlow, toast]);
+  }, [loadFlowData, prepareAction, saveFlow, toast]);
 
   const reloadCurrentFlow = useCallback(async () => {
-    if (!flowRef.current) return;
+    const session = sessionRef.current;
+    if (!session) return false;
+    const request = ++refresh.current;
     try {
-      const res = await api.flow(flowRef.current.id);
-      loadFlowData(res.flow, res.validation, false);
-    } catch { /* ignore */ }
-  }, [loadFlowData]);
-
-  const closeTab = useCallback((flowId) => {
-    setOpenTabs((prev) => {
-      const next = prev.filter((t) => t.id !== flowId);
-      if (flowRef.current?.id === flowId) {
-        if (next[0]) {
-          void openFlow(next[0].id);
-        } else {
-          setFlow(null);
-          setNodes([]);
-          setEdges([]);
-          setValidation(null);
-          setDirty(false);
-        }
+      if (session.pending) await session.pending;
+      if (request !== refresh.current || session !== sessionRef.current) return false;
+      const base = session.revision;
+      const res = await api.flow(session.id);
+      if (request !== refresh.current || session !== sessionRef.current || session.revision !== base) return false;
+      if (res?.flow?.id !== session.id) throw new Error('任务流身份不匹配');
+      if (base && res.revision === base) return true;
+      if (dirtyRef.current || session.pending) {
+        showConflict();
+        return false;
       }
-      return next;
-    });
-  }, [openFlow]);
+      loadFlowData(res, false);
+      return true;
+    } catch (e) {
+      toast?.(`刷新任务流失败：${e.message}`, 'error');
+      return false;
+    }
+  }, [loadFlowData, showConflict, toast]);
 
-  const updateFlowFields = useCallback((updater) => {
-    setFlow((prev) => {
-      if (!prev) return prev;
-      const next = typeof updater === 'function' ? updater(prev) : { ...prev, ...updater };
-      flowRef.current = next;
-      return next;
-    });
+  const resolveConflict = useCallback(async keepDraft => {
+    const session = sessionRef.current;
+    if (!session || session.pending || !conflictRef.current) return false;
+    const version = session.version;
+    try {
+      const remote = await api.flow(session.id);
+      if (session !== sessionRef.current || session.version !== version || remote.flow.id !== session.id) return false;
+      if (keepDraft) {
+        if (!remote.revision || !window.confirm('将磁盘上的最新版本存为历史快照，然后写入本地草稿？')) return false;
+        return saveFlow({ force: true, resolveRevision: remote.revision });
+      }
+      if (!window.confirm('放弃当前草稿并载入磁盘上的最新版本？')) return false;
+      loadFlowData(remote, false);
+      return true;
+    } catch (e) {
+      toast?.(e.message, 'error');
+      return false;
+    }
+  }, [saveFlow, loadFlowData, toast]);
+
+  const closeTab = useCallback(async (id, { deleted = false } = {}) => {
+    const other = tabsRef.current.find(t => t.id !== id);
+    if (flowRef.current?.id === id) {
+      if (!deleted && !await prepareAction(id)) return false;
+      if (flowRef.current?.id !== id || dirtyRef.current) return false;
+      if (other && !deleted) {
+        if (!await openFlow(other.id)) return false;
+      } else {
+        navigation.current += 1;
+        sessionRef.current = null;
+        setFlow(null);
+        setNodes([]);
+        setEdges([]);
+        setSelection({ nodeIds: [], edgeIds: [] });
+        setValidation(null);
+        setDirty(false);
+        setConflict(false);
+        setDslDraft(null);
+        setSavedAt('');
+        if (other) await openFlow(other.id);
+      }
+    }
+    setOpenTabs(prev => prev.filter(t => t.id !== id));
+    return true;
+  }, [openFlow, prepareAction, setFlow, setNodes, setEdges, setDirty, setConflict, setDslDraft, setOpenTabs]);
+
+  const updateFlowFields = useCallback(updater => {
+    const prev = flowRef.current;
+    if (!prev) return false;
+    if (dslRef.current) {
+      toast?.('请先保存蓝图代码，再修改流程配置。', 'warn');
+      return false;
+    }
+    if (typeof updater === 'function') {
+      const base = serializeFlow(prev, nodesRef.current, edgesRef.current);
+      const next = updater(base);
+      if (!next || next === base) return false;
+      if (next.nodes !== base.nodes || next.edges !== base.edges) syncCanvas(next, true);
+      setFlow(next);
+    } else {
+      const next = { ...prev, ...updater };
+      if (updater.nodes || updater.edges) syncCanvas(next, true);
+      setFlow(next);
+    }
     markDirty();
-  }, [markDirty]);
+    return true;
+  }, [markDirty, setFlow, syncCanvas, toast]);
+
+  const updateDsl = useCallback((id, code, revision) => {
+    const session = sessionRef.current;
+    if (session?.id !== id) return false;
+    if (!dslRef.current && (dirtyRef.current || (revision && revision !== session.revision))) {
+      toast?.('画布已变更，请先保存后重新导出代码。', 'warn');
+      return false;
+    }
+    setDslDraft({ id, code });
+    markDirty();
+    return true;
+  }, [setDslDraft, markDirty, toast]);
 
   const onNodesChange = useCallback((changes) => {
     setNodes((nds) => {
@@ -294,19 +410,22 @@ export function useFlowEditor({ metaMap, toast, onLibraryRefresh }) {
   }, [fitSoon, markDirty, toast]);
 
   const validateCurrent = useCallback(async () => {
-    if (!flowRef.current) return null;
-    await saveFlow();
+    const session = sessionRef.current;
+    const ready = await prepareAction(session?.id);
+    if (!ready) return null;
     try {
-      const rep = await api.validateFlow(flowRef.current.id);
+      const rep = await api.validateFlow(ready.id, ready.revision);
+      if (session !== sessionRef.current || session.version !== ready.version) return null;
       setValidation(rep);
       if (rep.ok) toast?.(`校验通过（${rep.warnings.length} 条提示）`, 'success');
       else toast?.(`发现 ${rep.errors.length} 处错误`, 'error');
       return rep;
     } catch (e) {
-      toast?.(e.message, 'error');
+      if (e.status === 409 && sessionRef.current === session) showConflict();
+      else toast?.(e.message, 'error');
       return null;
     }
-  }, [saveFlow, toast]);
+  }, [prepareAction, showConflict, toast]);
 
   const focusNode = useCallback((nodeId) => {
     const n = nodesRef.current.find((x) => x.id === nodeId);
@@ -325,6 +444,16 @@ export function useFlowEditor({ metaMap, toast, onLibraryRefresh }) {
     setNodes((prev) => prev.map((n) => (n.data.meta ? n : { ...n, data: { ...n.data, meta: metaMap[n.data.type] || null } })));
   }, [metaMap]);
 
+  useEffect(() => {
+    const warn = event => {
+      if (!dirtyRef.current) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, []);
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e) => {
@@ -333,7 +462,7 @@ export function useFlowEditor({ metaMap, toast, onLibraryRefresh }) {
         void saveFlow({ force: true });
         return;
       }
-      if ((e.key === 'Delete' || e.key === 'Backspace') && !isTypingTarget(e.target)) {
+      if (!dslRef.current && (e.key === 'Delete' || e.key === 'Backspace') && !isTypingTarget(e.target)) {
         deleteSelected();
       }
     };
@@ -397,6 +526,19 @@ export function useFlowEditor({ metaMap, toast, onLibraryRefresh }) {
     handleInit,
     openFlow,
     reloadCurrentFlow,
+    prepareAction,
+    conflict,
+    resolveConflict,
+    dslDraft,
+    revision: sessionRef.current?.revision,
+    updateDsl,
+    discardDsl(id) {
+      const session = sessionRef.current;
+      if (session?.id !== id || !dslRef.current || session.pending) return;
+      session.version += 1;
+      setDslDraft(null);
+      setDirty(false);
+    },
     closeTab,
     saveFlow,
     updateFlowFields,

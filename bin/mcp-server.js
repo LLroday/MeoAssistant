@@ -133,13 +133,13 @@ const MCP_RESOURCES = [
   {
     uri: 'meo://sdk/catalog',
     name: 'MeoScript meo.* 完整 SDK 接口手册',
-    description: '全部 meo.* 原语的函数签名、参数类型、默认值、返回值与避坑提示（含子会话协同、卡条/网格识别、双金字塔定位、3D 导航）。',
+    description: '按完整名称逐条列出 meo.* 方法与属性，包括大小写不同的 Box 和 box。含函数签名、参数类型、默认值、返回值与避坑提示（含子会话协同、卡条/网格识别、双金字塔定位、3D 导航）。',
     mimeType: 'application/json',
   },
   {
     uri: 'meo://recipes/index',
     name: '经典任务流配方库（Blueprint + MeoScript）',
-    description: '7 套可直接套用的通用高健壮性任务流模板（状态机、闭环重试、30Hz 反应器、卡条识别、动态预约、跨会话协同、3D 航路）。',
+    description: FLOW_RECIPES.length + ' 套通用任务流模板，支持状态机、闭环重试、实时反应、跨会话协同等。',
     mimeType: 'application/json',
   },
 ];
@@ -240,7 +240,7 @@ function buildPromptMessages(name, args = {}) {
               '   b. 使用 inspect_screen_region 实测按钮 RGB/HSV 色比与真实 OCR 文本，涉及多规则/棋盘网格阈值时务必先调用 evaluate_scan_on_capture 对已有截图（capture_name / file_path / ui_graph_ref）离线批量跑全量正负样本分布后再上实机；必要时用 save_asset_from_capture 无损切图入素材库；涉及未知按键/动作响应时用 probe_action_effect 1 秒因果实测；高频或强音效场景优先考虑 start_demo_recording(record_audio=true) + analyze_demo_triggers + evaluate_sensors_on_demo 音画双模态离线标定；',
               '   c. 使用 build_flow / create_script_flow 建流（写入 reference_width/height 与 flow.spec），并把证实的机制用 upsert_project_knowledge({ verification, evidence, supersedes }) 沉淀；',
               '   d. 立即用 start_live_debug → run_flow → watch_run 实机盯屏修通验收本模块，交付时诚实区分已实证部分与启发式假设，再做下一个模块。',
-              '4. 【编排一条龙自动任务】所有模块验收通过后，调用 create_auto_task 将各模块编排成顺序自动任务队列并配置重试/定时/收尾动作，最后汇报完整交付清单。',
+              '4. 【编排一条龙自动任务】所有模块验收通过后，调用 create_auto_task 将各模块编排成顺序自动任务队列并配置重试、定时、checkpoint 和收尾动作。run_auto_task({task_id,dry_run:true,wait:true}) 仅预演收尾，核对 record.status 后再按授权实跑。',
             ].join('\n'),
           },
         },
@@ -333,7 +333,7 @@ function buildPromptMessages(name, args = {}) {
               '2. 【多模态信号盘点】先审视最干净的高信噪比信号源：视觉（bar_fill/radial_fill/hsv_blobs/flash_spike）、局部时序差分（roi_diff）、光标/PointerLock 态（cursor_state）、WASAPI 进程独占音频（audio_rms_spike/audio_band_energy/audio_template_match）以及音画时间窗融合（fusions）。',
               '3. 【机制求真与因果探针】先用 explore_action 读取应用内设置/键位/帮助页，再对每个候选动作键调用 probe_action_effect 实测真实画面/状态响应，直接淘汰空转死键；把核实结果用 upsert_project_knowledge({ verification, evidence, supersedes }) 沉淀。',
               '4. 【基线采集与音画示教标定】若有应用自带自动模式或可录 30~60s 真人操作，先用 save_baseline_benchmark 固化基线；用 start_demo_recording(record_audio=true) → stop_demo_recording 录下音画+键鼠示教，跑 analyze_demo_triggers 自动挖掘 Top-K 视觉 ROI 与音频飙升频段，并用 evaluate_sensors_on_demo 离线对比纯视觉/纯音频/音画融合的 Precision/Recall。',
-              '5. 【多轨并行与可审计实现】用 meo.rt.createController 拆清 action / movement / camera 多轨并行（camera 轨用非阻塞微步 move_relative，高优打断设 interruptTracks: "all"）；启用 meo.audio.start 时务必在 try/finally 中调用 meo.audio.stop()；为规则标注 confidence("verified"|"heuristic") 与 verifyEffect，最后 validate_flow 零 error。动作回执与条件排轴见 search_sdk("meo.rt.createController")。',
+              '5. 【多轨并行与可审计实现】用 meo.rt.createController 拆清 action / movement / camera 多轨并行（camera 轨用非阻塞微步 move_relative，高优打断设 interruptTracks: "all"）；启用 meo.audio.start 时务必在 try/finally 中调用 meo.audio.stop()。声纹模板需先注册，有效键名 1–128 字符，最多 128 项、128 KiB。为规则标注 confidence("verified"|"heuristic") 与 verifyEffect，最后 validate_flow 零 error。动作回执与条件排轴见 search_sdk("meo.rt.createController")。',
               '6. 【A/B 对标与诚实成熟度交付】实测后调用 compare_run_with_baseline 对比基线；交付时明确汇报已实证部分、仍属 heuristic 的部分、ruleEfficacy 有效率（点出低效/空转规则）以及后续最关键的 2~3 个迭代方向。',
             ].join('\n'),
           },
@@ -365,13 +365,17 @@ function buildPromptMessages(name, args = {}) {
 
 const MCP_INSTRUCTIONS = [
   '妙妙助手（Meo Assistant）通用 Windows 桌面自动化引擎与本机 Agent 协作工作台。',
-  '【重要：按需自查，切勿凭空编造 API】动笔写代码或建蓝图前，可随时调用 get_engine_guide（引擎架构手册）、search_sdk（查询精确 meo.* 函数签名/参数/返回值）、list_recipes / get_recipe（获取 7 套可直接套用的蓝图/脚本经典配方）与 list_node_types（查看全部节点属性）。',
+  '先查 get_handoff_context、get_engine_guide、search_sdk、list_recipes、get_recipe 和 list_node_types。task_lifecycle 含示教、验收、补跑、实时策略和调度。generate_flow_from_demo 先预览，run_auto_task 用 plan_only:true，核实 get_run_report.acceptance 后再结案。回归使用 compare_flow_offline，图谱适配用 adapt_ui_graph 的 preview，升级先 preview_bundle，控件用 inspect_ui_controls，表格用 table_batch。',
   '【标准创建闭环】优先用 build_flow 一次性创建蓝图、create_script_flow 创建 MeoScript 脚本、apply_ops 原子修改；每次修改后务必调用 validate_flow，它会检查未知 meo.* API 拼写、错误节点属性、缺失参考分辨率与循环护栏，并返回精确纠错建议。',
   '【现代运行模式】默认本机前台穿透（input_mode="foreground" + occlusion_policy="penetrate_msg"）；真后台无感挂机使用 Windows 子会话（supports_child_session=true、execution_mode="child_session"），脚本内支持 meo.withSession("local"|"child_session", fn) 单流程双窗口跨会话协同。',
   '【跨分辨率必做】使用像素坐标时，务必在 build_flow / create_script_flow / update_flow 中填写 reference_width 与 reference_height（如 1920, 1080），引擎会自动激活双向虚拟坐标空间兼容子会话低分辨率窗口。',
   '【三层数据模型】options(=opt.key)仅放启动前高频策略(0-5项)；params(=param.key)放窗口名/OCR关键词/区域坐标/阈值超时等校准常量；variables(=vars.name)放运行期状态变量。',
   '【实机盯屏自愈闭环】当用户要求“实机调试/盯屏审查/一直修到跑通”时，禁止只做静态阅读，更禁止只看纯文本日志盲跑！应先隔离验收底层 2D 导航/进本底座再叠上层业务；调用 start_live_debug → run_flow → watch_run(include_screenshot=true) 亲眼看图，15~20 秒未进入预期画面立刻止损修复，严禁盲等超时或用无脑 else{按ESC} 兜底！',
   '【模糊需求自主探索建流】面对“帮我弄一个 XX 一条龙自动任务”等无前置流程的模糊需求时，严禁盲猜坐标！请先调 get_engine_guide({ topic: "fuzzy_discovery" })，再按「环境侦察 → 3~5 题澄清拆模块 → explore_action 实机探索 + inspect_screen_region 实测采样 + evaluate_scan_on_capture 离线批量校验阈值/网格矩阵 + save_asset_from_capture 无损切图 → 逐模块建流(含 flow.spec)并 start_live_debug 盯屏验收 → create_auto_task 编排一条龙」闭环交付。',
+  '离线评测使用 test_vision_offline，网格需 grid.assertions（tag 加 matched_count 或 min_matches/max_matches）。invalid_samples、缺少参考图或检测模型降级都不能作为放行依据，先检查 get_ai_status 和 get_ocr_status。roi_diff 需要连续帧，同名槽在当前运行内有效。',
+  '【目录同步】sync_catalog 只支持明确项目。先展示差异，确认后携带 preview_id 和 confirm=true。',
+  '【并发编辑】用 get_flow 读取 revision，作为 expected_revision 传给 apply_ops、update_flow、validate_flow 或 run_flow。版本冲突须重新读取并核对变更。',
+  '【来源守卫】fast_screen 默认核验本机或来源子会话前景。CDP 请用 list_cdp_targets 绑定目标，按页面及主帧标识校验，导航后重新采样。不得以缺信号代替通过。',
   '【证据驱动与多模态采样（拒绝闭门造车）】面对复杂/高动态应用机制时，严禁仅凭单张静态截图臆造键位或判定逻辑！请先调 list_project_knowledge({ project_id, summary_only: true }) / search_project_knowledge（区分 verified_*、hypothesis 与 locked 用户锁定条目，禁止静默覆盖已锁定知识）与 get_engine_guide({ topic: "evidence_and_iteration" })；主动评估视觉、WASAPI 进程独占音频（meo.audio.*）、光标锁定态（cursor_state）、时序差分（roi_diff）与跨模态融合（fusions）；用 probe_action_effect 实测按键因果，用 start_demo_recording(record_audio=true) + analyze_demo_triggers + evaluate_sensors_on_demo 离线标定音画传感器，用 save_baseline_benchmark / compare_run_with_baseline 对标客观基线。允许先交付可运行 v1 样本，但必须诚实区分已实证规则与 heuristic 假设并汇报规则有效率（ruleEfficacy / maturity），切勿把未验证样板夸大为可靠成品。',
   '【本机协作】处理推送任务时调用 list_agent_tasks / get_agent_task(task_id, include_images=true)；审查完毕调 submit_review_result，一般任务调 complete_agent_task。',
   '【声明式 UI 界面路由图谱（GAP-108 人机协同）】支持自由创建/多项目绑定图谱（list_ui_graphs / create_ui_graph / update_ui_graph / delete_ui_graph）；用户跟手录图（F6/F7）后，Agent 可调 get_ui_graph(include_images=true) 看图、delete_ui_screen(screen_ids) 批量删废帧、merge_ui_screens 合并重复页、inspect_screen_region(ui_graph_ref) 离线直采已录参考图的 RGB/OCR 特征、save_ui_screen_ref 补录参考图、最后用 validate_ui_graph(run_offline_eval=true) 混淆矩阵零冲突体检与 test_ui_route 验收。',
@@ -434,13 +438,13 @@ async function handleMessage(msg) {
     if (multiImages && multiImages.length) {
       for (const img of multiImages) {
         if (!img || !img.data) continue;
-        if (img.label) {
-          content.push({ type: 'text', text: `[图片] ${img.label}` });
+        if (img.label || img.caption) {
+          content.push({ type: 'text', text: `[图片] ${img.label || img.caption}` });
         }
         content.push({
           type: 'image',
           data: img.data,
-          mimeType: img.mime || 'image/png',
+          mimeType: img.mime || img.mimeType || 'image/png',
         });
       }
     }

@@ -27,6 +27,7 @@ function parseCsvLine(line) {
       cur += ch;
     }
   }
+  if (inQuotes) throw new Error('CSV 引号未闭合');
   out.push(cur.trim());
   return out;
 }
@@ -40,7 +41,7 @@ function parseCsv(text) {
   for (let i = 1; i < lines.length; i += 1) {
     const cols = parseCsvLine(lines[i]);
     if (!cols.some(Boolean)) continue;
-    const obj = {};
+    const obj = Object.create(null);
     for (let j = 0; j < headers.length; j += 1) {
       obj[headers[j]] = cols[j] !== undefined ? cols[j] : '';
     }
@@ -87,8 +88,8 @@ function loadApCatalog(dataDir, opts = {}) {
   );
   const bldgPath = files.buildings;
   const prodPath = files.products;
-  const buildingsByType = {};
-  const productsByType = {};
+  const buildingsByType = Object.create(null);
+  const productsByType = Object.create(null);
 
   if (fs.existsSync(bldgPath)) {
     const rows = parseCsv(fs.readFileSync(bldgPath, 'utf8'));
@@ -149,7 +150,7 @@ function mergeCatalogIntoStrategy(savedList, catalogProducts) {
   const validNames = new Set(catalog.map((cp) => String(cp.name).trim()));
   const seen = new Set();
   const merged = [];
-  // Keep only items that still exist in the latest static catalog (pruning removed/obsolete products like 白糖),
+  // Keep only items still in this version of the source table,
   // while preserving the user's priority order and per-product strategy settings.
   for (const it of existing) {
     if (!it || !it.name) continue;
@@ -180,3 +181,40 @@ module.exports = {
   loadApCatalog,
   mergeCatalogIntoStrategy,
 };
+
+const manifest = require('./manifest');
+function read(dataDir, file) {
+  const data = loadApCatalog(dataDir, { productsPath: file });
+  if (!data.files.products_exists) throw Object.assign(new Error('找不到目录文件：' + data.files.products), { status: 404 });
+  if (!Object.keys(data.productsByType).length) throw Object.assign(new Error('目录为空或表头不匹配，请检查建筑类型、产物名称'), { status: 400 });
+  return data;
+}
+
+function changes(flow, data) {
+  const edits = [];
+  const skipped = [];
+  const next = structuredClone(flow);
+  function merge(key, group, field, owner, prop) {
+    const before = owner[prop];
+    if (before != null && !Array.isArray(before)) throw new Error('策略值不是数组：' + key);
+    const after = mergeCatalogIntoStrategy(before, data.productsByType[group]);
+    if (JSON.stringify(before) === JSON.stringify(after)) return;
+    const oldNames = (before || []).map(item => item?.name || '');
+    const newNames = after.map(item => item.name);
+    const removed = oldNames.filter((s, i) => !newNames.includes(s) || oldNames.indexOf(s) !== i);
+    edits.push({ key, group, field, added: newNames.filter(s => !oldNames.includes(s)), removed });
+    owner[prop] = after;
+  }
+  for (const { key, group } of manifest.bindings(next)) {
+    if (!data.productsByType[group]) {
+      skipped.push({ key, group, reason: '目录缺少分组，保留原值' });
+      continue;
+    }
+    const opt = next.options.find(o => o.key === key);
+    merge(key, group, 'default', opt, 'default');
+    if (Object.hasOwn(next.option_values || {}, key)) merge(key, group, 'option_values', next.option_values, key);
+  }
+  return { edits, skipped, next };
+}
+
+Object.assign(module.exports, { ...manifest, read, changes, resolve: (dir, file) => resolveApCatalogPaths(dir, file).products });

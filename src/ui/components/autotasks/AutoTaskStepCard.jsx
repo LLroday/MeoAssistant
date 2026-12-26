@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React from 'react';
 import {
   Trash2, Copy, ArrowUp, ArrowDown, GripVertical, Sliders,
   ChevronDown, ChevronRight, Loader2, RefreshCw, MonitorCog, CheckCircle2, Check,
@@ -32,22 +32,13 @@ export default function AutoTaskStepCard({
   duplicateStep,
   removeStep,
   ensureFlowLoaded,
-  onSaveFlowOptions = null,
+  sharedWrites,
   isCompletedToday = false,
   onOpenRouteStudio = null,
 }) {
   const useCustom = step.use_custom_options !== false;
-  const [sharedDraft, setSharedDraft] = useState(null);
-  const [sharedSaveState, setSharedSaveState] = useState('');
-  const saveTimerRef = useRef(null);
-
-  useEffect(() => {
-    setSharedDraft(null);
-  }, [fullFlow?.id, fullFlow?.updated_at]);
-
-  useEffect(() => () => {
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-  }, []);
+  const sharedDraft = sharedWrites.value(fullFlow?.id);
+  const sharedSaveState = sharedWrites.status([fullFlow?.id]);
 
   const sharedBaseOptions = fullFlow ? resolveInitialOptionValues(fullFlow) : {};
   const resolvedOptions = useCustom
@@ -57,20 +48,7 @@ export default function AutoTaskStepCard({
   const effStepMode = draftPlan?.stepModes?.[idx] || 'local';
   const isInvalid = flowMeta?.supports_child_session === false && effStepMode === 'child_session';
 
-  const handleSharedOptionsChange = (nextVals) => {
-    setSharedDraft(nextVals);
-    if (!fullFlow?.id || !onSaveFlowOptions) return;
-    setSharedSaveState('saving');
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(async () => {
-      try {
-        await onSaveFlowOptions(fullFlow.id, nextVals);
-        setSharedSaveState('saved');
-      } catch {
-        setSharedSaveState('error');
-      }
-    }, 350);
-  };
+  const handleSharedOptionsChange = next => sharedWrites.schedule(fullFlow.id, next);
 
   return (
     <div
@@ -363,6 +341,9 @@ export default function AutoTaskStepCard({
                 </div>
 
                 <div className="row gap-6">
+                  {!useCustom && sharedSaveState === 'error' && (
+                    <button className="btn tiny" onClick={() => sharedWrites.flush([fullFlow.id])}>保存失败，重试</button>
+                  )}
                   {!useCustom && sharedSaveState === 'saving' && (
                     <span className="at-meta-chip"><Loader2 size={10} className="spin" /> 同步保存中…</span>
                   )}

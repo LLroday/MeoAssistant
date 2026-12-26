@@ -8,6 +8,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const { listenHttp } = require('../src/backend/http/listen');
 const winhelper = require('../src/engine/winhelper');
 const { Executor, RunRuntime } = require('../src/engine/executor');
 const { normalizeFlow } = require('../src/shared/flow');
@@ -220,7 +221,7 @@ test('Engine & SDK: moveRelative, runLoop auto key release, data file sandbox, H
     res.writeHead(404);
     res.end();
   });
-  await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+  await listenHttp(mockSrv, '127.0.0.1');
   const port = mockSrv.address().port;
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meo-openworld-'));

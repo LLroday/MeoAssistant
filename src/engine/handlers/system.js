@@ -1,7 +1,7 @@
 'use strict';
 
 const { exec, spawn } = require('node:child_process');
-const { NodeError, Result, ok } = require('../primitives');
+const { NodeError, Result, ok, isStopError } = require('../primitives');
 const { num, integer, boolean, text, parseRegion, safeName, extractJson } = require('../../shared/util');
 const { findText: matchText, extractNumber } = require('../ocr');
 const {
@@ -45,6 +45,7 @@ HANDLERS['system.http'] = async (ctx, node, p, inputs) => {
     ctx.log(`HTTP ${method} ${url} -> ${resp.status}`, 'info', node.id);
     return ok(resp.status < 400 ? 'then' : 'failed', { status: resp.status, body: respBody, json: parsed, error: '' });
   } catch (e) {
+    if (isStopError(e)) throw e;
     ctx.log(`HTTP 请求失败: ${e.message}`, 'error', node.id);
     return ok('failed', { status: 0, body: '', json: null, error: e.message });
   }
@@ -82,6 +83,7 @@ HANDLERS['system.run_program'] = async (ctx, node, p, inputs) => {
       stdout: out.stdout.slice(-10000), stderr: out.stderr.slice(-5000),
     });
   } catch (e) {
+    if (isStopError(e)) throw e;
     ctx.log(`运行程序失败: ${e.message}`, 'error', node.id);
     return ok('failed', { exitCode: -1, stdout: '', stderr: e.message });
   }
@@ -90,23 +92,24 @@ HANDLERS['system.run_program'] = async (ctx, node, p, inputs) => {
 HANDLERS['system.notify'] = async (ctx, node, p) => {
   const message = ctx.render(text(p.message, '任务完成'));
   ctx.log(message, text(p.level, 'success'), node.id);
-  if (boolean(p.beep)) {
-    try { await ctx.host.beep(); } catch { /* ignore */ }
+  if (!ctx.dryRun && boolean(p.beep)) {
+    try { await ctx.host.beep(); } catch (e) { if (isStopError(e)) throw e; ctx.log(e.message, 'warn', node.id); }
   }
   return ok('then');
 };
 
 HANDLERS['system.clipboard_set'] = async (ctx, node, p, inputs) => {
   const raw = inputs.text !== null && inputs.text !== undefined && inputs.text !== '' ? inputs.text : p.text;
-  await ctx.host.setClipboard(ctx.render(text(raw)));
+  if (!ctx.dryRun) await ctx.host.setClipboard(ctx.render(text(raw)));
   return ok('then');
 };
 
 HANDLERS['system.clipboard_get'] = async (ctx) => (
-  new Result(null, { text: await ctx.host.getClipboard() })
+  new Result(null, { text: ctx.dryRun ? '' : await ctx.host.getClipboard() })
 );
 
 HANDLERS['system.schedule_run'] = async (ctx, node, p, inputs) => {
+  require('../../shared/auto-task-contract').conflictSettings(p);
   const enabledRaw = inputs.enabled !== undefined && inputs.enabled !== null ? inputs.enabled : true;
   if (!boolean(enabledRaw, true)) {
     ctx.log('定时再运行开关未开启，跳过建立定时任务', 'info', node.id);
@@ -148,6 +151,7 @@ HANDLERS['system.schedule_run'] = async (ctx, node, p, inputs) => {
       runAt: Math.round(targetMs),
       minDelaySeconds: minDelaySec,
       replaceExisting: boolean(p.replaceExisting, true),
+      conflict_policy: p.conflict_policy, wait_limit_sec: p.wait_limit_sec,
       reason,
     });
     ctx.log(`⏰ 已建立定时再生产任务：将于 ${runAtText}（约 ${Math.round(finalDelaySec / 60)} 分钟 / ${finalDelaySec} 秒后）自动运行 — ${reason}`, 'success', node.id);
@@ -158,6 +162,7 @@ HANDLERS['system.schedule_run'] = async (ctx, node, p, inputs) => {
       delaySeconds: res?.delay_sec || finalDelaySec,
     });
   } catch (e) {
+    if (isStopError(e)) throw e;
     ctx.log(`建立定时任务失败：${e.message || e}`, 'error', node.id);
     return ok('failed', { scheduleId: '', runAtMs: 0, runAtText: '', delaySeconds: 0 });
   }
@@ -185,6 +190,7 @@ HANDLERS['system.sidecar'] = async (ctx, node, p, inputs) => {
       error: String(res?.error || ''),
     });
   } catch (e) {
+    if (isStopError(e)) throw e;
     ctx.log(`Sidecar ${action}(${id}) 失败: ${e.message}`, 'error', node.id);
     return ok('failed', { ok: false, status: 'error', pid: 0, health: null, error: e.message || String(e) });
   }

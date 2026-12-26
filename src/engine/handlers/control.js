@@ -1,14 +1,16 @@
 'use strict';
 
-const { NodeError, Result, ok } = require('../primitives');
+const { NodeError, isStopError, StopRun, Result, ok } = require('../primitives');
 const { num, integer, boolean, text, parseRegion, safeName, extractJson } = require('../../shared/util');
 const { evaluate, isExpr, exprSource } = require('../../shared/expr');
-const { buildScanChecks, evalWhen } = require('../scan-utils');
+const { buildScanChecks, evalWhen, scanFrame } = require('../scan-utils');
 const { findText: matchText, extractNumber } = require('../ocr');
 const {
   regionOf, regionToStr, fmtImageResult, coordsOf,
   focusIfNeeded, requireAsset, captureOrThrow, tryCapture, ocrCapture, evalVerify,
 } = require('./common');
+
+const { createInputOwner } = require('../input-owner');
 
 const HANDLERS = {};
 
@@ -104,6 +106,7 @@ HANDLERS['control.subflow'] = async (ctx, node, p, inputs) => {
   const overrides = (p.options && typeof p.options === 'object' && !Array.isArray(p.options)) ? p.options : null;
   const subExecMode = text(p.executionMode, 'inherit').trim();
   const outcome = await ctx.runSubflow(fid, overrides, { executionMode: subExecMode });
+  if (outcome.status === 'stopped') throw new StopRun('stopped', outcome.error || '子流程已停止');
   if (outcome.status === 'success') return ok('success', { status: 'success', steps: outcome.steps || 0, error: '' });
   const errMsg = String(outcome.error || `子流程返回状态: ${outcome.status || 'failed'}`);
   ctx.runtime.lastError = errMsg;
@@ -147,9 +150,9 @@ HANDLERS['control.reactor'] = async (ctx, node, p) => {
   const exitExprCode = exitExprRaw ? (isExpr(exitExprRaw) ? exprSource(exitExprRaw) : exitExprRaw) : '';
   let rules = p.rules;
   if (typeof rules === 'string') {
-    try { rules = JSON.parse(rules); } catch { rules = []; }
+    try { rules = JSON.parse(rules); } catch { throw new NodeError('rules 必须是合法 JSON 数组'); }
   }
-  if (!Array.isArray(rules)) rules = [];
+  if (!Array.isArray(rules)) throw new NodeError('rules 必须是数组');
 
   const captureModeRaw = text(p.captureMode, 'inherit').trim();
   const captureMode = captureModeRaw === 'inherit'
@@ -161,25 +164,7 @@ HANDLERS['control.reactor'] = async (ctx, node, p) => {
   const { nativeChecks, specList } = await buildScanChecks(ctx, rules);
   const cooldownMap = new Map();
   const hitCounts = {};
-  const heldKeys = new Map(); // key -> timer
-
-  const releaseKeyNow = async (k) => {
-    const t = heldKeys.get(k);
-    if (t) { clearTimeout(t); heldKeys.delete(k); }
-    if (!ctx.dryRun && (typeof ctx.dispatchKey === 'function' || typeof ctx.host.key === 'function')) {
-      try {
-        if (typeof ctx.dispatchKey === 'function') await ctx.dispatchKey(k, 'up', 0, 1);
-        else await ctx.host.key(k, 'up', 0, 1, useScancode);
-      } catch { /* ignore */ }
-    }
-  };
-
-  const releaseAllHeldKeys = async () => {
-    const keys = [...heldKeys.keys()];
-    for (const k of keys) {
-      await releaseKeyNow(k);
-    }
-  };
+  const inputsHeld = createInputOwner(ctx);
 
   const startMs = Date.now();
   let lastStatsAt = startMs;
@@ -197,30 +182,9 @@ HANDLERS['control.reactor'] = async (ctx, node, p) => {
         break;
       }
 
-      let scanResults = {};
-      if (nativeChecks.length > 0 && typeof ctx.host.scan === 'function') {
-        let scanRes;
-        if (typeof ctx.effectiveInputMode === 'function' && ctx.effectiveInputMode() === 'cdp' && typeof ctx.host.cdpScan === 'function') {
-          scanRes = await ctx.host.cdpScan(ctx.cdpConfig(), { region, checks: nativeChecks });
-        } else {
-          let hwnd = 0;
-          if (!ctx.dryRun || ctx.window || ctx.windowTitle()) {
-            const win = await ctx.resolveWindow();
-            hwnd = win?.hwnd || 0;
-          }
-          let effMode = captureMode;
-          if (typeof ctx.effectiveInputMode === 'function' && ctx.effectiveInputMode() === 'background_msg' && effMode === 'auto') {
-            effMode = 'background';
-          }
-          scanRes = await ctx.host.scan({
-            hwnd,
-            mode: effMode,
-            region,
-            checks: nativeChecks,
-          });
-        }
-        scanResults = (scanRes && scanRes.results) ? scanRes.results : {};
-      }
+      const { results: scanResults } = await scanFrame(ctx, nativeChecks, {
+        mode: captureMode, region, ephemeral: true,
+      });
 
       ticks += 1;
       const scope = ctx.evalScope({ scan: scanResults });
@@ -230,6 +194,7 @@ HANDLERS['control.reactor'] = async (ctx, node, p) => {
         try {
           shouldExit = Boolean(evaluate(exitExprCode, scope));
         } catch (e) {
+          if (isStopError(e)) throw e;
           throw new NodeError(`退出表达式错误：${e.message}`);
         }
         if (shouldExit) {
@@ -281,31 +246,11 @@ HANDLERS['control.reactor'] = async (ctx, node, p) => {
             } else if (k && typeof ctx.host.key === 'function') {
               await ctx.host.key(k, 'press', num(act.hold_ms, 30) / 1000, 1, useScancode);
             }
-          } else if (aKind === 'key_down') {
+          } else if (['key_down', 'key_up', 'hold_key'].includes(aKind)) {
             const k = text(act.key, '').trim();
-            if (k && (typeof ctx.dispatchKey === 'function' || typeof ctx.host.key === 'function')) {
-              heldKeys.set(k, null);
-              if (typeof ctx.dispatchKey === 'function') await ctx.dispatchKey(k, 'down', 0, 1);
-              else await ctx.host.key(k, 'down', 0, 1, useScancode);
-            }
-          } else if (aKind === 'key_up') {
-            const k = text(act.key, '').trim();
-            if (k) await releaseKeyNow(k);
-          } else if (aKind === 'hold_key') {
-            const k = text(act.key, '').trim();
-            const holdMs = Math.max(20, num(act.hold_ms, 200));
-            if (k && (typeof ctx.dispatchKey === 'function' || typeof ctx.host.key === 'function')) {
-              if (heldKeys.has(k)) {
-                const prev = heldKeys.get(k);
-                if (prev) clearTimeout(prev);
-              } else if (typeof ctx.dispatchKey === 'function') {
-                await ctx.dispatchKey(k, 'down', 0, 1);
-              } else {
-                await ctx.host.key(k, 'down', 0, 1, useScancode);
-              }
-              const timer = setTimeout(() => { void releaseKeyNow(k); }, holdMs);
-              heldKeys.set(k, timer);
-            }
+            if (!k) throw new NodeError('按键不能为空');
+            if (aKind === 'key_up') await inputsHeld.release('key', k);
+            else await inputsHeld.press('key', k, { inputMode: act.inputMode }, aKind === 'hold_key' ? Math.max(20, num(act.hold_ms, 200)) : 0);
           } else if (aKind === 'combo') {
             const combo = text(act.combo, '').trim();
             if (combo && typeof ctx.dispatchCombo === 'function') {
@@ -350,7 +295,7 @@ HANDLERS['control.reactor'] = async (ctx, node, p) => {
       }
     }
   } finally {
-    await releaseAllHeldKeys();
+    await inputsHeld.cleanup();
   }
 
   const totalSec = Math.max(0.001, (Date.now() - startMs) / 1000);

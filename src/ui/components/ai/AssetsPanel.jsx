@@ -341,7 +341,7 @@ export default function AssetsPanel({ assets = [], onRefresh, onOpenScreenshot, 
                     </div>
                     <div className="field flex-1">
                       <label>文件名前缀</label>
-                      <input className="input" value={pyrPrefix} onChange={(e) => setPyrPrefix(e.target.value)} placeholder="xysg_z7" />
+                      <input className="input" value={pyrPrefix} onChange={(e) => setPyrPrefix(e.target.value)} placeholder="region_z7" />
                     </div>
                   </div>
                   <div className="field">

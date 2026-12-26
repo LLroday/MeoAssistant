@@ -1,5 +1,7 @@
 'use strict';
 
+const { inspectChecks, assertCheckResults } = require('../shared/scan-contract');
+const { isStopError } = require('./primitives');
 const { evaluate, isExpr, exprSource } = require('../shared/expr');
 const { num, integer, boolean, text } = require('../shared/util');
 const {
@@ -26,7 +28,12 @@ function copyColorPredParams(when, chk) {
  * Convert a list of condition specs ({ id, when }) into native winhelper `scan` checks.
  * Returns { nativeChecks, specList } where each specList item preserves { id, when, isNative }.
  */
-async function buildScanChecks(ctx, items) {
+async function buildScanChecks(ctx, items, options = {}) {
+  const problems = inspectChecks(items, options);
+  if (problems.length) throw new Error(problems.join('，'));
+  if (!ctx.window && ctx.flow?.target?.reference_width && ctx.effectiveInputMode?.() !== 'cdp' && !ctx.dryRun) {
+    await ctx.resolveWindow?.();
+  }
   const nativeChecks = [];
   const specList = [];
   const sc = typeof ctx?.getCoordScale === 'function' ? ctx.getCoordScale(ctx.window) : null;
@@ -34,9 +41,9 @@ async function buildScanChecks(ctx, items) {
   for (let i = 0; i < (items || []).length; i += 1) {
     const item = items[i];
     if (!item || item.enabled === false) continue;
-    const id = String(item.id || `chk_${i}`);
+    const id = String(item.id ?? `chk_${i}`);
     const when = item.when || item;
-    const kind = String(when.kind || when.type || 'always').toLowerCase();
+    const kind = String(when.kind || when.type || '').toLowerCase();
     if (kind === 'always' || kind === 'expr') {
       specList.push({ id, item, when, kind, isNative: false });
       continue;
@@ -57,10 +64,16 @@ async function buildScanChecks(ctx, items) {
       chk.region = toPhysicalRegion(text(when.region, ''), sc);
     } else if (kind === 'template') {
       const assetName = text(when.asset || when.image, '').trim();
-      if (!assetName) continue;
+      if (!assetName) throw new Error(id + ' 缺少模板');
       if (typeof ctx.asset === 'function') {
-        const asset = await ctx.asset(assetName);
-        if (!asset || !asset.base64) continue;
+        let asset;
+        try { asset = await ctx.asset(assetName); }
+        catch (e) {
+          if (isStopError(e)) throw e;
+          problems.push(id + ' 无法读取模板 ' + assetName + ' ' + e.message);
+          continue;
+        }
+        if (!asset?.base64) { problems.push(id + ' 找不到模板素材 ' + assetName); continue; }
         chk.image = asset.base64;
         chk.templateKey = `${asset.name}:${asset.mtime || 0}`;
       } else {
@@ -210,11 +223,12 @@ async function buildScanChecks(ctx, items) {
       if (when.threshold !== undefined) chk.threshold = num(when.threshold, 0.82);
       if (when.minRms !== undefined) chk.minRms = num(when.minRms, 0.01);
     } else {
-      continue;
+      throw new Error(id + ' 未实现 kind ' + kind);
     }
     nativeChecks.push(chk);
     specList.push({ id, item, when, kind, isNative: true });
   }
+  if (problems.length) throw new Error(problems.join('，'));
   return { nativeChecks, specList };
 }
 
@@ -239,19 +253,56 @@ function evalWhen(spec, scanResults, scope) {
       try {
         const code = isExpr(raw) ? exprSource(raw) : raw;
         matched = Boolean(evaluate(code, scope));
-      } catch {
-        matched = false;
+      } catch (e) {
+        if (isStopError(e)) throw e;
+        throw new Error(id + " 表达式无效 " + e.message);
       }
     }
   } else if (isNative) {
-    const r = scanResults && scanResults[id];
+    assertCheckResults([spec], scanResults);
+    const r = scanResults[id];
     matched = Boolean(r && (r.matched ?? r.found));
   }
   if (when.negate) matched = !matched;
   return matched;
 }
 
+// One route for SDK, watcher, reactor and blueprint checks. Only callers retaining a
+// capture explicitly may request a persistent frame.
+async function scanFrame(ctx, nativeChecks, opts = {}) {
+  if (!nativeChecks.length) return { results: {}, capture_ms: 0, total_ms: 0, width: 0, height: 0 };
+  const input = ctx.effectiveInputMode?.() || 'foreground';
+  const cdp = input === 'cdp';
+  const win = cdp ? ctx.window : await ctx.resolveWindow?.();
+  const sc = ctx.getCoordScale?.(win);
+  const common = {
+    checks: nativeChecks,
+    ephemeral: opts.ephemeral !== false,
+    region: toPhysicalRegion(text(opts.region, ''), sc),
+  };
+  let mode = text(opts.mode || opts.captureMode, ctx.flow?.settings?.capture_mode || ctx.settings?.capture_mode || 'auto');
+  if (input === 'background_msg' && mode === 'auto') mode = 'background';
+  let result;
+  if (cdp) {
+    if (!ctx.host?.cdpScan) throw new Error('浏览器目标不支持画面检测');
+    result = await ctx.host.cdpScan(ctx.cdpConfig(), common);
+  } else {
+    if (!ctx.host?.scan) throw new Error('当前宿主未提供画面检测');
+    result = await ctx.host.scan({ ...common, mode, hwnd: win?.hwnd || 0 });
+  }
+  if (!result?.results || result.ok === false) throw new Error(result?.error || '画面检测未返回结果');
+  assertCheckResults(nativeChecks, result.results);
+  return {
+    ...result, results: scaleScanResults(result.results, sc),
+    width: Number(sc?.active ? sc.refW : result.width || win?.client_width || 0),
+    height: Number(sc?.active ? sc.refH : result.height || win?.client_height || 0),
+    roi_width: Number(result.roi_width || result.width || 0),
+    roi_height: Number(result.roi_height || result.height || 0),
+  };
+}
+
 module.exports = {
+  scanFrame,
   buildScanChecks,
   evalWhen,
   scaleScanResults,

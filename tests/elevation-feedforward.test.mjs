@@ -194,7 +194,10 @@ test('createAltitudeController: DEM feedforward climb, valley descent with hyste
   assert.equal(ctrl.visualPreClimbs, 1);
 });
 
-test('followRoute: end-to-end DEM cliff climb + valley descent and visual pre-climb while flying forward', async () => {
+test('followRoute: end-to-end DEM cliff climb + valley descent and visual pre-climb while flying forward', async t => {
+  // Motion advances by one simulated tick. Use the same time base for controller cooldowns.
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   const calls = { ascend: [], descend: [], adjustEvents: [] };
   let x = 0;
   let moving = false;
@@ -215,6 +218,7 @@ test('followRoute: end-to-end DEM cliff climb + valley descent and visual pre-cl
       for (let i = 0; i < 60 && !stopped; i += 1) {
         ticks += 1;
         state.tick = ticks;
+        now += 1000 / _hz;
         if (moving) x += 35;
         await tickFn(state);
       }
@@ -249,7 +253,7 @@ test('followRoute: end-to-end DEM cliff climb + valley descent and visual pre-cl
     actuator: mockActuator,
     altitudeControl: false, // isolate GAP-103 proactive controls
     sampleElevation,
-    demCooldownMs: 300, // short cooldown for fast synthetic tick test (wait: Date.now() ticks fast, so use small step)
+    demCooldownMs: 300,
     initialAglM: 15,
     demTargetAglM: 20,
     demClimbMarginM: 8,
@@ -258,12 +262,7 @@ test('followRoute: end-to-end DEM cliff climb + valley descent and visual pre-cl
     visualPreClimbTicks: 2,
     visualPreClimbCooldownMs: 400,
     visualProbeEvery: 1,
-    getPose: async () => {
-      // Advance real clock slightly only when needed? Instead sleep 20ms would slow test;
-      // wait — evaluateFeedforward checks Date.now(), so let's keep test fast (~350ms total) with tiny real delay in getPose.
-      await new Promise((r) => setTimeout(r, 15));
-      return { found: true, x, y: 0, heading: 90 };
-    },
+    getPose: async () => ({ found: true, x, y: 0, heading: 90 }),
     forwardProbe: async () => {
       probeStep += 1;
       // Inject an unmapped ridge visual cue around x=700..780

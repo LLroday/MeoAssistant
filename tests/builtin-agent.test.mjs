@@ -9,6 +9,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const { listenHttp } = require('../src/backend/http/listen');
 const llm = require('../src/backend/llm');
 const { createConfigStore } = require('../src/backend/config');
 const { createProviderCatalog } = require('../src/backend/provider-catalog');
@@ -162,7 +163,7 @@ test('LLM Live SSE Streaming: handles chunked Chinese UTF-8, reasoning_content, 
     }, 5);
   });
 
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  await listenHttp(srv, '127.0.0.1');
   const port = srv.address().port;
   try {
     const provider = { kind: 'openai', base_url: `http://127.0.0.1:${port}/v1`, api_key: 'sk-test', model: 'mock-model-a' };
@@ -458,7 +459,7 @@ test('Cindy Provider Catalog & Multi-Model Config: 47 presets, model enrichment,
     res.end('not found');
   });
 
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  await listenHttp(srv, '127.0.0.1');
   const port = srv.address().port;
 
   try {
@@ -606,7 +607,7 @@ test('HTTP Router :param support & /api/agent/sessions/:id CRUD routes work end-
       res.end(JSON.stringify({ detail: `not found: ${req.method} ${url.pathname}` }));
     }
   });
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  await listenHttp(srv, '127.0.0.1');
   const base = `http://127.0.0.1:${srv.address().port}`;
 
   try {
@@ -750,7 +751,7 @@ test('P1 eval_flow_snippet (read-only sandbox) & P2 OpenAI Responses API + SSRF-
     res.writeHead(404);
     res.end('not found');
   });
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  await listenHttp(srv, '127.0.0.1');
   const port = srv.address().port;
 
   try {

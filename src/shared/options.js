@@ -2,6 +2,8 @@
 
 const { num, boolean, text } = require('./util');
 
+const { strategyValues } = require('./catalog-extension');
+
 const VALID_OPTION_TYPES = new Set([
   'select', 'number', 'boolean', 'string', 'text', 'region', 'key', 'flow', 'asset',
   'priority_list', 'strategy_list', 'plan_list',
@@ -51,9 +53,7 @@ function normalizeStrategyList(raw, fallback) {
           id: `s_${idx}_${name}`,
           name,
           enabled: true,
-          requireFullQueue: false,
-          minMaterialCount: 0,
-          maxProductStock: 0,
+          ...strategyValues(),
         } : null;
       }
       if (!item || typeof item !== 'object') return null;
@@ -63,9 +63,7 @@ function normalizeStrategyList(raw, fallback) {
         id: String(item.id || `s_${idx}_${name}`),
         name,
         enabled: item.enabled !== false,
-        requireFullQueue: Boolean(item.requireFullQueue),
-        minMaterialCount: Math.max(0, num(item.minMaterialCount, 0)),
-        maxProductStock: Math.max(0, num(item.maxProductStock, 0)),
+        ...strategyValues(item),
         ...(item.category ? { category: String(item.category) } : {}),
       };
     })
@@ -220,107 +218,7 @@ function splitOverrides(flow, overrides = null) {
   return { optionOverrides, paramOverrides };
 }
 
-function escapeRegExp(s) {
-  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function replaceRefInString(str, rx, toPrefix) {
-  if (typeof str !== 'string' || !str) return str;
-  return str.replace(rx, `${toPrefix}.$1`);
-}
-
-function replaceRefDeep(val, rx, toPrefix) {
-  if (typeof val === 'string') return replaceRefInString(val, rx, toPrefix);
-  if (Array.isArray(val)) return val.map((item) => replaceRefDeep(item, rx, toPrefix));
-  if (val && typeof val === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(val)) {
-      out[k] = replaceRefDeep(v, rx, toPrefix);
-    }
-    return out;
-  }
-  return val;
-}
-
-/**
- * Rewrite opt.<key> <-> param.<key> references across a flow (mutates flow in place).
- */
-function rewriteConfigRef(flow, key, fromPrefix, toPrefix) {
-  const k = String(key || '').trim();
-  if (!flow || !k || !fromPrefix || !toPrefix || fromPrefix === toPrefix) return flow;
-  const escaped = escapeRegExp(k);
-  const rx = new RegExp(`(?<![A-Za-z0-9_$\\u4e00-\\u9fa5.])${escapeRegExp(fromPrefix)}\\.(${escaped})(?![A-Za-z0-9_$\\u4e00-\\u9fa5])`, 'gu');
-
-  if (Array.isArray(flow.nodes)) {
-    for (const node of flow.nodes) {
-      if (!node || typeof node !== 'object') continue;
-      if (node.values && typeof node.values === 'object') {
-        node.values = replaceRefDeep(node.values, rx, toPrefix);
-      }
-      if (fromPrefix === 'opt' && toPrefix === 'param' && node.type === 'var.option' && String(node.values?.key || '').trim() === k) {
-        node.type = 'var.param';
-      } else if (fromPrefix === 'param' && toPrefix === 'opt' && node.type === 'var.param' && String(node.values?.key || '').trim() === k) {
-        node.type = 'var.option';
-      }
-    }
-  }
-  if (flow.target && typeof flow.target.window_title === 'string') {
-    flow.target.window_title = replaceRefInString(flow.target.window_title, rx, toPrefix);
-  }
-  if (typeof flow.script === 'string') {
-    flow.script = replaceRefInString(flow.script, rx, toPrefix);
-  }
-  if (Array.isArray(flow.watchers)) {
-    for (const w of flow.watchers) {
-      if (w && w.when && typeof w.when === 'object') {
-        w.when = replaceRefDeep(w.when, rx, toPrefix);
-      }
-    }
-  }
-  return flow;
-}
-
-/**
- * Move a schema item between flow.options (运行策略) and flow.params (流程参数),
- * moving saved default values and rewriting references throughout the flow.
- */
-function reclassifyFlowConfig(flow, key, toTier) {
-  const k = String(key || '').trim();
-  if (!flow || !k) return { ok: false, error: '缺少 key' };
-  const target = toTier === 'param' ? 'param' : 'option';
-  flow.options = Array.isArray(flow.options) ? flow.options : [];
-  flow.params = Array.isArray(flow.params) ? flow.params : [];
-  flow.option_values = (flow.option_values && typeof flow.option_values === 'object' && !Array.isArray(flow.option_values))
-    ? flow.option_values : {};
-  flow.param_values = (flow.param_values && typeof flow.param_values === 'object' && !Array.isArray(flow.param_values))
-    ? flow.param_values : {};
-
-  if (target === 'param') {
-    const idx = flow.options.findIndex((o) => String(o?.key || '').trim() === k);
-    if (idx < 0) return { ok: false, error: `运行策略中不存在 ${k}` };
-    const [item] = flow.options.splice(idx, 1);
-    flow.params = flow.params.filter((p) => String(p?.key || '').trim() !== k);
-    flow.params.push(item);
-    if (Object.prototype.hasOwnProperty.call(flow.option_values, k)) {
-      flow.param_values[k] = flow.option_values[k];
-      delete flow.option_values[k];
-    }
-    rewriteConfigRef(flow, k, 'opt', 'param');
-    return { ok: true, item, from: 'option', to: 'param' };
-  }
-
-  const idx = flow.params.findIndex((p) => String(p?.key || '').trim() === k);
-  if (idx < 0) return { ok: false, error: `流程参数中不存在 ${k}` };
-  const [item] = flow.params.splice(idx, 1);
-  flow.options = flow.options.filter((o) => String(o?.key || '').trim() !== k);
-  flow.options.push(item);
-  if (Object.prototype.hasOwnProperty.call(flow.param_values, k)) {
-    flow.option_values[k] = flow.param_values[k];
-    delete flow.param_values[k];
-  }
-  rewriteConfigRef(flow, k, 'param', 'opt');
-  return { ok: true, item, from: 'param', to: 'option' };
-}
+const { rewriteConfigRef, reclassifyFlowConfig } = require('./config-tier');
 
 module.exports = {
   VALID_OPTION_TYPES,

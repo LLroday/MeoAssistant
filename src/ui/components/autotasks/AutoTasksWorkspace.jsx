@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Power } from 'lucide-react';
+import { pickTaskFields } from '../../../shared/auto-task-contract.js';
+import { useWriteQueue } from '../../state/useWriteQueue.js';
 import { api } from '../../api.js';
 import { formatDuration, uid } from '../../helpers.js';
 import { resolveInitialOptionValues } from '../common/OptionForm.jsx';
 import AutoTasksOverview from './AutoTasksOverview.jsx';
 import AutoTaskEditor from './AutoTaskEditor.jsx';
 import QuickAutoTaskConfigModal from './QuickAutoTaskConfigModal.jsx';
+import ExecutionPlan from './ExecutionPlan.jsx';
+import TableBatch from './TableBatch.jsx';
 import {
   TASK_COLORS,
   computeTaskExecPlan,
@@ -62,11 +66,19 @@ export default function AutoTasksWorkspace({
   const [dragOverIdx, setDragOverIdx] = useState(null);
   const [collapsedParents, setCollapsedParents] = useState(loadCollapsedParents);
   const [quickConfigTaskId, setQuickConfigTaskId] = useState('');
+  const [planTaskId, setPlanTaskId] = useState('');
+  const [tableOpen, setTableOpen] = useState(false);
 
   // Lazy cache for full flow definitions (to render OptionForm per queue step)
   const [flowDetailCache, setFlowDetailCache] = useState({});
   const [flowLoadErrors, setFlowLoadErrors] = useState({});
   const loadingFlowIdsRef = useRef(new Set());
+
+  const sharedWrites = useWriteQueue(async (flowId, nextVals) => {
+    const saved = await api.saveOptionValues(flowId, nextVals);
+    if (!saved?.flow) throw new Error('缺少策略写入确认');
+    setFlowDetailCache(prev => ({ ...prev, [flowId]: saved.flow }));
+  }, toast);
 
   const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
   const flowMap = useMemo(() => new Map(flows.map((f) => [f.id, f])), [flows]);
@@ -176,6 +188,7 @@ export default function AutoTasksWorkspace({
         tasks: res.tasks,
         active_executions: Array.isArray(res.active_executions) ? res.active_executions : [],
         pending_shutdown: res.pending_shutdown || null,
+        storage_error: res.storage_error || '',
       });
     }
   }, [onSnapshotChange]);
@@ -236,21 +249,10 @@ export default function AutoTasksWorkspace({
 
   const handleSave = useCallback(async (overrideDraft = null) => {
     const target = overrideDraft || draft;
-    if (!target?.id) return null;
+    if (!target?.id || !await sharedWrites.flush()) return null;
     setSaving(true);
     try {
-      const res = await api.updateAutoTask(target.id, {
-        name: target.name,
-        description: target.description,
-        kind: target.kind,
-        parent_id: target.parent_id,
-        color: target.color,
-        enabled: target.enabled,
-        execution_mode: ['local', 'child_session', 'follow_flow'].includes(target.execution_mode) ? target.execution_mode : 'local',
-        trigger: target.trigger,
-        steps: target.steps,
-        post_action: target.post_action,
-      });
+      const res = await api.updateAutoTask(target.id, pickTaskFields(target));
       applyServerSnapshot(res);
       if (res?.task) {
         setDraft(structuredClone(res.task));
@@ -300,11 +302,16 @@ export default function AutoTasksWorkspace({
   const handleRunTaskById = useCallback(async (task, e) => {
     e?.stopPropagation?.();
     if (!task?.id) return;
+    if (!await sharedWrites.flush()) return;
     let effectiveTask = task;
     if (draft?.id === task.id && dirty) {
       const saved = await handleSave();
       if (!saved) return;
       effectiveTask = saved;
+    }
+    if (effectiveTask.table_batch && effectiveTask.state?.execution_progress) {
+      setPlanTaskId(effectiveTask.id);
+      return;
     }
     const plan = inspectTaskExecPlan(effectiveTask);
     try {
@@ -367,6 +374,10 @@ export default function AutoTasksWorkspace({
   const handleExportTask = useCallback(async (task, e) => {
     e?.stopPropagation?.();
     if (!task?.id) return;
+    if (task.table_batch) {
+      setPlanTaskId(task.id);
+      return;
+    }
     if (draft?.id === task.id && dirty) {
       const saved = await handleSave();
       if (!saved) return;
@@ -423,6 +434,7 @@ export default function AutoTasksWorkspace({
   const handleCancelShutdown = useCallback(async () => {
     try {
       const res = await api.cancelSystemShutdown();
+      if (res?.ok !== true) throw new Error(res?.error || '系统未确认取消关机');
       applyServerSnapshot(res);
       toast?.('已取消系统关机倒计时', 'success');
     } catch (e) {
@@ -430,8 +442,18 @@ export default function AutoTasksWorkspace({
     }
   }, [applyServerSnapshot, toast]);
 
+  const handlePlan = useCallback((task, e) => {
+    e?.stopPropagation?.();
+    if (dirty || saving || ['error', 'saving'].includes(sharedWrites.status())) {
+      toast?.('请先保存队列与共享策略，再查看执行清单', 'warn');
+      return;
+    }
+    setPlanTaskId(task.id);
+  }, [dirty, saving, sharedWrites, toast]);
+
   const handleResetCheckpoint = useCallback(async (taskId, e) => {
     e?.stopPropagation?.();
+    if (!window.confirm('这会清除断点与可补跑清单，保留历史记录。下次运行会重做已完成项。已核实现场并重置？')) return;
     try {
       const res = await api.resetAutoTaskCheckpoint(taskId);
       applyServerSnapshot(res);
@@ -447,16 +469,6 @@ export default function AutoTasksWorkspace({
       const next = { ...prev, [taskId]: !prev[taskId] };
       try { localStorage.setItem(AT_COLLAPSE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
       return next;
-    });
-  }, []);
-
-  const handleSaveFlowOptions = useCallback(async (flowId, nextVals) => {
-    if (!flowId) return;
-    await api.saveOptionValues(flowId, nextVals);
-    setFlowDetailCache((prev) => {
-      const cur = prev[flowId];
-      if (!cur) return prev;
-      return { ...prev, [flowId]: { ...cur, option_values: { ...(cur.option_values || {}), ...nextVals } } };
     });
   }, []);
 
@@ -690,6 +702,9 @@ export default function AutoTasksWorkspace({
 
   return (
     <div className="at-workspace">
+      {snapshot.storage_error && <div role="alert" className="at-shutdown-banner">
+        调度已暂停，{snapshot.storage_error}。请检查存储空间、文件与访问权限，恢复后重启助手并核实执行清单。
+      </div>}
       {pendingShutdown && (
         <div className="at-shutdown-banner">
           <div className="row gap-8">
@@ -697,6 +712,7 @@ export default function AutoTasksWorkspace({
             <span>
               <strong>系统自动关机倒计时中</strong>（由「{pendingShutdown.task_name}」触发）：
               剩余 <b>{formatDuration(Math.max(0, pendingShutdown.execute_at - now))}</b>
+              {pendingShutdown.cancel_error && <span role="alert"> · 上次取消失败，{pendingShutdown.cancel_error}，请重试</span>}
             </span>
           </div>
           <button type="button" className="btn small danger" onClick={handleCancelShutdown}>
@@ -708,6 +724,7 @@ export default function AutoTasksWorkspace({
       {!isEditing ? (
         <AutoTasksOverview
           tasks={tasks}
+          onOpenTable={() => setTableOpen(true)}
           treeItems={treeItems}
           taskMap={taskMap}
           activeExecutions={activeExecutions}
@@ -726,6 +743,7 @@ export default function AutoTasksWorkspace({
           projects={projects}
           projectMap={projectMap}
           handleResetCheckpoint={handleResetCheckpoint}
+          handlePlan={handlePlan}
           toggleCollapseParent={toggleCollapseParent}
           onOpenQuickConfig={(taskId, e) => {
             e?.stopPropagation?.();
@@ -816,15 +834,27 @@ export default function AutoTasksWorkspace({
           toggleStepExpand={toggleStepExpand}
           ensureFlowLoaded={ensureFlowLoaded}
           handleResetCheckpoint={handleResetCheckpoint}
+          handlePlan={handlePlan}
           selectedServerTask={selectedServerTask}
           toggleCollapseParent={toggleCollapseParent}
-          onSaveFlowOptions={handleSaveFlowOptions}
+          sharedWrites={sharedWrites}
           onOpenRouteStudio={onOpenRouteStudio}
           onOpenRunLogs={onOpenRunLogs}
           onToggleChildPreview={onToggleChildPreview}
         />
       )}
 
+      {tableOpen && <TableBatch flows={flows} close={() => setTableOpen(false)} created={result => {
+        applyServerSnapshot(result);
+        setTableOpen(false);
+        setPlanTaskId(result.task_id);
+        toast?.('已创建 ' + result.count + ' 行的手动队列，尚未运行', 'success');
+      }}/>}
+      {planTaskId && taskMap.has(planTaskId) && (
+        <ExecutionPlan key={planTaskId} task={taskMap.get(planTaskId)} taskMap={taskMap}
+          onClose={() => setPlanTaskId('')} onApply={applyServerSnapshot} onLogs={onOpenRunLogs}
+          openChild={openEditorFor} onReset={handleResetCheckpoint} toast={toast} />
+      )}
       {quickConfigTaskId && taskMap.get(quickConfigTaskId) && (
         <QuickAutoTaskConfigModal
           task={taskMap.get(quickConfigTaskId)}
@@ -833,7 +863,7 @@ export default function AutoTasksWorkspace({
           flowDetailCache={flowDetailCache}
           flowLoadErrors={flowLoadErrors}
           ensureFlowLoaded={ensureFlowLoaded}
-          onSaveFlowOptions={handleSaveFlowOptions}
+          sharedWrites={sharedWrites}
           onRunTask={handleRunTaskById}
           onOpenRouteStudio={onOpenRouteStudio}
           onClose={() => setQuickConfigTaskId('')}

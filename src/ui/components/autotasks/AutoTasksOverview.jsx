@@ -1,4 +1,5 @@
 import React from 'react';
+import ScheduleForecast from './ScheduleForecast.jsx';
 import {
   Play, Square, Plus, Trash2, Copy, Download, Upload,
   Clock, Power, AlertTriangle, Loader2, Sparkles, Layers,
@@ -35,6 +36,8 @@ export default function AutoTasksOverview({
   projects = [],
   projectMap = new Map(),
   handleResetCheckpoint = null,
+  handlePlan,
+  onOpenTable,
   toggleCollapseParent = null,
   onOpenQuickConfig = null,
   childOnline,
@@ -81,7 +84,9 @@ export default function AutoTasksOverview({
           </div>
         </div>
 
-        <div className="row gap-8">
+        <div className="row gap-8 flex-wrap">
+          <ScheduleForecast edit={openEditorFor}/>
+          <button type="button" className="btn small" onClick={onOpenTable}>表格队列</button>
           <button type="button" className="btn small" onClick={handleImport} title="支持导入完整分享包 (.meobundle.json) 或轻量队列 (.meoauto.json)">
             <Upload size={13} /> 导入分享包 / 任务
           </button>
@@ -244,7 +249,10 @@ export default function AutoTasksOverview({
                             <span className="at-switch-slider" />
                           </label>
 
-                          {onOpenQuickConfig && stepCount > 0 && (
+                          <button type="button" className="btn tiny" onClick={e => handlePlan(task, e)} title="只读预演已保存的队列，核实逐次结果并补跑">
+                            {task.state?.execution_progress?.incomplete && !exec ? '核实补跑' : '执行清单'}
+                          </button>
+                          {onOpenQuickConfig && !task.table_batch && stepCount > 0 && (
                             <button
                               type="button"
                               className="btn tiny"
@@ -280,7 +288,7 @@ export default function AutoTasksOverview({
                           <button type="button" className="icon-btn tiny" onClick={(e) => handleDuplicateTask(task, e)} title="复制">
                             <Copy size={12} />
                           </button>
-                          <button type="button" className="icon-btn tiny" onClick={(e) => handleExportTask(task, e)} title="打包分享完整资源包 (.meobundle.json)">
+                          <button type="button" className="icon-btn tiny" onClick={(e) => handleExportTask(task, e)} title={task.table_batch ? '导出逐行结果，分享请单独选择基础流程' : '打包分享完整资源包 (.meobundle.json)'}>
                             <Download size={12} />
                           </button>
                           <button type="button" className="icon-btn tiny danger" onClick={(e) => handleDeleteTask(task, e)} title="删除">
@@ -289,6 +297,7 @@ export default function AutoTasksOverview({
                         </div>
                       </div>
 
+                      {task.table_batch && <div className="at-ov-card-desc">本地表格 · {stepCount} 行 · 从执行清单导出结果。分享请单独选择基础流程。</div>}
                       {task.description && <div className="at-ov-card-desc">{task.description}</div>}
 
                       {/* Row 2: Compact metadata & execution environment selector */}
@@ -401,6 +410,7 @@ export default function AutoTasksOverview({
                         <div className="at-active-step-now">
                           当前：{exec.current_step_label || '执行中…'} · 已用时 {formatDuration(Math.max(0, now - exec.started_at))}
                         </div>
+                        {exec.waiting_for && <div role="status" className="muted-sm">等待资源，剩余 {formatDuration(Math.max(0, exec.waiting_until - now))} · {exec.waiting_for}</div>}
                         <div className="at-progress-track">
                           <div className="at-progress-fill" style={{ width: `${Math.min(100, Math.max(8, pct))}%` }} />
                         </div>
@@ -543,9 +553,10 @@ export default function AutoTasksOverview({
                 <div className="at-recent-feed">
                   {recentGlobalRuns.map((r) => {
                     const st = statusBadgeMeta(r.status);
-                    const isFailed = r.status === 'failed' || r.status === 'error';
-                    const failedStep = Array.isArray(r.step_results)
-                      ? (r.step_results.find((sr) => sr.status === 'failed' || sr.status === 'error') || r.step_results[r.step_results.length - 1])
+                    const isFailed = ['failed', 'error', 'partial'].includes(r.status);
+                    const steps = r.steps || r.step_results;
+                    const failedStep = Array.isArray(steps)
+                      ? (steps.find((sr) => sr.status === 'failed' || sr.status === 'error') || steps.at(-1))
                       : null;
                     const taskObj = taskMap.get(r.task_id);
                     const fallbackFlowId = failedStep?.flow_id || taskObj?.steps?.find((s) => s.type === 'flow' && s.flow_id)?.flow_id || '';

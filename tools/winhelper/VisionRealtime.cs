@@ -656,6 +656,7 @@ internal static partial class Program
 
     private static void ReleaseRealtimeScratchBuffers()
     {
+        _scanBgraScratch = null;
         lock (HsvBlobsScratchLock)
         {
             _blobMaskBuf = null;

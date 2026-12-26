@@ -306,6 +306,9 @@ function registerUiGraphRoutes(router) {
           if (cur?.ok) cursorLocked = Boolean(cur.pointerLocked);
         } catch { /* ignore */ }
       }
+      if (body?.prevent_eviction && store.get(project, graphId)?.screens?.[screenId]?.refs?.length >= 12) {
+        throw new Error('该界面的参考图已满，请先确认原有的 12 张截图');
+      }
       const added = store.addScreenRef(project, graphId, screenId, {
         base64,
         format,
@@ -379,6 +382,17 @@ function registerUiGraphRoutes(router) {
     sendJson(ctx.res, 200, res);
   });
 
+  router.add('POST', /^\/api\/ui-graphs\/([^/]+)\/([^/]+)\/adapt$/, async (ctx, match) => {
+    try {
+      const result = await require('../ui-graph-adaptation').adaptUiGraph(ctx.services, {
+        ...await ctx.body(), project: decodeURIComponent(match[1]), graph_id: decodeURIComponent(match[2]),
+      });
+      sendJson(ctx.res, 200, result);
+    } catch (e) {
+      sendError(ctx.res, e.status === 409 ? 409 : 400, e.message || String(e));
+    }
+  });
+
   // Validate graph structure + optional offline confusion-matrix check across reference images
   router.add('POST', /^\/api\/ui-graphs\/([^/]+)\/([^/]+)\/validate$/, async (ctx, match) => {
     const runner = ctx.services.runner;
@@ -412,7 +426,7 @@ function registerUiGraphRoutes(router) {
         target: body?.target,
         windowTitle: body?.window_title || '',
         executionMode: body?.execution_mode || 'local',
-        dryRun: Boolean(body?.dry_run),
+        dryRun: body?.dry_run === undefined ? true : body.dry_run,
         startScreen: body?.start_screen || '',
         maxSteps: body?.max_steps || 12,
         keyMap: body?.key_map || null,

@@ -29,6 +29,14 @@ test('Versioning: package.json uses SemVer and CHANGELOG.md documents the curren
   assert.equal(compareSemver('0.2.0', '0.2.0'), 0);
 });
 
+test('1.0 flow features raise the compatibility floor without changing older or stricter requirements', () => {
+  const spec = { acceptance_rules: [{ id: 'review', type: 'manual', label: '复核结果' }] };
+  assert.equal(inferFlowMinEngineVersion(newFlow({ spec })), '1.0.0');
+  assert.equal(inferFlowMinEngineVersion({ nodes: [{ type: 'vision.ui_control' }] }), '1.0.0');
+  assert.equal(inferFlowMinEngineVersion({ spec: { acceptance_rules: [] } }), '0.1.0');
+  assert.equal(inferFlowMinEngineVersion({ spec, min_engine_version: '1.1.0' }), '1.1.0');
+});
+
 test('Bundle forward-compatibility: exportBundle auto-infers min_engine_version and importBundle warns on older engines', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meo-bundle-ver-'));
   try {

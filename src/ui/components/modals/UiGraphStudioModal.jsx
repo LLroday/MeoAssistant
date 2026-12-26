@@ -11,6 +11,7 @@ import {
   BookMarked, Lock,
 } from 'lucide-react';
 import { api, connectEvents } from '../../api.js';
+import UiGraphAdaptation from './UiGraphAdaptation.jsx';
 import {
   BubbleNode,
   FloatingNeuralEdge,
@@ -300,9 +301,11 @@ function UiGraphStudioInner({
 
   // Validation & Route Test state
   const [validation, setValidation] = useState(null);
+  const [adaptation, setAdaptation] = useState(false);
   const [testTarget, setTestTarget] = useState('');
   const [testStart, setTestStart] = useState('');
   const [testDryRun, setTestDryRun] = useState(true);
+  const [testSession, setTestSession] = useState('local');
   const [testResult, setTestResult] = useState(null);
 
   // Quick Add Screen modal state
@@ -1310,6 +1313,7 @@ function UiGraphStudioInner({
         target: testTarget,
         window_title: windowTitle,
         dry_run: testDryRun,
+        execution_mode: testSession,
         start_screen: testDryRun ? testStart : '',
       });
       setTestResult(res);
@@ -1682,7 +1686,7 @@ function UiGraphStudioInner({
 
   // Canvas keyboard shortcuts: Ctrl+S save, Ctrl+Z undo layout, Ctrl+A select all, Del batch delete, Esc close/clear, V/H tool
   useEffect(() => {
-    if (lightbox) return undefined;
+    if (lightbox || adaptation) return undefined;
     const onKeyDown = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         if (graph && !creatingGraph && !addingScreen) {
@@ -1746,7 +1750,7 @@ function UiGraphStudioInner({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [lightbox, creatingGraph, addingScreen, switcherOpen, nodes.length, selectedNodeIds, selectedEdgeId, graph, project, graphId, handleSaveGraph, handleUndoLayout, handleSelectAll, handleBatchDelete, setSelection, toast]);
+  }, [lightbox, adaptation, creatingGraph, addingScreen, switcherOpen, nodes.length, selectedNodeIds, selectedEdgeId, graph, project, graphId, handleSaveGraph, handleUndoLayout, handleSelectAll, handleBatchDelete, setSelection, toast]);
 
   const updateSelectedScreen = (patch) => {
     if (!selectedScreen || !graph) return;
@@ -2229,6 +2233,15 @@ function UiGraphStudioInner({
             title="结构校验 + 离线参考图混淆矩阵冲突体检"
           >
             <ShieldCheck size={13} /> 冲突体检
+          </button>
+          <button type="button" className="btn small" disabled={busy || !graph || !screenIds.length || recStatus?.recording || layoutSaveState === 'saving'}
+            title="离线对比改版界面并平移锚点与出边坐标"
+            onClick={async () => {
+              if (dirtyPositions) return toast?.('请先保存图谱中的修改', 'warn');
+              await flushPendingLayoutSave();
+              setAdaptation(true);
+            }}>
+            <Crosshair size={13} /> 适配校准
           </button>
           <button
             type="button"
@@ -3379,15 +3392,22 @@ function UiGraphStudioInner({
                       {screenIds.map((sid) => <option key={sid} value={sid}>{graph.screens[sid].name} ({sid})</option>)}
                     </select>
                   </label>
+                  <label className="uigraph-field">
+                    <span>测试环境</span>
+                    <select value={testSession} onChange={(e) => { setTestSession(e.target.value); setTestDryRun(true); setTestResult(null); }}>
+                      <option value="local">本机前台</option>
+                      <option value="child_session">独立子会话</option>
+                    </select>
+                  </label>
                   <label className="uigraph-check">
                     <input type="checkbox" checked={testDryRun} onChange={(e) => setTestDryRun(e.target.checked)} />
                     <span>零输入干跑规划 (dry_run)</span>
                   </label>
                   {testDryRun && (
                     <label className="uigraph-field">
-                      <span>模拟起始界面（留空则识别当前画面）</span>
+                      <span>模拟起始界面{testSession === 'child_session' ? '（必选）' : '（留空则识别当前画面）'}</span>
                       <select value={testStart} onChange={(e) => setTestStart(e.target.value)}>
-                        <option value="">自动识别当前窗口画面</option>
+                        <option value="">{testSession === 'child_session' ? '请选择起始界面' : '自动识别当前窗口画面'}</option>
                         {screenIds.map((sid) => <option key={sid} value={sid}>{graph.screens[sid].name} ({sid})</option>)}
                       </select>
                     </label>
@@ -3537,6 +3557,14 @@ function UiGraphStudioInner({
           title="拖拽调整窗口大小"
         />
       )}
+
+      {adaptation && graph && screenIds.length > 0 && <UiGraphAdaptation key={project + '/' + graphId} graph={graph} selectedIds={selectedNodeIds}
+        onClose={() => setAdaptation(false)} onSaved={g => {
+          setGraph(g);
+          setDirtyPositions(false);
+          setValidation(null);
+          void refreshGraphList();
+        }} />}
 
       {/* HD Lightbox Detail Viewer & Precision Action/ROI Calibrator */}
       {lightbox && graph && (() => {

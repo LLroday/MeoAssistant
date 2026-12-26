@@ -1,10 +1,12 @@
 'use strict';
 
+const { revisionOf, requireRevision } = require('../flow-revision');
 const { withFlowLock } = require('../locks');
 const { sendJson, sendError } = require('../http/util');
-const { compileBuilderDsl, flowToBuilderDsl } = require('../../shared/dsl');
+const { compileBuilderDslAsync, flowToBuilderDsl } = require('../../shared/dsl');
 const { DEFAULT_FLOW_SCRIPT_TEMPLATE } = require('../../engine/sandbox');
 const { normalizeFlowSpec } = require('../../shared/flow');
+const { validateAcceptanceRules } = require('../../shared/acceptance');
 
 function registerFlowRoutes(router) {
   router.add('GET', '/api/flows', async (ctx) => {
@@ -32,8 +34,7 @@ function registerFlowRoutes(router) {
       description: String(body.description || ''),
       spec: body.spec ? normalizeFlowSpec(body.spec) : undefined,
       window_title: String(body.window_title || ''),
-      reference_width: Number(body.reference_width) > 0 ? Number(body.reference_width) : 0,
-      reference_height: Number(body.reference_height) > 0 ? Number(body.reference_height) : 0,
+      ...require('../../shared/target-coordinates').coordinatesFor(body),
       project: body.project || 'global',
       folder: body.folder || '',
       kind: body.kind || 'main',
@@ -54,6 +55,7 @@ function registerFlowRoutes(router) {
     if (!flow) { sendError(ctx.res, 404, '任务流不存在'); return; }
     sendJson(ctx.res, 200, {
       flow,
+      revision: revisionOf(flow),
       validation: await storage.validateFlow(flow),
       active_run: runner.activeSummary(),
     });
@@ -66,7 +68,9 @@ function registerFlowRoutes(router) {
     const result = await withFlowLock(flowId, async () => {
       const current = await storage.loadFlow(flowId);
       if (!current) return null;
-      const next = { ...body, id: flowId, created_at: current.created_at };
+      const { expected_revision, resolve_conflict, ...draft } = body;
+      requireRevision(current, expected_revision);
+      const next = { ...draft, id: flowId, created_at: current.created_at };
       if (!next.name) next.name = current.name;
       if (next.option_values === undefined && current.option_values) next.option_values = current.option_values;
       if (next.param_values === undefined && current.param_values) next.param_values = current.param_values;
@@ -81,10 +85,10 @@ function registerFlowRoutes(router) {
         err.status = 400;
         throw err;
       }
-      const saved = await storage.saveFlow(next, { source: 'ui', reason: '界面保存' });
+      const saved = await storage.saveFlow(next, { source: 'ui', snapshot: resolve_conflict === true, reason: resolve_conflict ? '解决编辑冲突前' : '界面保存' });
       broadcast({ type: 'flow_updated', flow_id: saved.id, source: 'ui' });
       broadcast({ type: 'library_updated', source: 'ui' });
-      return { ok: true, flow: saved, validation: await storage.validateFlow(saved) };
+      return { ok: true, flow: saved, revision: revisionOf(saved), validation: await storage.validateFlow(saved) };
     });
     if (!result) { sendError(ctx.res, 404, '任务流不存在'); return; }
     sendJson(ctx.res, 200, result);
@@ -97,12 +101,18 @@ function registerFlowRoutes(router) {
     const result = await withFlowLock(flowId, async () => {
       const current = await storage.loadFlow(flowId);
       if (!current) return null;
-      const incoming = (body && typeof body.spec === 'object') ? body.spec : body;
-      current.spec = normalizeFlowSpec(incoming);
+      const incoming = body?.spec !== undefined ? body.spec : body;
+      if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+        throw Object.assign(new Error('spec 必须是对象'), { status: 400 });
+      }
+      requireRevision(current, body.expected_revision);
+      const errors = validateAcceptanceRules(incoming.acceptance_rules);
+      if (errors.length) throw Object.assign(new Error(errors.join('；')), { status: 400 });
+      current.spec = normalizeFlowSpec({ ...current.spec, ...incoming });
       const saved = await storage.saveFlow(current, { source: 'ui', reason: '更新任务流需求契约 (Flow Spec)' });
       broadcast({ type: 'flow_updated', flow_id: saved.id, source: 'ui' });
       broadcast({ type: 'library_updated', source: 'ui' });
-      return { ok: true, flow_id: saved.id, spec: saved.spec, validation: await storage.validateFlow(saved) };
+      return { ok: true, flow_id: saved.id, revision: revisionOf(saved), spec: saved.spec, validation: await storage.validateFlow(saved) };
     });
     if (!result) { sendError(ctx.res, 404, '任务流不存在'); return; }
     sendJson(ctx.res, 200, result);
@@ -139,11 +149,13 @@ function registerFlowRoutes(router) {
     if (action === 'validate') {
       const flow = await storage.loadFlow(flowId);
       if (!flow) { sendError(ctx.res, 404, '任务流不存在'); return; }
+      requireRevision(flow, body.expected_revision);
       sendJson(ctx.res, 200, await storage.validateFlow(flow));
       return;
     }
     if (action === 'run') {
       const started = await runner.start(flowId, {
+        expectedRevision: body.expected_revision,
         dryRun: !!body.dry_run,
         force: !!body.force,
         options: body.options || {},
@@ -192,7 +204,7 @@ function registerFlowRoutes(router) {
     const flowId = decodeURIComponent(match[1]);
     const flow = await ctx.services.storage.loadFlow(flowId);
     if (!flow) { sendError(ctx.res, 404, '任务流不存在'); return; }
-    sendJson(ctx.res, 200, { ok: true, dsl: flowToBuilderDsl(flow) });
+    sendJson(ctx.res, 200, { ok: true, dsl: flowToBuilderDsl(flow), revision: revisionOf(flow) });
   });
 
   router.add('POST', /^\/api\/flows\/([^/]+)\/dsl$/, async (ctx, match) => {
@@ -202,7 +214,8 @@ function registerFlowRoutes(router) {
     const result = await withFlowLock(flowId, async () => {
       const current = await storage.loadFlow(flowId);
       if (!current) return null;
-      const compiled = compileBuilderDsl(body.dsl || '', current);
+      requireRevision(current, body.expected_revision);
+      const compiled = await compileBuilderDslAsync(body.dsl || '', current);
       if (!compiled.ok) {
         const err = new Error(compiled.error);
         err.status = 400;
@@ -211,29 +224,12 @@ function registerFlowRoutes(router) {
       const saved = await storage.saveFlow(compiled.flow, { snapshot: true, source: 'ui', reason: '从蓝图代码编译' });
       broadcast({ type: 'flow_updated', flow_id: saved.id, source: 'dsl' });
       broadcast({ type: 'library_updated', source: 'dsl' });
-      return { ok: true, flow: saved, validation: await storage.validateFlow(saved) };
+      return { ok: true, flow: saved, revision: revisionOf(saved), validation: await storage.validateFlow(saved) };
     });
     if (!result) { sendError(ctx.res, 404, '任务流不存在'); return; }
     sendJson(ctx.res, 200, result);
   });
 
-  router.add('PUT', /^\/api\/flows\/([^/]+)\/spec$/, async (ctx, match) => {
-    const { storage, broadcast } = ctx.services;
-    const flowId = decodeURIComponent(match[1]);
-    const body = await ctx.body();
-    const result = await withFlowLock(flowId, async () => {
-      const current = await storage.loadFlow(flowId);
-      if (!current) return null;
-      const incoming = (body && typeof body.spec === 'object') ? body.spec : body;
-      current.spec = normalizeFlowSpec(incoming);
-      const saved = await storage.saveFlow(current, { source: 'ui', reason: '更新任务流需求契约 (Flow Spec)' });
-      broadcast({ type: 'flow_updated', flow_id: saved.id, source: 'ui' });
-      broadcast({ type: 'library_updated', source: 'ui' });
-      return { ok: true, flow_id: saved.id, spec: saved.spec, validation: await storage.validateFlow(saved) };
-    });
-    if (!result) { sendError(ctx.res, 404, '任务流不存在'); return; }
-    sendJson(ctx.res, 200, result);
-  });
 }
 
 module.exports = { registerFlowRoutes };

@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { formatDuration } from '../../helpers.js';
 import { Select } from '../common/Select.jsx';
+import { ConflictFields } from '../autotasks/ScheduleForecast.jsx';
 
 export default function SchedulePanel({
   schedules = [],
@@ -22,6 +23,7 @@ export default function SchedulePanel({
   const [pickedFlowId, setPickedFlowId] = useState('');
   const [delayMin, setDelayMin] = useState(30);
   const [creating, setCreating] = useState(false);
+  const [policy, setPolicy] = useState({ conflict_policy: 'fail', wait_limit_sec: 60 });
 
   const autoTasks = useMemo(
     () => (Array.isArray(autoTasksSnapshot?.tasks) ? autoTasksSnapshot.tasks : []),
@@ -71,6 +73,7 @@ export default function SchedulePanel({
       const target = mainFlows.find((f) => f.id === pickedFlowId);
       const mins = Math.max(1, Number(delayMin) || 30);
       await onCreate?.({
+        ...policy,
         flow_id: pickedFlowId,
         flow_name: target?.name || pickedFlowId,
         delay_sec: mins * 60,
@@ -180,6 +183,7 @@ export default function SchedulePanel({
                   {s.reason && <div className="sched-item-reason">{s.reason}</div>}
                   {s.waiting_for && <div className="sched-item-reason">{s.waiting_for}</div>}
                   {s.attempts > 0 && <div className="sched-item-reason">第 {s.attempts} 次重试 · 上次失败：{s.error}</div>}
+                  {s.waiting_until && <div className="sched-item-reason">{s.error} · 最多再等 {formatDuration(Math.max(0, s.waiting_until - now))}</div>}
                   <div className="row gap-6 mt-6">
                     <button className="btn tiny primary flex-1" onClick={() => onRunNow?.(s.id)}>
                       <Play size={11} /> 立即执行
@@ -195,6 +199,7 @@ export default function SchedulePanel({
         )}
 
         <div className="sched-create-box">
+          <ConflictFields value={policy} onChange={patch => setPolicy(current => ({ ...current, ...patch }))}/>
           <Select
             value={pickedFlowId}
             onChange={(e) => setPickedFlowId(e.target.value)}
@@ -229,7 +234,7 @@ export default function SchedulePanel({
                       : <Ban size={12} className="muted-sm" />}
                   <span className="sched-hist-name">{h.flow_name || h.flow_id}</span>
                   <span className="sched-hist-status">
-                    {h.status === 'triggered' ? '已触发' : h.status === 'failed' ? '失败' : '已取消'}
+                    {h.status === 'triggered' ? '已触发' : h.status === 'failed' ? '失败' : h.status === 'skipped' ? '已跳过' : '已取消'}
                   </span>
                 </div>
               ))}

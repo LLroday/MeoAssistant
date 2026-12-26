@@ -1,6 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { X, Play, Sliders, Loader2, Check, Workflow, RefreshCw } from 'lucide-react';
-import { api } from '../../api.js';
 import OptionForm, { resolveInitialOptionValues } from '../common/OptionForm.jsx';
 
 /**
@@ -15,7 +14,7 @@ export default function QuickAutoTaskConfigModal({
   flowDetailCache,
   flowLoadErrors,
   ensureFlowLoaded,
-  onSaveFlowOptions,
+  sharedWrites,
   onRunTask,
   onOpenRouteStudio,
   onClose,
@@ -51,9 +50,8 @@ export default function QuickAutoTaskConfigModal({
   }, [task, taskMap, flowMap]);
 
   const [activeFlowId, setActiveFlowId] = useState(() => flowEntries[0]?.flowId || '');
-  const [localValuesMap, setLocalValuesMap] = useState({});
-  const [saveState, setSaveState] = useState(''); // '' | 'saving' | 'saved' | 'error'
-  const saveTimerRef = useRef(null);
+  const flowIds = flowEntries.map(e => e.flowId);
+  const saveState = sharedWrites.status(flowIds);
 
   useEffect(() => {
     if (!flowEntries.length) return;
@@ -65,62 +63,34 @@ export default function QuickAutoTaskConfigModal({
     }
   }, [flowEntries, activeFlowId, ensureFlowLoaded]);
 
-  useEffect(() => () => {
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-  }, []);
-
   if (!task) return null;
 
   const activeEntry = flowEntries.find((e) => e.flowId === activeFlowId) || flowEntries[0] || null;
   const fullFlow = activeEntry ? flowDetailCache[activeEntry.flowId] : null;
   const loadErr = activeEntry ? flowLoadErrors[activeEntry.flowId] : '';
   const currentValues = activeEntry
-    ? (localValuesMap[activeEntry.flowId] || (fullFlow ? resolveInitialOptionValues(fullFlow) : {}))
+    ? (sharedWrites.value(activeEntry.flowId) || (fullFlow ? resolveInitialOptionValues(fullFlow) : {}))
     : {};
 
-  const handleChangeOptions = (flowId, nextVals) => {
-    setLocalValuesMap((prev) => ({ ...prev, [flowId]: nextVals }));
-    setSaveState('saving');
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(async () => {
-      try {
-        await onSaveFlowOptions(flowId, nextVals);
-        setSaveState('saved');
-      } catch {
-        setSaveState('error');
-      }
-    }, 350);
+  const handleClose = async () => {
+    if (await sharedWrites.flush(flowIds)) onClose?.();
   };
-
-  const handleRunNow = async (e) => {
-    if (saveTimerRef.current && activeEntry && localValuesMap[activeEntry.flowId]) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-      await onSaveFlowOptions(activeEntry.flowId, localValuesMap[activeEntry.flowId]).catch(() => {});
-    }
+  const handleRunNow = async e => {
+    e.stopPropagation();
+    if (!await sharedWrites.flush(flowIds)) return;
     onClose?.();
-    onRunTask?.(task, e);
+    await onRunTask?.(task, e);
   };
 
-  // Optional catalog bar support for flows with static product CSV catalog
-  const hasCatalog = Boolean(
-    fullFlow && (fullFlow.options || []).some((o) => o && o.type === 'strategy_list' && o.buildingType),
-  );
-  const catalogBar = hasCatalog ? {
-    configuredPath: fullFlow?.param_values?.catalog_csv_path || 'ap_products_catalog.csv',
-    onOpen: (p) => api.openApCatalog(p ? { products_path: p } : {}).catch(() => {}),
-    onSync: async (p) => {
-      await api.syncApCatalog(p ? { products_path: p } : {}).catch(() => {});
-      await ensureFlowLoaded(fullFlow.id, true);
-    },
-    onSavePath: async (p) => {
-      await api.saveParamValues(fullFlow.id, { ...(fullFlow.param_values || {}), catalog_csv_path: p }).catch(() => {});
-      await ensureFlowLoaded(fullFlow.id, true);
-    },
+  const catalogBar = fullFlow && flowMap.get(fullFlow.id)?.has_catalog_strategy ? {
+    project: fullFlow.project,
+    flowId: fullFlow.id,
+    flush: () => sharedWrites.flush(flowIds),
+    onSynced: result => Promise.all(result.changes.map(change => ensureFlowLoaded(change.flow_id, true))),
   } : null;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={handleClose}>
       <div className="modal xl at-quick-cfg-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div className="modal-icon"><Sliders size={16} /></div>
@@ -133,7 +103,7 @@ export default function QuickAutoTaskConfigModal({
           {saveState === 'saving' && <span className="at-meta-chip"><Loader2 size={11} className="spin" /> 保存中…</span>}
           {saveState === 'saved' && <span className="at-meta-chip status-success"><Check size={11} /> 已自动保存</span>}
           {saveState === 'error' && <span className="at-meta-chip status-error">保存失败</span>}
-          <button type="button" className="icon-btn" onClick={onClose} title="关闭">
+          <button type="button" className="icon-btn" onClick={handleClose} title="关闭">
             <X size={16} />
           </button>
         </div>
@@ -191,7 +161,7 @@ export default function QuickAutoTaskConfigModal({
                 onOpenRouteStudio={onOpenRouteStudio}
                 catalogBar={catalogBar}
                 title={fullFlow.name}
-                onChange={(vals) => handleChangeOptions(fullFlow.id, vals)}
+                onChange={(vals) => sharedWrites.schedule(fullFlow.id, vals)}
               />
             </>
           )}
@@ -201,7 +171,7 @@ export default function QuickAutoTaskConfigModal({
           <span className="foot-left">
             修改实时自动保存，无需重复点「编辑 → 自定义覆写 → 保存」
           </span>
-          <button type="button" className="btn small" onClick={onClose}>完成关闭</button>
+          <button type="button" className="btn small" onClick={handleClose}>完成关闭</button>
           <button type="button" className="btn small primary" onClick={handleRunNow}>
             <Play size={13} /> 立即运行
           </button>

@@ -8,6 +8,9 @@ import { Select } from '../common/Select.jsx';
 const WHEN_KINDS = [
   { value: 'pixels', label: '像素校验 (pixels)' },
   { value: 'color_ratio', label: '色比检测 (color_ratio)' },
+  { value: 'hsv_ratio', label: 'HSV 色比 (hsv_ratio)' },
+  { value: 'roi_diff', label: '区域时序差分 (roi_diff)' },
+  { value: 'cursor_state', label: '光标与前台 (cursor_state)' },
   { value: 'find_color', label: '查找颜色 (find_color)' },
   { value: 'template', label: '模板找图 (template)' },
   { value: 'expr', label: '表达式 (expr)' },
@@ -28,20 +31,20 @@ const ACTION_KINDS = [
   { value: 'none', label: '无动作 (none)' },
 ];
 
-export function ConditionFields({ when = {}, onChange, assets = [], onPickRegion }) {
+export function ConditionFields({ when = {}, onChange, assets = [], onPickRegion, allowedKinds, createCondition, allowNegate = true }) {
   const kind = when.kind || 'pixels';
   const set = (patch) => onChange({ ...when, ...patch });
 
   return (
     <div className="sub-fields">
       <div className="row gap-6">
-        <Select className="flex-1" value={kind} onChange={(e) => set({ kind: e.target.value })}>
-          {WHEN_KINDS.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}
+        <Select className="flex-1" value={kind} onChange={(e) => createCondition ? onChange(createCondition(e.target.value)) : set({ kind: e.target.value })}>
+          {WHEN_KINDS.filter(k => !allowedKinds || allowedKinds.includes(k.value)).map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}
         </Select>
-        <label className="switch-inline" title="取反条件">
+        {allowNegate && <label className="switch-inline" title="取反条件">
           <input type="checkbox" checked={Boolean(when.negate)} onChange={(e) => set({ negate: e.target.checked })} />
           <span>取反</span>
-        </label>
+        </label>}
       </div>
 
       {kind === 'pixels' && (
@@ -83,6 +86,38 @@ export function ConditionFields({ when = {}, onChange, assets = [], onPickRegion
         </>
       )}
 
+      {['roi_diff', 'hsv_ratio'].includes(kind) && (
+        <>
+          <div className="row gap-4">
+            <input className="input mono flex-1" value={when.region || ''} placeholder="区域 x,y,w,h" onChange={e => set({ region: e.target.value })} />
+            {onPickRegion && <button type="button" className="icon-btn tiny" onClick={() => onPickRegion(region => set({ region }))} title="从截图框选区域"><Camera size={12} /></button>}
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(86px,1fr))', gap: 6 }}>
+            {(kind === 'roi_diff'
+              ? [['minMeanDiff', '平均差下限', 6, 255], ['minChangedRatio', '变化占比', 0.06, 1], ['warmupFrames', '预热帧', 2, 60]]
+              : [['hMin', '色相下限', 0, 360], ['hMax', '色相上限', 360, 360], ['sMin', '饱和度下限', 0, 100], ['sMax', '饱和度上限', 100, 100], ['vMin', '明度下限', 0, 100], ['vMax', '明度上限', 100, 100], ['minRatio', '最低占比', 0.02, 1], ['maxRatio', '最高占比', 1, 1]]
+            ).map(([field, label, initial, max]) => (
+              <label key={field} className="muted-sm">{label}
+                <input className="input" type="number" style={{ width: '100%' }} value={when[field] ?? initial} min={0} max={max} step={max === 1 ? 0.01 : 1}
+                  onChange={e => set({ [field]: Number(e.target.value) })} />
+              </label>
+            ))}
+          </div>
+        </>
+      )}
+      {kind === 'cursor_state' && (
+        <>
+          <span className="muted-sm">前台状态读取 scan.规则ID.isForeground。光标可见性与前台状态分别判断。</span>
+          {['expectPointerLocked', 'expectShowing'].map(field => (
+            <label key={field} className="muted-sm">{field === 'expectShowing' ? '光标显示' : '光标锁定'}
+              <select className="input" value={when[field] == null ? '' : String(when[field])}
+                onChange={e => set({ [field]: e.target.value === '' ? undefined : e.target.value === 'true' })}>
+                <option value="">不限</option><option value="true">是</option><option value="false">否</option>
+              </select>
+            </label>
+          ))}
+        </>
+      )}
       {kind === 'template' && (
         <>
           <Select value={when.asset || ''} onChange={(e) => set({ asset: e.target.value })}>

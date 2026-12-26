@@ -62,6 +62,7 @@ export function useRunEvents({
             tasks: ev.auto_tasks.tasks,
             active_executions: Array.isArray(ev.auto_tasks.active_executions) ? ev.auto_tasks.active_executions : [],
             pending_shutdown: ev.auto_tasks.pending_shutdown || null,
+            storage_error: ev.auto_tasks.storage_error || null,
           });
         }
         if (Array.isArray(ev.sidecars)) setSidecars(ev.sidecars);
@@ -103,11 +104,21 @@ export function useRunEvents({
         setSchedules(ev.schedules);
         return;
       }
+      if (ev.type === 'auto_task_progress' && ev.execution?.exec_id) {
+        const exec = ev.execution;
+        setAutoTasksSnapshot(prev => ({
+          ...prev,
+          active_executions: prev.active_executions.map(e => e.exec_id === exec.exec_id ? exec : e),
+          tasks: prev.tasks.map(t => t.active_execution?.exec_id === exec.exec_id ? { ...t, active_execution: exec } : t),
+        }));
+        return;
+      }
       if (ev.type === 'auto_tasks_updated' && Array.isArray(ev.tasks)) {
         setAutoTasksSnapshot({
           tasks: ev.tasks,
           active_executions: Array.isArray(ev.active_executions) ? ev.active_executions : [],
           pending_shutdown: ev.pending_shutdown || null,
+          storage_error: ev.storage_error || null,
         });
         return;
       }
@@ -117,9 +128,7 @@ export function useRunEvents({
       }
       if (ev.type === 'flow_updated') {
         cbRef.current.onLibraryChange?.(ev);
-        if (ev.source !== 'ui') {
-          cbRef.current.onFlowRemoteUpdate?.(ev.flow_id);
-        }
+        cbRef.current.onFlowRemoteUpdate?.(ev.flow_id);
         return;
       }
       if (ev.type === 'node_types_updated') {

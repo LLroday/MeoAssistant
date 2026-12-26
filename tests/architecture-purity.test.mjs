@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { evaluateAgainstBaseline } = require('../scripts/check-architecture-purity.js');
+const { evaluateAgainstBaseline, checkLayerBoundaries } = require('../scripts/check-architecture-purity.js');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -115,4 +117,43 @@ test('Decoupled Nav Controllers: HorizonController, AltitudeController, StuckDet
     recentMinimapMoved: 25, recentMinimapDtSec: 0.5, lastRecoveryAt: 0,
   });
   assert.equal(ac.shouldTrigger({ moving: true, inVerticalMove: false, stuckCount: 0, now: 5000, lastRecoveryAt: 0 }), true);
+});
+
+test('实际 hooks.json 从仓库和配置目录解析，能拦截相对路径中的专用表格字段', () => {
+  const config = JSON.parse(fs.readFileSync(path.join(repoRoot, '.agents/hooks.json'), 'utf8'));
+  const group = config['engine-purity-guard'];
+  assert.ok(group.enabled);
+  const entry = group.PreToolUse.find(rule => new RegExp(rule.matcher).test('write_file'));
+  const hook = entry.hooks.find(item => item.type === 'command');
+  const [program, script] = hook.command.trim().split(/\s+/);
+  assert.equal(program, 'node');
+  for (const cwd of [repoRoot, path.join(repoRoot, '.agents')]) {
+    const invoke = file => JSON.parse(execFileSync(process.execPath, [script], {
+      input: JSON.stringify({ toolCall: { name: 'write_file', args: { Path: file, Content: 'const buildingType = "建筑类型";' } } }),
+      encoding: 'utf8', cwd, timeout: hook.timeout * 1000,
+    }));
+    assert.equal(invoke('src/shared/table.js').decision, 'deny');
+    assert.equal(invoke('tools/visionpro/Table.cs').decision, 'deny');
+    assert.equal(invoke('adapters/catalog/manifest.js').decision, 'allow');
+  }
+});
+
+test('分层检查识别带扩展名的嵌套导入、动态导入和共享层反向依赖，忽略注释', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meo-layers-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const [name, body] of [
+    ['engine/nav/nested/x.js', 'const load = () => import("../../../backend/tools/index.js")'],
+    ['engine/map-tracker.js', 'const a = require("./locomotion.js")'],
+    ['engine/locomotion.js', 'export { x } from "./route-follower.js"'],
+    ['shared/check.mjs', 'import x from "../engine/logic.js"'],
+    ['shared/good.js', '// require("../engine/executor.js")'],
+    ['ui/view.jsx', 'import api from "../backend/runner.js"; const a = <p>hello</p>'],
+  ]) {
+    const file = path.join(dir, 'src', name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, body);
+  }
+  const violations = checkLayerBoundaries(dir);
+  assert.equal(violations.length, 5);
+  assert.ok(violations.every(v => !v.file.includes('good') && !v.desc.includes('Cannot check')));
 });

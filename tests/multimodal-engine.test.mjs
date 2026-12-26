@@ -138,6 +138,35 @@ test('GAP-54 Native WinHelper: audio_analyze_wav FFT band detection & audio_regi
     });
     assert.equal(tpl.ok, true);
     assert.equal(tpl.templateKey, 'test_chime');
+    const put = (templateKey, slices) => winhelper.call('audio_register_template', {
+      templateKey, wavPath, startMs: 200, durationMs: 120, slices,
+    });
+    const stats = () => winhelper.call('memory_stats');
+    const reset = () => winhelper.call('trim_memory', { clearCaches: true });
+    const initial = await stats();
+    await put('TEST_CHIME', 2);
+    assert.equal((await stats()).audioTemplateCount, initial.audioTemplateCount);
+    assert.ok((await stats()).audioTemplateBytes < initial.audioTemplateBytes);
+    await assert.rejects(put('k'.repeat(129), 2), /templateKey/);
+    await reset();
+    for (let i = 0; i < initial.audioTemplateCountLimit; i++) await put('k' + i, 2);
+    await assert.rejects(put('excess', 2), /audio_template_budget/);
+    assert.equal((await stats()).audioTemplateCount, 128);
+    await reset();
+    let blocked = false;
+    for (let i = 0; i < initial.audioTemplateCountLimit; i++) {
+      try { await put('large' + i, 16); }
+      catch (e) { assert.match(e.message, /audio_template_budget/); blocked = true; break; }
+    }
+    assert.ok(blocked);
+    const used = await stats();
+    assert.ok(used.audioTemplateCount < used.audioTemplateCountLimit && used.audioTemplateBytes <= used.audioTemplateByteLimit);
+    assert.ok(used.audioTemplateBytes > 120 * 1024);
+    assert.equal((await reset()).clearedAudioTemplates, used.audioTemplateCount);
+    const clean = await stats();
+    assert.equal(clean.audioTemplateBytes, 0);
+    assert.equal(clean.audioScratchBytes, 0);
+    await assert.rejects(winhelper.call('audio_rms_spike', {}), /audio_not_ready/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -159,6 +188,7 @@ test('GAP-55 RealtimeController: parallel movement/camera/action tracks, cross-t
         height: 1080,
         results: {
           // Visual alert fires on tick 4, audio chime fires on tick 5 -> fusion coincides on tick 5!
+          __meo_fg_guard: { matched: true, isForeground: true },
           vis_alert: { matched: tick === 4 },
           aud_chime: { matched: tick === 5 },
         },
@@ -425,7 +455,7 @@ test('GAP-57 Knowledge conflict/supersedes + Baseline Benchmark A/B comparison +
     const mockHelper = {
       async call(method) {
         if (method === 'find_window') return { hwnd: 1234, title: 'MockGame', client_width: 1280, client_height: 720 };
-        if (method === 'capture_client') return { captureId: 99, width: 1280, height: 720 };
+        if (method === 'capture_client') return { captureId: 99, width: 1280, height: 720, foreground: true };
         if (method === 'encode') return { png: fakeImg, width: 1280, height: 720 };
         if (method === 'get_key_states') return { states: {} };
         return { ok: true };

@@ -17,12 +17,13 @@ const { createMockCaptureBackend, createNoOpInteractionRecorder } = require('./m
 const { listAdbDevices, createAdbBackend } = require('./backends/adb-backend');
 const { listCdpTargets, createBrowserBackend } = require('./backends/browser-backend');
 
-const SUPPORTED_BACKENDS = ['auto', 'win32', 'bitblt', 'wgc', 'wgc_hdr', 'mock', 'adb', 'browser', 'child_session'];
+const { deviceBackends: SUPPORTED_BACKENDS } = require('../shared/input-contract');
 
 function createDeviceBackend(kind = 'auto', opts = {}) {
   const mode = String(kind || 'auto').trim().toLowerCase();
   const o = opts && typeof opts === 'object' ? opts : {};
 
+  if (mode !== 'hdr' && !SUPPORTED_BACKENDS.includes(mode)) throw new Error('未知设备后端：' + mode);
   if (mode === 'mock') {
     const cap = createMockCaptureBackend(o.images || [], o);
     const input = createNoOpInteractionRecorder();

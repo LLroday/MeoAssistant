@@ -14,50 +14,79 @@ if (!fs.existsSync(CSPROJ)) {
   process.exit(1);
 }
 
-// Publish to a clean staging directory (dist/visionpro) so builds never fail when a running
-// elevated MeoAssistant instance holds a lock on native/visionpro/meo-vision-pro.exe.
-fs.rmSync(DIST_OUT_DIR, { recursive: true, force: true });
-fs.mkdirSync(DIST_OUT_DIR, { recursive: true });
+// Build into a private sibling. An in-use bundle stays valid throughout publication.
+const distParent = path.dirname(DIST_OUT_DIR);
+fs.mkdirSync(distParent, { recursive: true });
+const stage = fs.mkdtempSync(path.join(distParent, '.visionpro-build-'));
 
-console.log('[build:visionpro] Building MeoVisionPro (self-contained .NET 8 + OpenCV + ONNX Runtime)...');
-const res = spawnSync('dotnet', [
-  'publish',
-  CSPROJ,
-  '-c', 'Release',
-  '-r', 'win-x64',
-  '--self-contained', 'true',
-  '-p:DebugType=None',
-  '-p:DebugSymbols=false',
-  '-o', DIST_OUT_DIR,
-], { stdio: 'inherit', cwd: ROOT });
-
-if (res.status !== 0) {
-  console.error('[build:visionpro] dotnet publish failed.');
-  process.exit(res.status || 1);
-}
-
-// Remove dev-only artifacts (.pdb / .lib) that should never ship in releases
-for (const name of fs.readdirSync(DIST_OUT_DIR)) {
-  if (/\.(pdb|lib)$/i.test(name)) {
-    try { fs.unlinkSync(path.join(DIST_OUT_DIR, name)); } catch { /* ignore */ }
+function installBundle(staged, target) {
+  const old = staged + '-previous';
+  if (fs.existsSync(target)) {
+    if (fs.lstatSync(target).isSymbolicLink()) throw new Error('Refusing to replace a linked directory: ' + target);
+    fs.renameSync(target, old);
+  }
+  try {
+    fs.renameSync(staged, target);
+  } catch (e) {
+    if (fs.existsSync(old)) fs.renameSync(old, target);
+    throw e;
+  }
+  if (fs.existsSync(old)) {
+    try { fs.rmSync(old, { recursive: true }); }
+    catch (e) { console.warn('[build:visionpro] Still in use, retained previous build:', old, e.code); }
   }
 }
 
-const distExe = path.join(DIST_OUT_DIR, 'meo-vision-pro.exe');
-if (!fs.existsSync(distExe)) {
-  console.error('[build:visionpro] Expected executable not found:', distExe);
-  process.exit(1);
+try {
+  console.log('[build:visionpro] Building MeoVisionPro (self-contained .NET 8 + OpenCV + ONNX Runtime)...');
+  const res = spawnSync('dotnet', [
+    'publish',
+    CSPROJ,
+    '-c', 'Release',
+    '-r', 'win-x64',
+    '--self-contained', 'true',
+    '-p:DebugType=None',
+    '-p:DebugSymbols=false',
+    '-p:UseSharedCompilation=false',
+    '-o', stage,
+  ], { stdio: 'inherit', cwd: ROOT, timeout: 600000 });
+
+  if (res.status !== 0) {
+    console.error('[build:visionpro] dotnet publish failed.');
+    throw new Error(res.error?.message || 'dotnet publish failed');
+  }
+
+  // Remove dev-only artifacts (.pdb / .lib) that should never ship in releases
+  for (const name of fs.readdirSync(stage)) {
+    if (/\.(pdb|lib)$/i.test(name)) {
+      try { fs.unlinkSync(path.join(stage, name)); } catch { /* ignore */ }
+    }
+  }
+
+  const distExe = path.join(stage, 'meo-vision-pro.exe');
+  if (!fs.existsSync(distExe)) {
+    console.error('[build:visionpro] Expected executable not found:', distExe);
+    throw new Error('Expected executable not found');
+  }
+  installBundle(stage, DIST_OUT_DIR);
+} finally {
+  if (fs.existsSync(stage)) fs.rmSync(stage, { recursive: true });
 }
 console.log('[build:visionpro] Built self-contained release bundle:', path.relative(ROOT, DIST_OUT_DIR));
 
-// Best-effort sync to native/visionpro for local dev mode
-if (process.platform === 'win32') {
-  spawnSync('taskkill', ['/IM', 'meo-vision-pro.exe', '/F'], { stdio: 'ignore' });
-}
+// Never terminate other app instances. A locked development copy can stay on its previous version.
+let local;
 try {
-  fs.mkdirSync(NATIVE_OUT_DIR, { recursive: true });
-  fs.cpSync(DIST_OUT_DIR, NATIVE_OUT_DIR, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(NATIVE_OUT_DIR), { recursive: true });
+  local = fs.mkdtempSync(path.join(path.dirname(NATIVE_OUT_DIR), '.visionpro-sync-'));
+  if (fs.existsSync(NATIVE_OUT_DIR)) {
+    fs.cpSync(NATIVE_OUT_DIR, local, { recursive: true, verbatimSymlinks: true });
+  }
+  fs.cpSync(DIST_OUT_DIR, local, { recursive: true });
+  installBundle(local, NATIVE_OUT_DIR);
   console.log('[build:visionpro] Synced to', path.relative(ROOT, NATIVE_OUT_DIR));
 } catch (e) {
-  console.log(`[build:visionpro] [NOTE] Skipped syncing native/visionpro (locked by running app: ${e.code || e.message}); dist/visionpro is ready for packaging.`);
+  console.warn('[build:visionpro] Skipped local sync, dist/visionpro is ready. Close the owning instance and rebuild to sync.', e.message);
+} finally {
+  if (local && fs.existsSync(local)) fs.rmSync(local, { recursive: true });
 }

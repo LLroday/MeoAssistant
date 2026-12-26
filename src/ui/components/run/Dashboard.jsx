@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play, FlaskConical, GitBranch, Plus, Sparkles, Activity, Pause, Square,
   ShieldAlert, Layers, Monitor, MonitorCog, Sliders, Wrench, ChevronRight, ChevronDown, ShieldCheck, Globe,
   Clock, X, Eye, EyeOff, Pin,
 } from 'lucide-react';
+import { useWriteQueue } from '../../state/useWriteQueue.js';
 import { api } from '../../api.js';
 import OptionForm, { resolveInitialOptionValues, resolveInitialParamValues } from '../common/OptionForm.jsx';
 import { formatAgo, formatDuration, iconFor, kindLabel, shortValue } from '../../helpers.js';
@@ -33,12 +34,12 @@ function MainFlowCard({
   const [descExpanded, setDescExpanded] = useState(false);
   const [savingOpt, setSavingOpt] = useState(false);
   const [savingParam, setSavingParam] = useState(false);
-  const [autoSaveStatus, setAutoSaveStatus] = useState('');
   const cardRef = useRef(null);
-  const optTimerRef = useRef(null);
-  const paramTimerRef = useRef(null);
-  const pendingOptRef = useRef(null);
-  const pendingParamRef = useRef(null);
+  const latest = useRef({ options: {}, params: {} });
+  const writes = useWriteQueue((tier, values) => tier === 'options'
+    ? api.saveOptionValues(flowSummary.id, values)
+    : api.saveParamValues(flowSummary.id, values), toast);
+  const autoSaveStatus = writes.status();
 
   useEffect(() => {
     if (isPinned && cardRef.current) {
@@ -46,110 +47,48 @@ function MainFlowCard({
     }
   }, [isPinned]);
 
-  const flushPendingSaves = useCallback(async () => {
-    if (optTimerRef.current) { clearTimeout(optTimerRef.current); optTimerRef.current = null; }
-    if (paramTimerRef.current) { clearTimeout(paramTimerRef.current); paramTimerRef.current = null; }
-    const nextOpt = pendingOptRef.current;
-    const nextParam = pendingParamRef.current;
-    pendingOptRef.current = null;
-    pendingParamRef.current = null;
-    const tasks = [];
-    if (nextOpt) tasks.push(api.saveOptionValues(flowSummary.id, nextOpt).catch(() => {}));
-    if (nextParam) tasks.push(api.saveParamValues(flowSummary.id, nextParam).catch(() => {}));
-    if (tasks.length) await Promise.all(tasks);
-  }, [flowSummary.id]);
-
   useEffect(() => {
     let alive = true;
-    api.flow(flowSummary.id).then((res) => {
+    const version = latest.current;
+    api.flow(flowSummary.id).then(res => {
       if (!alive || !res?.flow) return;
       setFullFlow(res.flow);
-      if (!pendingOptRef.current) setOptValues(resolveInitialOptionValues(res.flow));
-      if (!pendingParamRef.current) setParamValues(resolveInitialParamValues(res.flow));
-    }).catch(() => {});
+      if (version.options === latest.current.options && !writes.value('options')) {
+        const options = resolveInitialOptionValues(res.flow);
+        latest.current = { ...latest.current, options };
+        setOptValues(options);
+      }
+      if (version.params === latest.current.params && !writes.value('params')) {
+        const params = resolveInitialParamValues(res.flow);
+        latest.current = { ...latest.current, params };
+        setParamValues(params);
+      }
+    }).catch(e => { if (alive) toast?.(e.message, 'error'); });
     return () => { alive = false; };
-  }, [flowSummary.id, flowSummary.updated_at]);
+  }, [flowSummary.id, flowSummary.updated_at, writes]);
 
-  useEffect(() => () => {
-    if (optTimerRef.current) clearTimeout(optTimerRef.current);
-    if (paramTimerRef.current) clearTimeout(paramTimerRef.current);
-    if (pendingOptRef.current) {
-      void api.saveOptionValues(flowSummary.id, pendingOptRef.current).catch(() => {});
-      pendingOptRef.current = null;
-    }
-    if (pendingParamRef.current) {
-      void api.saveParamValues(flowSummary.id, pendingParamRef.current).catch(() => {});
-      pendingParamRef.current = null;
-    }
-  }, [flowSummary.id]);
-
-  const handleOptChange = (next) => {
-    setOptValues(next);
-    pendingOptRef.current = next;
-    setAutoSaveStatus('saving');
-    if (optTimerRef.current) clearTimeout(optTimerRef.current);
-    optTimerRef.current = setTimeout(async () => {
-      const payload = pendingOptRef.current;
-      pendingOptRef.current = null;
-      optTimerRef.current = null;
-      if (!payload) return;
-      try {
-        await api.saveOptionValues(flowSummary.id, payload);
-        setAutoSaveStatus('saved');
-        setTimeout(() => setAutoSaveStatus((s) => (s === 'saved' ? '' : s)), 2000);
-      } catch {
-        setAutoSaveStatus('');
-      }
-    }, 400);
+  const handleOptChange = options => {
+    latest.current = { ...latest.current, options };
+    setOptValues(options);
+    writes.schedule('options', options);
+  };
+  const handleParamChange = params => {
+    latest.current = { ...latest.current, params };
+    setParamValues(params);
+    writes.schedule('params', params);
   };
 
-  const handleParamChange = (next) => {
-    setParamValues(next);
-    pendingParamRef.current = next;
-    setAutoSaveStatus('saving');
-    if (paramTimerRef.current) clearTimeout(paramTimerRef.current);
-    paramTimerRef.current = setTimeout(async () => {
-      const payload = pendingParamRef.current;
-      pendingParamRef.current = null;
-      paramTimerRef.current = null;
-      if (!payload) return;
-      try {
-        await api.saveParamValues(flowSummary.id, payload);
-        setAutoSaveStatus('saved');
-        setTimeout(() => setAutoSaveStatus((s) => (s === 'saved' ? '' : s)), 2000);
-      } catch {
-        setAutoSaveStatus('');
-      }
-    }, 400);
-  };
-
-  const handleSaveDefaults = async (vals) => {
-    setSavingOpt(true);
-    pendingOptRef.current = null;
-    if (optTimerRef.current) { clearTimeout(optTimerRef.current); optTimerRef.current = null; }
+  const saveDefaults = async (tier, values) => {
+    const options = tier === 'options';
+    const setSaving = options ? setSavingOpt : setSavingParam;
+    setSaving(true);
     try {
-      await api.saveOptionValues(flowSummary.id, vals);
-      toast?.('已保存为默认运行策略', 'success');
+      (options ? handleOptChange : handleParamChange)(values);
+      if (!await writes.flush([tier])) return;
+      toast?.(options ? '已保存为默认运行策略' : '已保存为默认流程参数', 'success');
       onSaveDefaults?.();
-    } catch (e) {
-      toast?.(e.message, 'error');
     } finally {
-      setSavingOpt(false);
-    }
-  };
-
-  const handleSaveParamDefaults = async (vals) => {
-    setSavingParam(true);
-    pendingParamRef.current = null;
-    if (paramTimerRef.current) { clearTimeout(paramTimerRef.current); paramTimerRef.current = null; }
-    try {
-      await api.saveParamValues(flowSummary.id, vals);
-      toast?.('已保存为默认流程参数', 'success');
-      onSaveDefaults?.();
-    } catch (e) {
-      toast?.(e.message, 'error');
-    } finally {
-      setSavingParam(false);
+      setSaving(false);
     }
   };
 
@@ -176,18 +115,16 @@ function MainFlowCard({
     const raw = String(flowSummary.window_title || '').trim();
     if (!raw) return '';
     if (!raw.startsWith('=')) return raw;
-    // Best-effort resolve simple "=opt.game_branch == 'local' ? param.a : param.b" or "=param.x"
-    const branch = String(optValues?.game_branch || '').trim();
-    if (branch === 'local' && paramValues?.local_window_title) return String(paramValues.local_window_title);
-    if (branch === 'cloud' && paramValues?.cloud_window_title) return String(paramValues.cloud_window_title);
-    const paramRef = raw.match(/^=\s*param\.([a-zA-Z0-9_]+)\s*$/);
-    if (paramRef && paramValues?.[paramRef[1]]) return String(paramValues[paramRef[1]]);
+    const ref = raw.match(/^=\s*param\.([\w$]+)\s*$/);
+    if (ref) return String(paramValues[ref[1]] || '');
+    const choice = raw.match(/^=\s*opt\.([\w$]+)\s*={2,3}\s*(["'])(.*?)\2\s*\?\s*param\.([\w$]+)\s*:\s*param\.([\w$]+)\s*$/);
+    if (choice) return String(paramValues[optValues[choice[1]] === choice[3] ? choice[4] : choice[5]] || '');
     return '';
   }, [flowSummary.window_title, optValues, paramValues]);
 
   const launchFlow = async (executionMode, dryRun = false) => {
-    await flushPendingSaves();
-    onRun(flowSummary.id, { dryRun, options: optValues, params: paramValues, executionMode });
+    if (!await writes.flush()) return;
+    onRun(flowSummary.id, { dryRun, ...latest.current, executionMode });
   };
 
   return (
@@ -294,7 +231,7 @@ function MainFlowCard({
             <button
               type="button"
               className="btn small ghost"
-              onClick={async () => { await flushPendingSaves(); onEdit(flowSummary.id); }}
+              onClick={async () => { if (await writes.flush()) onEdit(flowSummary.id); }}
               title="打开蓝图 / 脚本编辑器"
             >
               <GitBranch size={13} /> 编辑
@@ -331,10 +268,10 @@ function MainFlowCard({
           presets={fullFlow.option_presets || []}
           values={optValues}
           onChange={handleOptChange}
-          onSaveDefault={handleSaveDefaults}
+          onSaveDefault={values => saveDefaults('options', values)}
           saving={savingOpt}
           autoSaveStatus={autoSaveStatus}
-          catalogBar={catalogBar}
+          catalogBar={catalogBar ? { ...catalogBar, flush: () => writes.flush() } : null}
           projectId={flowSummary.project || fullFlow?.project || ''}
           onOpenRouteStudio={onOpenRouteStudio}
           compact
@@ -366,7 +303,7 @@ function MainFlowCard({
                 presets={fullFlow.param_presets || []}
                 values={paramValues}
                 onChange={handleParamChange}
-                onSaveDefault={handleSaveParamDefaults}
+                onSaveDefault={values => saveDefaults('params', values)}
                 saving={savingParam}
                 autoSaveStatus={autoSaveStatus}
                 compact
@@ -396,10 +333,6 @@ export default function Dashboard({
   onCancelSchedule,
   onCancelAllSchedules,
   onOpenSchedulesTab,
-  config = null,
-  onSyncApCatalog,
-  onOpenApCatalog,
-  onSaveApCatalogPath,
   onRunFlow,
   onPause,
   onResume,
@@ -667,12 +600,7 @@ export default function Dashboard({
                 onStop={onStop}
                 onEdit={onOpenFlow}
                 onCancelSchedule={onCancelSchedule}
-                catalogBar={f.has_catalog_strategy && onSyncApCatalog ? {
-                  configuredPath: config?.settings?.ap_products_catalog_path || 'ap_products_catalog.csv',
-                  onSync: onSyncApCatalog,
-                  onOpen: onOpenApCatalog,
-                  onSavePath: onSaveApCatalogPath,
-                } : null}
+                catalogBar={f.has_catalog_strategy ? { project: f.project, flowId: f.id } : null}
                 childSessionStatus={childSessionStatus}
                 onToggleChildPreview={onToggleChildPreview}
                 onOpenRouteStudio={onOpenRouteStudio}

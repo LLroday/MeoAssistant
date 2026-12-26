@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   X, Video, Square, Circle, RefreshCw, Trash2, Copy, Sparkles, Volume2, VolumeX,
   Flag, Keyboard, Clock, Activity, CheckCircle2, Film, Layers, Sliders, AudioWaveform,
 } from 'lucide-react';
 import { api } from '../../api.js';
 import { formatDuration } from '../../helpers.js';
+import DemoDraftPanel from './DemoDraftPanel.jsx';
 
 export default function DemoStudioModal({
   windows = [],
@@ -14,6 +15,7 @@ export default function DemoStudioModal({
   hotkey = 'F8',
   liveStatus = null,
   onRefreshWindows,
+  onOpenFlow,
   onClose,
   toast,
 }) {
@@ -38,6 +40,7 @@ export default function DemoStudioModal({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [analyzingKey, setAnalyzingKey] = useState('');
   const [analysis, setAnalysis] = useState(null);
+  const analysisRequest = useRef(0);
   const [, setTick] = useState(0);
 
   useEffect(() => {
@@ -70,9 +73,7 @@ export default function DemoStudioModal({
       if (ctx?.context && !windowTitle && ctx.context.window_title) {
         setWindowTitle(ctx.context.window_title);
       }
-      if (!selectedId && list.length > 0) {
-        setSelectedId(list[0].id);
-      }
+      setSelectedId(id => id === 'practice_v1' || list.some(item => item.id === id) ? id : (list[0]?.id || ''));
     } finally {
       setLoading(false);
     }
@@ -111,6 +112,8 @@ export default function DemoStudioModal({
 
   // Load detail when selected demo changes
   useEffect(() => {
+    analysisRequest.current++;
+    setAnalyzingKey('');
     if (!selectedId) {
       setSelectedDetail(null);
       setAnalysis(null);
@@ -120,7 +123,14 @@ export default function DemoStudioModal({
     setLoadingDetail(true);
     setAnalysis(null);
     api.demoDetail(selectedId, false)
-      .then((res) => { if (!cancelled) setSelectedDetail(res?.demo || null); })
+      .then(async (res) => {
+        if (cancelled) return;
+        setSelectedDetail(res?.demo || null);
+        if (res.demo?.practice) {
+          const data = await api.analyzeDemo(selectedId, { target_key: 'space' });
+          if (!cancelled) setAnalysis({ ...data, key: 'space' });
+        }
+      })
       .catch(() => { if (!cancelled) setSelectedDetail(null); })
       .finally(() => { if (!cancelled) setLoadingDetail(false); });
     return () => { cancelled = true; };
@@ -150,6 +160,7 @@ export default function DemoStudioModal({
     setBusy(true);
     try {
       const res = await api.stopDemo();
+      if (!res?.demo?.frames_count) throw new Error('未生成有效的示教片段');
       setStatus({ recording: false });
       const newId = res?.demo?.id;
       toast?.(`示教录制已保存（${res?.demo?.frames_count ?? res?.demo?.frame_count ?? 0} 帧 / ${res?.demo?.events_count ?? res?.demo?.event_count ?? 0} 键鼠事件）`, 'success');
@@ -176,29 +187,33 @@ export default function DemoStudioModal({
 
   const handleAnalyzeKey = async (keyName) => {
     if (!selectedDetail?.id) return;
+    const request = ++analysisRequest.current;
     setAnalyzingKey(keyName);
     try {
       const res = await api.analyzeDemo(selectedDetail.id, {
         target_key: keyName,
         pre_window_ms: 450,
+        post_window_ms: 0,
         top_k: 5,
       });
+      if (request !== analysisRequest.current) return;
       setAnalysis({ key: keyName, ...res });
       toast?.(`已完成「${keyName}」音画触发信号挖掘`, 'success');
     } catch (e) {
       toast?.(`信号挖掘失败：${e.message || e}`, 'error');
     } finally {
-      setAnalyzingKey('');
+      if (request === analysisRequest.current) setAnalyzingKey('');
     }
   };
 
   const handleSaveAsBaseline = async (demo) => {
-    if (!demo) return;
+    if (!demo?.frames_count) return toast?.('空片段不能作为基线', 'error');
+    if (!window.confirm('已确认示教完整达成目标？确认后将标记为成功的手操基线。')) return;
     try {
       const durSec = Number(((demo.duration_ms || 0) / 1000).toFixed(1));
       const evCount = Number(demo.events_count ?? demo.event_count ?? (demo.events || []).length ?? 0);
       await api.saveBenchmark({
-        project_id: demo.project || selectedProjectId || 'global',
+        project: demo.project || selectedProjectId || 'global',
         source: 'human_demo',
         label: `真人示教 · ${demo.name || demo.id}`,
         demo_id: demo.id,
@@ -313,7 +328,7 @@ export default function DemoStudioModal({
               <option value={90}>最长 90s</option>
               <option value={120}>最长 120s</option>
               <option value={180}>最长 180s</option>
-              <option value={300}>最长 300s</option>
+              <option value={240}>最长 240s</option>
             </select>
 
             <label className="demo-audio-toggle" title="启用 WASAPI 进程独占音频录制（用于挖掘技能/弹反音效触发频段）">
@@ -341,6 +356,7 @@ export default function DemoStudioModal({
             )}
           </div>
 
+          {(status.error || status.warning) && <div role="alert" className="demo-hint-banner">{status.error || status.warning}</div>}
           {isRecording && (
             <div className="demo-live-strip">
               <span className="demo-live-badge">
@@ -436,6 +452,9 @@ export default function DemoStudioModal({
             <>
               {/* Left List */}
               <div className="demo-list-pane">
+                <button type="button" disabled={isRecording}
+                  className={'btn small ' + (selectedId === 'practice_v1' ? 'primary' : '')}
+                  onClick={() => setSelectedId('practice_v1')}><Sliders size={13} /> 离线练习 · 模拟误报</button>
                 {loading && demos.length === 0 ? (
                   <div className="demo-list-empty">加载中…</div>
                 ) : demos.length === 0 ? (
@@ -488,6 +507,7 @@ export default function DemoStudioModal({
                 ) : (
                   <div className="demo-detail-stack">
                     {/* Detail Hero Card */}
+                    {selectedDetail.warning && <div role="alert" className="demo-hint-banner">{selectedDetail.warning}</div>}
                     <div className="demo-detail-card">
                       <div className="demo-detail-head">
                         <div className="min-w-0 flex-1">
@@ -496,7 +516,7 @@ export default function DemoStudioModal({
                             <span className="demo-info-pill mono">{selectedDetail.id}</span>
                             <span className="demo-info-pill">窗口：{selectedDetail.window_title} ({selectedDetail.reference_width}×{selectedDetail.reference_height})</span>
                             <span className="demo-info-pill">{((selectedDetail.duration_ms || 0) / 1000).toFixed(1)}s</span>
-                            <span className="demo-info-pill">{selectedDetail.frames_count ?? selectedDetail.frame_count ?? 0} 帧 @ {selectedDetail.fps || 12}FPS</span>
+                            <span className="demo-info-pill">{selectedDetail.frames_count ?? selectedDetail.frame_count ?? 0} 帧 · 目标 {selectedDetail.fps || 12} FPS {selectedDetail.measured_fps != null && ' · 实际 ' + selectedDetail.measured_fps + ' FPS'}</span>
                             {selectedDetail.audio_file && (
                               <span className="demo-info-pill audio">
                                 <AudioWaveform size={11} /> {selectedDetail.audio_mode || 'WASAPI'} {selectedDetail.audio_sample_rate || 16000}Hz
@@ -515,7 +535,7 @@ export default function DemoStudioModal({
                           >
                             <Copy size={12} /> 复制 ID
                           </button>
-                          <button
+                          {!selectedDetail.practice && <><button
                             type="button"
                             className="btn small primary"
                             onClick={() => void handleSaveAsBaseline(selectedDetail)}
@@ -528,13 +548,13 @@ export default function DemoStudioModal({
                             onClick={() => void handleDeleteDemo(selectedDetail.id)}
                           >
                             <Trash2 size={12} /> 删除
-                          </button>
+                          </button></>}
                         </div>
                       </div>
                     </div>
 
                     {/* Key / Mouse Event Chips */}
-                    <div className="demo-section-box">
+                    {!selectedDetail.practice && <div className="demo-section-box">
                       <div className="demo-section-title">
                         <Keyboard size={14} />
                         <span>捕获到的按键 / 鼠标事件</span>
@@ -564,15 +584,18 @@ export default function DemoStudioModal({
                           })}
                         </div>
                       )}
-                    </div>
+                    </div>}
 
+                    <DemoDraftPanel key={selectedDetail.id} demo={selectedDetail} demos={demos}
+                      analysis={analysis?.demo_id === selectedDetail.id ? analysis : null}
+                      onOpenFlow={onOpenFlow} onClose={onClose} toast={toast} />
                     {/* Signal Discovery Results */}
-                    {analysis ? (
+                    {selectedDetail.practice ? null : analysis ? (
                       <div className="demo-analysis-box">
                         <div className="demo-analysis-head">
                           <Sparkles size={14} />
                           <strong>按键「{analysis.key}」触发前音画信号挖掘结果</strong>
-                          <span className="demo-info-pill">匹配事件 {analysis.events_matched ?? analysis.matched_events ?? 0} 次</span>
+                          <span className="demo-info-pill">匹配事件 {analysis.target_events_count ?? 0} 次</span>
                         </div>
                         <div className="demo-analysis-grid">
                           <div className="demo-analysis-col">

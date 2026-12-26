@@ -9,8 +9,7 @@ const visionBackend = require('./vision-backend');
 const VALID_OCR_PROFILES = Object.freeze(['auto', 'fast', 'accurate', 'vlm']);
 const DEFAULT_VLM_OCR_PROMPT = 'Extract all visible UI text, labels, numbers, and button captions in reading order. Return one text line per line without extra commentary or markdown fences.';
 
-const onnxProbeCache = new Map();
-const ONNX_PROBE_TTL_MS = 15000;
+const { isStopError } = require('./primitives');
 
 // MEO_OCR_DEFAULT_PROFILE (fast|accurate) replaces the implicit "auto" profile, e.g. "accurate" for
 // Traditional-Chinese clients, which the fast (PP-OCRv4) model misreads (戰 → 载).
@@ -45,7 +44,7 @@ function resolveOcrProfileDir(profile = 'fast', { modelDir = '', accurateModelDi
   const root = resolveNativeOcrRoot();
   if (p === 'accurate') {
     const explicit = String(accurateModelDir || '').trim();
-    if (explicit) return explicit;
+    if (explicit) return path.resolve(explicit);
     const candidates = [
       path.join(root, 'accurate'),
       path.resolve(root, '../visionpro/ocr-models/accurate'),
@@ -56,10 +55,9 @@ function resolveOcrProfileDir(profile = 'fast', { modelDir = '', accurateModelDi
     return candidates[0];
   }
   const explicitFast = String(modelDir || '').trim();
-  if (explicitFast) return explicitFast;
+  if (explicitFast) return path.resolve(explicitFast);
   const subFast = path.join(root, 'fast');
-  if (fs.existsSync(subFast)) return subFast;
-  return '';
+  return fs.existsSync(subFast) ? subFast : root;
 }
 
 function isVlmConfigured(vlm) {
@@ -68,15 +66,14 @@ function isVlmConfigured(vlm) {
 }
 
 async function probeOnnxOcr(modelDir = '', visionProPath = '', force = false) {
-  const key = `${String(modelDir || '')}|${String(visionProPath || '')}`;
-  const now = Date.now();
-  const cached = onnxProbeCache.get(key);
-  if (!force && cached && (now - cached.at) < ONNX_PROBE_TTL_MS) {
-    return cached.status;
-  }
-  const status = await visionBackend.ocrOnnxStatus(modelDir, { customPath: visionProPath, force });
-  onnxProbeCache.set(key, { at: now, status });
-  return status;
+  const s = await visionBackend.ocrOnnxStatus(modelDir, { customPath: visionProPath, force });
+  // Older Pro binaries used 'ready' for recognition-only models.
+  const singleLineReady = Boolean(s.ok && (s.singleLineReady ?? s.ready));
+  return { ...s, singleLineReady, ready: singleLineReady && Boolean(s.hasDet) };
+}
+
+function canRecognize(status, singleLine) {
+  return Boolean(status?.ready || (singleLine && status?.singleLineReady));
 }
 
 async function getOcrStatus({
@@ -95,23 +92,8 @@ async function getOcrStatus({
   const accDir = resolveOcrProfileDir('accurate', { modelDir, accurateModelDir });
   const [onnxFast, onnxAccurate] = await Promise.all([
     probeOnnxOcr(fastDir, visionProPath, force),
-    accDir && fs.existsSync(accDir)
-      ? probeOnnxOcr(accDir, visionProPath, force)
-      : Promise.resolve({
-        available: Boolean(onnxFastReadyHint()),
-        ok: true,
-        engine: 'onnx',
-        ready: false,
-        hasDet: false,
-        modelDir: accDir,
-        detPath: '',
-        recPath: '',
-        clsPath: '',
-        dictPath: '',
-        missing: ['det.onnx', 'rec.onnx', 'keys.txt'],
-      }),
+    probeOnnxOcr(accDir, visionProPath, force),
   ]);
-  function onnxFastReadyHint() { return true; }
   let effective = 'winrt';
   if (mode === 'onnx') {
     effective = onnxFast.ready ? 'onnx' : 'unavailable';
@@ -136,12 +118,18 @@ async function getOcrStatus({
     profiles: {
       fast: {
         ready: Boolean(onnxFast.ready),
+        singleLineReady: Boolean(onnxFast.singleLineReady),
+        hasDet: Boolean(onnxFast.hasDet),
+        error: onnxFast.error || onnxFast.reason || '',
         engine: onnxFast.ready ? 'onnx' : (winrtReady ? 'winrt' : 'unavailable'),
         modelDir: onnxFast.modelDir || fastDir || resolveNativeOcrRoot(),
         missing: onnxFast.missing || [],
       },
       accurate: {
         ready: Boolean(onnxAccurate.ready),
+        singleLineReady: Boolean(onnxAccurate.singleLineReady),
+        hasDet: Boolean(onnxAccurate.hasDet),
+        error: onnxAccurate.error || onnxAccurate.reason || '',
         engine: onnxAccurate.ready ? 'onnx' : 'unavailable',
         modelDir: onnxAccurate.modelDir || accDir,
         missing: onnxAccurate.missing || [],
@@ -495,7 +483,7 @@ async function ocrShm(shmName, opts = {}) {
   if (reqProfile === 'accurate') {
     const accDir = resolveOcrProfileDir('accurate', { modelDir, accurateModelDir });
     const accSt = accDir && fs.existsSync(accDir) ? await probeOnnxOcr(accDir, visionProPath, false) : null;
-    if (accSt && accSt.ready) {
+    if (canRecognize(accSt, singleLine)) {
       const onnxRes = await visionBackend.ocrOnnx({ ...rpcBase, modelDir: accDir }, { customPath: visionProPath });
       if (onnxRes && onnxRes.ok) {
         return {
@@ -523,7 +511,7 @@ async function ocrShm(shmName, opts = {}) {
 
   const fastDir = resolveOcrProfileDir('fast', { modelDir, accurateModelDir });
   const fastSt = await probeOnnxOcr(fastDir, visionProPath, false);
-  if (fastSt && fastSt.ready) {
+  if (canRecognize(fastSt, singleLine)) {
     const onnxRes = await visionBackend.ocrOnnx({ ...rpcBase, modelDir: fastDir || '' }, { customPath: visionProPath });
     if (onnxRes && onnxRes.ok) {
       return {
@@ -588,7 +576,7 @@ async function ocrFile(filePath, opts = {}) {
     if (reqProfile === 'accurate') {
       const accDir = resolveOcrProfileDir('accurate', { modelDir, accurateModelDir });
       const accSt = accDir && fs.existsSync(accDir) ? await probeOnnxOcr(accDir, visionProPath, false) : null;
-      if (accSt && accSt.ready) {
+      if (canRecognize(accSt, singleLine)) {
         try {
           const onnxRes = await visionBackend.ocrOnnx({
             path: absPath,
@@ -611,6 +599,7 @@ async function ocrFile(filePath, opts = {}) {
           }
           fallbackReason = onnxRes?.error || 'accurate ONNX OCR 执行失败';
         } catch (e) {
+          if (isStopError(e)) throw e;
           fallbackReason = e?.message || 'accurate ONNX OCR 异常';
         }
       } else {
@@ -632,7 +621,7 @@ async function ocrFile(filePath, opts = {}) {
     if (mode === 'onnx' || mode === 'auto') {
       const fastDir = resolveOcrProfileDir('fast', { modelDir, accurateModelDir });
       const onnxSt = await probeOnnxOcr(fastDir, visionProPath, false);
-      if (onnxSt && onnxSt.ready) {
+      if (canRecognize(onnxSt, singleLine)) {
         try {
           const onnxRes = await visionBackend.ocrOnnx({
             path: absPath,
@@ -657,17 +646,21 @@ async function ocrFile(filePath, opts = {}) {
           if (mode === 'onnx' || (reqProfile === 'fast' && strictProfile)) {
             return { ok: false, error: onnxRes?.error || 'ONNX OCR 识别失败', backend: 'onnx', requested_profile: reqProfile, actual_profile: 'unavailable' };
           }
+          fallbackReason ||= onnxRes?.error || 'ONNX OCR 识别失败';
         } catch (e) {
+          if (isStopError(e)) throw e;
           if (mode === 'onnx' || (reqProfile === 'fast' && strictProfile)) {
             return { ok: false, error: e?.message || 'ONNX OCR 识别失败', backend: 'onnx', requested_profile: reqProfile, actual_profile: 'unavailable' };
           }
-          // In 'auto' mode, fall through seamlessly to WinRT OCR
+          fallbackReason ||= e?.message || 'ONNX OCR 异常';
         }
       } else if (mode === 'onnx' || (reqProfile === 'fast' && strictProfile)) {
         const missing = Array.isArray(onnxSt?.missing) && onnxSt.missing.length
           ? `（缺少：${onnxSt.missing.join(', ')}；模型目录：${onnxSt.modelDir || 'native/ocr-models'}）`
           : '';
         return { ok: false, error: `本地 ONNX OCR 模型未就绪${missing}`, backend: 'onnx', requested_profile: reqProfile, actual_profile: 'unavailable' };
+      } else {
+        fallbackReason ||= onnxSt?.error || ('本地 ONNX OCR 模型未就绪 ' + (onnxSt?.missing || []).join(', '));
       }
     }
 

@@ -81,6 +81,7 @@ function resolveGraphCoordAdapter(graph, sdk) {
   };
 }
 
+const { assertCheckResults } = require('../shared/scan-contract');
 const L1_KINDS = new Set(['cursor_state', 'pixels', 'color_ratio', 'hsv_ratio', 'bar_fill']);
 const LAYER_RANK = Object.freeze({ modal: 400, transient: 300, subscreen: 200, screen: 200, base: 100 });
 
@@ -103,8 +104,9 @@ function matchTextRule(text, pred) {
     try {
       const re = new RegExp(pred.regex, 'i');
       if (!re.test(raw) && !re.test(clean)) return false;
-    } catch {
-      return false;
+    } catch (e) {
+      if (isStopError(e)) throw e;
+      throw new Error('图谱正则无效 ' + e.message);
     }
   }
   return Boolean(pred.exact || pred.includes || pred.regex || pred.excludes);
@@ -123,7 +125,7 @@ function buildL1Batch(graph, adapter = null) {
     if (keyToId.has(sig)) return;
     const cid = `g_l1_${checks.length}`;
     keyToId.set(sig, cid);
-    const adapted = { id: cid, ...pred };
+    const adapted = { ...pred, id: cid };
     if (adapter) {
       if (adapted.region) adapted.region = adapter.region(adapted.region, pred.layout_anchor || 'auto');
       if (adapted.points) adapted.points = adapter.pointsSpec(adapted.points, pred.layout_anchor || 'auto');
@@ -155,7 +157,7 @@ function evalL1Predicate(pred, l1Results, keyToId) {
 async function evalL2Predicate(pred, graph, frame, sdk, adapter = null) {
   if (pred.kind === 'ocr_anchor') {
     const anchor = graph.shared_anchors?.[pred.anchor];
-    if (!anchor) return false;
+    if (!anchor) throw new Error('图谱缺少 OCR 锚点 ' + pred.anchor);
     const reg = adapter ? adapter.region(anchor.region || '', anchor.layout_anchor || 'auto') : (anchor.region || '');
     const res = await frame.ocr(reg, {
       scale: anchor.scale || 2,
@@ -174,7 +176,7 @@ async function evalL2Predicate(pred, graph, frame, sdk, adapter = null) {
     return matchTextRule(res?.text || '', pred);
   }
   if (pred.kind === 'template') {
-    if (!pred.asset || typeof sdk?.findImage !== 'function') return false;
+    if (!pred.asset || typeof sdk?.findImage !== 'function') throw new Error('图谱缺少 template 素材或匹配接口');
     const cap = await frame.capture();
     const reg = adapter ? adapter.region(pred.region || '', pred.layout_anchor || 'auto') : (pred.region || '');
     const res = await sdk.findImage(pred.asset, {
@@ -184,9 +186,10 @@ async function evalL2Predicate(pred, graph, frame, sdk, adapter = null) {
       fresh: false,
       captureId: cap?.captureId || undefined,
     });
-    return Boolean(res?.found);
+    if (!res || res.ok === false || res.error || typeof res.found !== 'boolean') throw new Error(res?.error || '图谱模板匹配没有有效结果');
+    return res.found;
   }
-  return false;
+  throw new Error('图谱未支持的检测类型 ' + pred.kind);
 }
 
 /**
@@ -206,6 +209,7 @@ async function evaluateGraphFrame(graph, frame, sdk, opts = {}) {
       ...(opts.captureId ? { captureId: opts.captureId } : {}),
     });
     l1Results = scanOut?.results || {};
+    assertCheckResults(l1Checks, l1Results);
   }
   const l1Ms = Date.now() - t0;
 
@@ -358,7 +362,7 @@ async function executeGraphAction(sdk, action, graph = null, keyMap = null) {
   if (kind === 'key') {
     const k = resolveKeyFromBindings(action, graph, keyMap);
     if (!k) throw new Error(`UI 图谱 key 动作未解析到有效按键（keyRef=${action.keyRef || ''}）`);
-    await sdk.key(k, 'tap', Number(action.holdMs || 60), Number(action.times || 1));
+    await sdk.key(k, 'tap', Number(action.holdMs || 60), { times: Number(action.times || 1) });
     return;
   }
   if (kind === 'combo') {
@@ -511,6 +515,9 @@ async function evaluateGraphOffline(rawGraph, {
   winhelper = null,
   ocrCaptureFn = null,
   findTemplateOnCaptureFn = null,
+  runOfflineEval = true,
+  strictReferenceSize = false,
+  deadline = 0,
 } = {}) {
   const graph = normalizeGraph(rawGraph);
   const structural = validateGraphStructure(graph);
@@ -523,6 +530,7 @@ async function evaluateGraphOffline(rawGraph, {
       name: graph.screens[sid].name,
       layer: graph.screens[sid].layer,
       ref_count: (graph.screens[sid].refs || []).length,
+      invalid_refs: 0,
       self_hits: 0,
       self_total: 0,
       false_positives: [],
@@ -534,17 +542,28 @@ async function evaluateGraphOffline(rawGraph, {
   const collisions = [];
   const selfMisses = [];
 
-  if (winhelper && typeof resolveRefPath === 'function') {
+  const planned = screenIds.reduce((sum, sid) => sum + screenHealth[sid].ref_count, 0);
+  if (runOfflineEval) {
     for (const expectedSid of screenIds) {
       const sc = graph.screens[expectedSid];
       for (const ref of (sc.refs || [])) {
-        const fp = resolveRefPath(ref.file);
-        if (!fp || !fs.existsSync(fp)) continue;
-        let capId = 0;
+        let capId = 0, missing = false;
         try {
+          if (deadline && Date.now() >= deadline) throw new Error('离线参考图评测超出时间预算');
+          if (!winhelper || !resolveRefPath) throw new Error('未提供离线图像读取接口');
+          const fp = resolveRefPath(ref.file);
+          if (!fp || !fs.existsSync(fp)) {
+            missing = true;
+            throw new Error('缺失参考图 ' + ref.file);
+          }
           const imp = await winhelper.call('import_capture', { filePath: fp }, 15000);
           capId = Number(imp?.captureId || 0);
-          if (capId <= 0) continue;
+          if (!(capId > 0 && imp.width > 0 && imp.height > 0)) throw new Error(imp?.error || '未取得有效参考帧');
+          if (strictReferenceSize && (imp.width !== graph.reference_width || imp.height !== graph.reference_height ||
+            (ref.width && ref.width !== imp.width) || (ref.height && ref.height !== imp.height))) {
+            throw new Error('参考图尺寸不匹配，实际 ' + imp.width + '×' + imp.height +
+              '，图谱要求 ' + graph.reference_width + '×' + graph.reference_height + '，请使用原尺寸图');
+          }
 
           // Build a lightweight offline SDK wrapper bound to this imported captureId,
           // scaling reference coordinates accurately to the ref image's actual resolution (including 960x540 JPEGs & 21:9 refs!)
@@ -568,13 +587,13 @@ async function evaluateGraphOffline(rawGraph, {
                   ...(c.points ? { points: projectAnchoredPointsSpec(c.points, graph.reference_width, graph.reference_height, imgW, imgH, fitMode, c.layout_anchor || 'auto') } : {}),
                 }));
               const out = staticChecks.length > 0
-                ? await winhelper.call('scan', { captureId: capId, checks: staticChecks }, 15000)
+                ? await winhelper.call('scan', { captureId: capId, checks: staticChecks, ephemeral: true }, 15000)
                 : { results: {} };
               const results = { ...(out?.results || {}) };
               for (const c of all) {
                 if (c.kind !== 'cursor_state') continue;
                 if (!hasCursorMeta) {
-                  results[c.id] = { found: false, matched: false, offline_unknown: true };
+                  throw new Error('参考图缺少 cursor_locked 元数据');
                 } else {
                   const locked = Boolean(ref.cursor_locked);
                   const showing = !locked;
@@ -591,11 +610,13 @@ async function evaluateGraphOffline(rawGraph, {
               return { ...out, results };
             },
             async ocr(region, ocrOpts = {}) {
-              if (typeof ocrCaptureFn !== 'function') return [];
-              return ocrCaptureFn(capId, scaleOfflineRegion(region), ocrOpts);
+              if (typeof ocrCaptureFn !== 'function') throw new Error('未提供 OCR 接口');
+              const lines = await ocrCaptureFn(capId, scaleOfflineRegion(region), ocrOpts);
+              if (!Array.isArray(lines)) throw new Error(lines?.error || '无有效 OCR 结果');
+              return lines;
             },
             async findImage(asset, imgOpts = {}) {
-              if (typeof findTemplateOnCaptureFn !== 'function') return { found: false };
+              if (typeof findTemplateOnCaptureFn !== 'function') throw new Error('未提供模板匹配接口');
               return findTemplateOnCaptureFn(capId, asset, {
                 ...imgOpts,
                 ...(imgOpts.region ? { region: scaleOfflineRegion(imgOpts.region) } : {}),
@@ -636,21 +657,26 @@ async function evaluateGraphOffline(rawGraph, {
           matrix.push({
             expected_screen: expectedSid,
             ref_id: ref.id,
+            status: 'evaluated',
             matched_screens: matched,
             winner: evalRes.screenId,
             self_hit: selfHit,
           });
         } catch (e) {
           if (isStopError(e)) throw e;
+          screenHealth[expectedSid].invalid_refs++;
           matrix.push({
             expected_screen: expectedSid,
             ref_id: ref.id,
+            ref_file: ref.file,
+            status: missing ? 'missing' : 'error',
             error: e?.message || String(e),
           });
         } finally {
           // GAP-107 mandatory capture release
           if (capId > 0) {
-            await winhelper.call('release_capture', { captureId: capId }, 3000).catch(() => {});
+            try { await winhelper.call('release_capture', { captureId: capId }, 3000); }
+            catch (e) { if (isStopError(e) || strictReferenceSize) throw e; }
           }
         }
       }
@@ -659,7 +685,11 @@ async function evaluateGraphOffline(rawGraph, {
 
   for (const sid of screenIds) {
     const h = screenHealth[sid];
-    if (h.self_total === 0) {
+    if (!runOfflineEval) {
+      h.status = 'not_evaluated';
+    } else if (h.invalid_refs) {
+      h.status = 'invalid';
+    } else if (h.self_total === 0) {
       h.status = 'no_refs';
     } else if (h.false_positives.length > 0) {
       h.status = 'collision';
@@ -670,11 +700,17 @@ async function evaluateGraphOffline(rawGraph, {
     }
   }
 
+  const valid = matrix.filter(row => row.status === 'evaluated').length;
+  const missing = matrix.filter(row => row.status === 'missing').length;
+  const errors = matrix.filter(row => row.status === 'error').length;
+  const uncovered = screenIds.filter(sid => !screenHealth[sid].ref_count);
+  const complete = planned > 0 && valid === planned && uncovered.length === 0;
   return {
-    ok: structural.ok && collisions.length === 0 && selfMisses.length === 0,
+    ok: structural.ok && (!runOfflineEval || (complete && collisions.length === 0 && selfMisses.length === 0)),
     structural,
     offline_eval: {
-      evaluated_refs: matrix.length,
+      requested: runOfflineEval, complete, planned_refs: planned, evaluated_refs: valid,
+      missing_refs: missing, error_refs: errors, invalid_refs: missing + errors, uncovered_screens: uncovered,
       collisions,
       self_misses: selfMisses,
       matrix,

@@ -20,6 +20,7 @@ const EXCLUDED_AGENT_TOOLS = new Set([
 ]);
 
 const CORE_READ_TOOLS = [
+  'get_handoff_context',
   'get_engine_guide',
   'search_sdk',
   'list_recipes',
@@ -70,7 +71,7 @@ const TOOL_GROUPS = {
     desc: 'explore_action 试探操作、probe_action_effect 因果测速、test_vision_offline 多图正负样本批测、eval_flow_snippet 只读脚本沙盒试跑、evaluate_scan_on_capture 单图校验、save_asset_from_capture 无损切图与素材袋读取',
     tools: [
       'explore_action', 'probe_action_effect', 'test_vision_offline', 'eval_flow_snippet', 'evaluate_scan_on_capture', 'save_asset_from_capture',
-      'probe_window_background', 'list_cdp_targets',
+      'probe_window_background', 'list_cdp_targets', 'inspect_ui_controls', 'compare_flow_offline',
       'list_collections', 'get_collection', 'promote_collection_item', 'save_extracted_config',
     ],
   },
@@ -79,7 +80,7 @@ const TOOL_GROUPS = {
     label: '界面路由图谱编辑与验收',
     desc: '创建/维护项目界面路由图、节点/边/参考图管理、混淆矩阵离线体检与路由测试',
     tools: [
-      'create_ui_graph', 'update_ui_graph', 'delete_ui_graph',
+      'create_ui_graph', 'update_ui_graph', 'delete_ui_graph', 'adapt_ui_graph',
       'upsert_ui_screen', 'save_ui_screen_ref', 'merge_ui_screens', 'delete_ui_screen',
       'upsert_ui_edge', 'delete_ui_edge',
       'validate_ui_graph', 'test_ui_route', 'start_ui_graph_recording', 'stop_ui_graph_recording',
@@ -100,10 +101,11 @@ const TOOL_GROUPS = {
     label: '项目、任务流与配置项管理',
     desc: '创建/更新项目、管理任务流元数据/options/params/settings、复制/移动/删除任务流及全量知识列表',
     tools: [
-      'create_project', 'update_project', 'create_flow', 'move_flow',
+      'create_project', 'update_project', 'create_flow', 'move_flow', 'sync_catalog',
       'set_flow_options', 'set_option_values', 'set_flow_params', 'set_param_values',
       'update_flow_settings', 'update_flow', 'duplicate_flow', 'delete_flow',
       'list_project_knowledge', 'delete_project_knowledge',
+      'preview_bundle', 'apply_bundle', 'get_bundle_rollback', 'undo_bundle',
     ],
   },
   auto_tasks: {
@@ -111,7 +113,7 @@ const TOOL_GROUPS = {
     label: '自动任务队列与 Windows 子会话',
     desc: '创建/编排一条龙自动任务队列、触发运行与管理 Windows 隔离真后台子会话',
     tools: [
-      'list_auto_tasks', 'create_auto_task', 'update_auto_task', 'delete_auto_task', 'run_auto_task',
+      'list_auto_tasks', 'create_auto_task', 'update_auto_task', 'delete_auto_task', 'run_auto_task', 'table_batch',
       'get_child_session_status', 'connect_child_session',
     ],
   },
@@ -122,13 +124,14 @@ const TOOL_GROUPS = {
     tools: [
       'start_demo_recording', 'stop_demo_recording', 'get_demo_recording_status',
       'list_demo_recordings', 'get_demo_recording',
-      'evaluate_sensors_on_demo', 'analyze_demo_triggers',
+      'evaluate_sensors_on_demo', 'analyze_demo_triggers', 'generate_flow_from_demo',
       'save_baseline_benchmark', 'list_baseline_benchmarks', 'compare_run_with_baseline',
     ],
   },
 };
 
 const READ_ONLY_TOOLS = new Set([
+  'preview_bundle', 'get_bundle_rollback', 'compare_flow_offline', 'inspect_ui_controls',
   ...CORE_READ_TOOLS,
   'load_tool_group',
   'ask_user',
@@ -192,6 +195,7 @@ const DESTRUCTIVE_TOOLS = new Set([
 ]);
 
 const FLOW_MUTATING_TOOLS = new Set([
+  'generate_flow_from_demo',
   'create_script_flow',
   'patch_flow_script',
   'update_flow_script',
@@ -267,6 +271,11 @@ const SCHEMA_BY_NAME = new Map(
 
 function getToolRisk(name, args = {}) {
   const n = String(name || '');
+  if (n === 'table_batch' && ['preview','export_results','export_failed'].includes(args.action)) return 'read';
+  if (n === 'adapt_ui_graph') return ['preview','history'].includes(args.mode) ? 'read' : 'destructive';
+  if (n === 'apply_bundle' || n === 'undo_bundle') return 'destructive';
+  if (n === 'run_auto_task' && args.plan_only === true) return 'read';
+  if (n === 'generate_flow_from_demo' && args.save !== true) return 'read';
   if (n === 'test_ui_route' && args && args.dry_run !== false) return 'read';
   if (n === 'run_flow' && args && args.dry_run === true) return 'read';
   if (READ_ONLY_TOOLS.has(n)) return 'read';

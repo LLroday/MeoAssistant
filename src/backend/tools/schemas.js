@@ -1,5 +1,33 @@
 'use strict';
 
+const { taskFields, taskRunFields, tableFields } = require('../../shared/auto-task-contract');
+const { acceptanceRulesSchema } = require('../../shared/acceptance');
+const reviewEvidence = {
+  dimension_results: { type: 'object', description: '四维审查含 intent_alignment、live_correctness、performance、robustness，各项为 {status, note}。' },
+  criteria_checks: { type: 'array', description: '对应目标的逐条核验结果', items: {
+    type: 'object', required: ['criterion','passed','evidence'],
+    properties: { criterion: { type:'string' }, passed: { type:'boolean' }, evidence: { type:'string' } },
+  } },
+};
+const frameLabels = perSensor => ({
+  type: 'array', description: '人工标注优先于事件窗口。unknown 帧不计分。', items: {
+    type: 'object', required: ['frame_idx', 'label'], additionalProperties: false,
+    properties: {
+      frame_idx: { type: 'integer', minimum: 0 }, label: { type: 'string', enum: ['positive','negative','unknown'] },
+      ...(perSensor ? { sensor_id: { type: 'string' } } : {}),
+    },
+  },
+});
+const flowSpec = {
+  type: 'object', description: '任务目标与可执行验收条件，文字提醒不会自动成为执行限制',
+  properties: {
+    user_goal: { type:'string' }, non_negotiables: { type:'array', items:{type:'string'} },
+    priorities: { type:'array', items:{type:'string'} }, target_cycle_sec: {type:'number', minimum:0},
+    acceptance_criteria: { type:'array', items:{type:'string'} }, strategy_notes: {type:'string'},
+    acceptance_rules: acceptanceRulesSchema,
+  },
+};
+
 function schema(name, description, properties, required = []) {
   return {
     type: 'function',
@@ -15,13 +43,20 @@ function schema(name, description, properties, required = []) {
   };
 }
 
+const expectedRevision = { type: 'string', description: '可选。传入 get_flow 返回的 revision，若流程内容已变更，拒绝操作并提示版本冲突。' };
+
+const flowCoordinateOptions = {
+  coord_fit: { type: 'string', enum: ['stretch', 'contain'], description: '逻辑坐标拉伸或等比居中' },
+  coord_inset: { type: 'object', description: '视口边距，left/top/right/bottom 为非负物理像素' },
+};
+
 const TOOL_SCHEMAS = [
   schema('get_engine_guide', '获取妙妙助手引擎核心开发指南（必读：5步标准建流闭环、三层数据模型、本机前台穿透 vs Windows 子会话、跨分辨率虚拟坐标空间、视觉成本分级与自愈护栏）。', {
     topic: { type: 'string', description: '可选主题：all（默认全部）/ quickstart / execution_modes / coord_space / data_layers / vision_hierarchy / error_recovery' },
   }),
   schema('search_sdk', '按关键词或分类查询 MeoScript 全部 meo.* SDK 接口的精确函数签名、参数说明、返回值、代码示例与避坑提示（严禁凭记忆编造 meo.* 方法）。', {
-    query: { type: 'string', description: '搜索关键词（如 "子会话" / "withSession" / "卡条" / "ocr" / "readNumber" / "followRoute"，留空返回全量）' },
-    category: { type: 'string', description: '可选分类：state_config / timing_control / input / vision_fast / vision_ocr / vision_template / vision_advanced / window_session / nav_3d / data_files / ui_feedback / sidecar' },
+    query: { type: 'string', description: '支持完整名称精确检索（区分 meo.Box 与 meo.box），或搜索关键词（如 "子会话" / "withSession" / "卡条" / "ocr" / "readNumber" / "followRoute"，留空返回全量）' },
+    category: { type: 'string', description: '可选分类：state_config / timing_control / input / vision_fast / vision_ocr / vision_template / vision_advanced / window_session / nav_3d / realtime_control / data_files / ui_automation / ui_feedback / sidecar' },
   }),
   schema('list_recipes', '列出引擎内置的经典任务流配方模板（状态机、闭环点击重试、30Hz反应器、卡条识别、动态预约循环、本机+子会话跨窗口协同、3D航路导航），适合新建任务流前参考套用。', {
     query: { type: 'string', description: '可选关键词过滤' },
@@ -98,16 +133,23 @@ const TOOL_SCHEMAS = [
     project_id: { type: 'string', description: '项目 ID' },
     item_id: { type: 'string', description: '知识条目 ID（kn_xxxx）' },
   }, ['project_id', 'item_id']),
+  schema('sync_catalog', '预览指定项目的策略目录差异。strategy_list 用 catalogGroup 绑定分组。先向用户展示 changes、skipped，取得确认后原样携带路径、项目、preview_id 和 confirm=true 重试。变更前逐流程加锁、留快照，版本冲突必须重新预览。', {
+    project: { type: 'string', description: '仅同步该项目，必填' },
+    path: { type: 'string', description: 'CSV 路径，相对路径基于数据目录。省略时读取项目配置。' },
+    confirm: { type: 'boolean', default: false },
+    preview_id: { type: 'string', description: '确认时必须匹配上一次预览' },
+  }, ['project']),
   schema('list_flows', '列出本机所有已保存的任务流摘要（含项目、文件夹、类型与配置项数量）。', {
     project: { type: 'string', description: '可选：按项目 ID 过滤' },
   }),
-  schema('get_flow', '获取指定任务流的完整结构（节点、连线、变量、配置项、监视器、AI监督与校验结果）。', {
+  schema('get_flow', '获取指定任务流的 revision 及完整结构（节点、连线、变量、配置项、监视器、AI监督与校验结果）。', {
     flow_id: { type: 'string', description: '任务流 ID' },
   }, ['flow_id']),
   schema('create_flow', '创建一个新任务流（默认可视化蓝图，也可通过 mode="script" 创建纯脚本任务流，或传 recipe_id 直接套用经典配方）。', {
     name: { type: 'string', description: '任务流名称' },
     description: { type: 'string', description: '任务流说明' },
     window_title: { type: 'string', description: '目标窗口标题（留空则继承所属项目默认窗口）' },
+    ...flowCoordinateOptions,
     reference_width: { type: 'number', description: '录制坐标时的参考客户区宽度（如 1920），设置后自动启用跨分辨率虚拟坐标空间' },
     reference_height: { type: 'number', description: '录制坐标时的参考客户区高度（如 1080）' },
     supports_child_session: { type: 'boolean', description: '是否支持 Windows 子会话后台无感运行（默认 true）' },
@@ -118,13 +160,14 @@ const TOOL_SCHEMAS = [
     kind: { type: 'string', description: '任务流类型：main（主任务流）/ sub（子流程）/ tool（工具）' },
     mode: { type: 'string', description: '执行模式：blueprint（可视化蓝图）或 script（MeoScript 脚本）' },
     script: { type: 'string', description: '当 mode="script" 时的 JavaScript 代码体' },
-    spec: { type: 'object', description: '推荐：任务流需求契约 { user_goal, non_negotiables[], priorities[], target_cycle_sec?, acceptance_criteria[], strategy_notes? }，沉淀用户真实策略/红线/速度要求供跨 Agent 审查对照' },
+    spec: flowSpec,
   }, ['name']),
   schema('build_flow', '一次性创建完整任务流（含节点、连线、需求契约 spec、运行策略 options、流程参数 params、状态变量 variables、跨分辨率参考尺寸、子会话配置与自动布局），推荐用于新建任何完整蓝图流程。', {
     name: { type: 'string', description: '任务流名称' },
     description: { type: 'string', description: '任务流说明' },
-    spec: { type: 'object', description: '推荐：任务流需求契约 { user_goal, non_negotiables[], priorities[], target_cycle_sec?, acceptance_criteria[], strategy_notes? }，供后续审查 Agent 校验策略是否偏离与是否达标' },
+    spec: flowSpec,
     window_title: { type: 'string', description: '目标窗口标题（支持 =param.window_title 表达式）' },
+    ...flowCoordinateOptions,
     reference_width: { type: 'number', description: '录制坐标时的参考客户区宽度（如 1920），用于子会话与多分辨率透明缩放' },
     reference_height: { type: 'number', description: '录制坐标时的参考客户区高度（如 1080）' },
     supports_child_session: { type: 'boolean', description: '是否支持 Windows 子会话后台运行（默认 true）' },
@@ -141,6 +184,7 @@ const TOOL_SCHEMAS = [
     edges: { type: 'array', description: '连线列表 [["refA.port","refB.port"], ...]' },
   }, ['name', 'nodes']),
   schema('apply_ops', '对单个任务流原子化执行多条修改操作（全部成功才保存并自动快照，任一失败自动回滚）。', {
+    expected_revision: expectedRevision,
     flow_id: { type: 'string', description: '任务流 ID' },
     reason: { type: 'string', description: '本次修改原因说明（用于历史快照记录）' },
     ops: {
@@ -184,11 +228,13 @@ const TOOL_SCHEMAS = [
     watchers: { type: 'array', description: '中断监视器列表' },
   }, ['flow_id']),
   schema('update_flow', '更新任务流名称、说明、需求契约 spec、目标窗口标题、跨分辨率参考尺寸（reference_width/height）或子会话支持标志。', {
+    expected_revision: expectedRevision,
     flow_id: { type: 'string', description: '任务流 ID' },
     name: { type: 'string', description: '新名称' },
     description: { type: 'string', description: '新说明' },
-    spec: { type: 'object', description: '可选：更新需求契约 { user_goal, non_negotiables[], priorities[], target_cycle_sec?, acceptance_criteria[], strategy_notes? }' },
+    spec: flowSpec,
     window_title: { type: 'string', description: '新目标窗口标题' },
+    ...flowCoordinateOptions,
     reference_width: { type: 'number', description: '参考客户区宽度（如 1920，传 0 清除）' },
     reference_height: { type: 'number', description: '参考客户区高度（如 1080，传 0 清除）' },
     supports_child_session: { type: 'boolean', description: '是否支持 Windows 子会话后台运行' },
@@ -200,6 +246,7 @@ const TOOL_SCHEMAS = [
     priorities: { type: 'array', items: { type: 'string' }, description: '优化优先级权重数组，可选值：accuracy / speed / stability / low_resource / stealth' },
     target_cycle_sec: { type: 'number', description: '可选：单轮/单次运行目标耗时上限（秒，0 表示不限）' },
     acceptance_criteria: { type: 'array', items: { type: 'string' }, description: '可逐条核对的验收标准清单' },
+    acceptance_rules: acceptanceRulesSchema,
     strategy_notes: { type: 'string', description: '可选：边界条件、前置依赖或已知架构取舍说明' },
   }, ['flow_id']),
   schema('duplicate_flow', '复制一份任务流。', {
@@ -251,9 +298,11 @@ const TOOL_SCHEMAS = [
     name: { type: 'string', description: '变量名' },
   }, ['flow_id', 'name']),
   schema('validate_flow', '对任务流进行静态校验，检查孤立节点、未接出口、缺失参数、表达式语法等。', {
+    expected_revision: expectedRevision,
     flow_id: { type: 'string', description: '任务流 ID' },
   }, ['flow_id']),
-  schema('run_flow', '运行任务流（支持 local 本机前台穿透 / child_session 子会话真后台；dry_run=true 可跳过真实键鼠输入）。在实机盯屏调试会话中或用户明确要求运行验证时调用，启动后可立即调用 watch_run 全程盯屏。', {
+  schema('run_flow', '运行任务流（支持 local 本机前台穿透 / child_session 子会话真后台。dry_run=true 可跳过真实键鼠输入。明确指定的目标标题未解析时拒绝启动）。在实机盯屏调试会话中或用户明确要求运行验证时调用，启动后可立即调用 watch_run 全程盯屏。', {
+    expected_revision: expectedRevision,
     flow_id: { type: 'string', description: '任务流 ID' },
     dry_run: { type: 'boolean', description: '是否试运行' },
     force: { type: 'boolean', description: '是否忽略校验错误强行运行' },
@@ -312,14 +361,14 @@ const TOOL_SCHEMAS = [
     diagnosis: { type: 'string', description: '本轮根因诊断或性能分析结论' },
     fix_summary: { type: 'string', description: '本轮已实施的修复或优化摘要' },
     touched_flows: { type: 'array', items: { type: 'string' }, description: '本轮修改的任务流 ID 列表（含子流程）' },
+    ...reviewEvidence,
   }, ['session_id', 'outcome', 'diagnosis']),
   schema('complete_live_debug', '结束实机盯屏审查与自愈会话并向用户界面汇报四维验收结论、验收清单核对结果与前后提速对比（verified / partial / stopped / failed）。', {
     session_id: { type: 'string', description: '实机调试会话 ID' },
     status: { type: 'string', description: '最终状态：verified（完全验收通过）/ partial（部分修复）/ stopped / failed' },
     summary: { type: 'string', description: '最终总结（策略对齐情况、修复项、性能提速情况、共验证几轮）' },
     final_run_id: { type: 'string', description: '最后一轮验收运行的 run_id（可选，用于自动计算基线→最终耗时对比）' },
-    dimension_results: { type: 'object', description: '可选（full/speed 模式必填）：四维审查结论 { intent_alignment, live_correctness, performance, robustness }，每项为 { status: "pass"|"warn"|"fail"|"skipped", note: "..." }' },
-    criteria_checks: { type: 'array', description: '可选：对照 flow.spec.acceptance_criteria 的逐条核验结果 [{ criterion, passed, evidence }]' },
+    ...reviewEvidence,
     perf_comparison: { type: 'object', description: '可选：优化前后实机耗时对比 { baseline_elapsed_ms, final_elapsed_ms, speedup_pct, note }' },
   }, ['session_id', 'status', 'summary']),
   schema('get_run', '查询当前并行运行列表及指定 run_id 的运行状态、变量、节点统计（含末次错误 last_error）、独立日志环形窗口（recent_logs）与关键告警/成功里程碑（key_logs，不被高频节点流转事件淹没）。', {
@@ -409,7 +458,7 @@ const TOOL_SCHEMAS = [
       description: '可选：直接对已保存的界面路由图谱参考截图执行离线 RGB/HSV/色比/OCR 实测，无需游戏停留在目标页面且免去传输 base64。格式：{ project?, graph_id?, screen_id, ref_id? }；传入的 region/x/y 按图谱参考分辨率自动映射并把 OCR 坐标还原回图谱坐标系。',
     },
   }),
-  schema('evaluate_scan_on_capture', '【GAP-125 离线批量视觉规则与网格矩阵评测探针】直接复用原生 winhelper.scan 内核，对已有截图（capture_name / file_path / image_base64 / ui_graph_ref）或实时窗口一次性批量评测任意 meo.scan 规则数组（checks）与/或声明式网格矩阵（grid），返回每条规则实测 ratio 与网格各谓词的 min/max/p50/mean/topK/bottomK/matrix 分布，建流前 1 秒离线验证 HSV/色比正负样本鸿沟，彻底告别实机盲猜调参。', {
+  schema('evaluate_scan_on_capture', '【GAP-125 离线批量视觉规则与网格矩阵评测探针】直接复用原生 winhelper.scan 内核，对已有截图（capture_name / file_path / image_base64 / ui_graph_ref）或实时窗口一次性评测带唯一 id 的静态 meo.scan 规则数组（checks）与/或声明式网格矩阵（grid），返回每条规则实测 ratio 与网格各谓词的 min/max/p50/mean/topK/bottomK/matrix 分布，建流前 1 秒离线验证 HSV/色比正负样本鸿沟，彻底告别实机盲猜调参。', {
     capture_name: { type: 'string', description: '可选：已保存截图文件名（如 capture_screenshot / explore_action 返回的 cap_xxx.jpg）' },
     file_path: { type: 'string', description: '可选：本地磁盘截图文件绝对路径' },
     image_base64: { type: 'string', description: '可选：已有截图 base64 数据' },
@@ -422,6 +471,7 @@ const TOOL_SCHEMAS = [
     reference_width: { type: 'number', description: '可选：checks/grid 坐标所属参考宽度（如 1812）；当离线截图为缩放图（如 1200x674）时自动等比映射到实际像素' },
     reference_height: { type: 'number', description: '可选：checks/grid 坐标所属参考高度（如 1017）' },
     coord_fit: { type: 'string', description: '可选：坐标适配方式 stretch（默认）或 contain' },
+    coord_inset: { type: 'object', description: '可选非负物理边距 left / top / right / bottom' },
     checks: {
       type: 'array',
       description: '可选：标准 meo.scan 规则数组，如 [{ id: "btn", kind: "hsv_ratio", region: "784,792,16,16", hsvSpace: "std", hMin: 22, hMax: 52, sMin: 60, vMin: 75, minRatio: 0.25 }]',
@@ -475,11 +525,11 @@ const TOOL_SCHEMAS = [
     name: { type: 'string', description: '可选：示教片段名称' },
     project: { type: 'string', description: '可选：所属项目 ID（默认 global）' },
     fps: { type: 'number', description: '录帧频率（默认 12，范围 4~30）' },
-    max_duration_sec: { type: 'number', description: '最长自动停止录制秒数（默认 45，范围 5~180）' },
+    max_duration_sec: { type: 'number', minimum: 5, maximum: 300, description: '最长自动停止录制秒数，默认 90' },
     pre_ms: { type: 'number', description: '事件前置关键帧提前毫秒数（默认 300）' },
     post_ms: { type: 'number', description: '事件后置关键帧延后毫秒数（默认 300）' },
     track_keys: { type: 'array', items: { type: 'string' }, description: '可选：监听的键鼠按键列表（默认含 mouse_left/mouse_right/shift/space/q/e/r/f/v/1-4/wasd）' },
-    capture_mode: { type: 'string', description: '可选：抓帧模式（默认 fast_screen）' },
+    capture_mode: { type: 'string', enum: ['fast_screen','fast','dxgi','screen','auto','background','printwindow','bitblt'], description: '默认 fast_screen。前五种模式要求前台，未指定窗口标题时先将目标置前。' },
     record_audio: { type: 'boolean', description: '是否同步开启 WASAPI 进程级音频回环并保存对齐的 audio.wav（默认 true）' },
     audio_mode: { type: 'string', description: '音频抓取模式：auto（默认，优先进程独占回环，自动回退系统回环）/ process / system' },
   }),
@@ -492,9 +542,11 @@ const TOOL_SCHEMAS = [
     demo_id: { type: 'string', description: '示教片段 ID（demo_xxxx）' },
     include_event_frames: { type: 'boolean', description: '是否附带指定事件的 pre/at/post 关键帧图片块（默认 false）' },
     event_indices: { type: 'array', items: { type: 'number' }, description: '可选：仅提取这些事件编号的关键帧' },
+    frame_indices: { type: 'array', items: { type: 'integer', minimum: 0 }, description: '逐帧复核标注。离线练习可用 demo_id=practice_v1。' },
     max_frames: { type: 'number', description: '最多返回图片帧数（默认 12，最大 24）' },
   }, ['demo_id']),
   schema('evaluate_sensors_on_demo', '【离线多模态传感器标定与 Precision/Recall 评测器】将已录制的示教片段（画面帧 + 同步 audio.wav）逐帧离线回放，按人类按键时间窗（positive_keys）自动计算每个视觉/音频传感器（bar_fill / radial_fill / hsv_ratio / hsv_blobs / flash_spike / roi_diff / audio_rms_spike / audio_band_energy）及跨模态时间窗融合规则（fusions）的精准率(Precision)、召回率(Recall)、事件召回率(event_recall)、F1 与误报样本时间点！', {
+    frame_labels: frameLabels(true),
     demo_id: { type: 'string', description: '示教片段 ID（demo_xxxx）' },
     sensors: { type: 'array', items: { type: 'object' }, description: '待评测的视觉/音频传感器配置数组（支持每个传感器单独声明 positive_keys: ["q"] 实现单次遍历同时评测多按键）' },
     fusions: { type: 'array', items: { type: 'object' }, description: '可选：跨模态时间窗融合规则数组，如 [{ id: "av_alert", sensors: ["vis", "aud"], mode: "coincide", windowMs: 250, positive_keys: ["mouse_right"] }]' },
@@ -539,7 +591,7 @@ const TOOL_SCHEMAS = [
     window_title: { type: 'string', description: '窗口标题（支持部分匹配）' },
     hwnd: { type: 'number', description: '可选：直接指定窗口句柄' },
   }),
-  schema('list_cdp_targets', '列出浏览器 CDP 调试端口中可用的网页/云游戏标签页，用于配置 input_mode="cdp" 后台通道。', {
+  schema('list_cdp_targets', '列出浏览器 CDP 调试端口中可用的网页/云游戏标签页，用于配置 input_mode="cdp"、cdp_endpoint、cdp_target。实时控制校验页面和主帧身份，cursor_state 仅支持 expectPointerLocked。', {
     endpoint: { type: 'string', description: 'CDP 地址，默认 http://127.0.0.1:9222' },
   }),
   schema('capture_screenshot', '截取目标窗口客户区画面并保存；include_image=true 时一并返回图片内容，支持可选 grid_overlay 坐标校准网格与 class_name/process_name 防误截消歧。', {
@@ -560,7 +612,7 @@ const TOOL_SCHEMAS = [
     project: { type: 'string', description: '可选：按项目 ID 过滤（空或 all 表示全部，unassigned 表示未归属）' },
     usage: { type: 'string', description: '可选：按引用状态过滤：all / in_use / unused / knowledge_only' },
   }),
-  schema('get_ai_status', '检查妙妙助手当前 AI 模型、本地 ONNX/WinRT OCR 与视觉内核就绪状态。', {}),
+  schema('get_ai_status', '检查妙妙助手当前 AI 模型、本地 ONNX/WinRT OCR 与视觉内核就绪状态。请核对 readiness.degradations、ocr_shm_enabled 及 match_backend。', {}),
   schema('get_child_session_status', '查询 Windows 子会话隔离桌面连接状态、会话 ID、分辨率配置与预览状态。', {}),
   schema('connect_child_session', '主动连接并确保 Windows 子会话代理就绪（支持指定分辨率/帧率/是否显示预览），连接后即可在子会话静默探索或运行任务流。', {
     resolution: { type: 'string', description: '可选：分辨率，如 1920x1080 / 1600x900 / 1280x720' },
@@ -568,35 +620,59 @@ const TOOL_SCHEMAS = [
     show_preview: { type: 'boolean', description: '是否显示子会话预览窗口（默认 false）' },
     timeout_sec: { type: 'number', description: '最长等待代理上线秒数（默认 32）' },
   }),
-  schema('get_ocr_status', '查询三档按需 OCR 引擎就绪状态：fast（v4 高速）/ accurate（v5 高精度）/ vlm（开源多模态大模型端点）及 WinRT 兜底状态。', {}),
-  schema('list_auto_tasks', '列出所有定时自动任务队列及其执行模式、下次触发时间与当前运行状态。', {}),
+  schema('get_ocr_status', '查询三档按需 OCR 引擎就绪状态：fast（v4 高速）/ accurate（v5 高精度）/ vlm（开源多模态大模型端点）及 WinRT 兜底状态。ready 需要检测模型，singleLineReady 仅表示可识别单行。', {}),
+  schema('compare_flow_offline', '同一组图片对照历史和当前蓝图的静态感知、直接分支与拟动作。不会执行脚本和输入。每张样本选 run_id 错误帧或 PNG/JPEG image_base64，标注时必须有 node_id。', {
+    flow_id: { type: 'string' }, baseline_ts: { type: 'string' }, node_id: { type: 'string' },
+    samples: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'object', properties: {
+      label: { type: 'string' }, run_id: { type: 'string' }, image_base64: { type: 'string' }, expected_match: { type: 'boolean' },
+    } } },
+  }, ['flow_id', 'baseline_ts', 'samples']),
+  schema('adapt_ui_graph', '图谱适配。preview/apply 均指定 targets 和整数偏移 dx、dy，两者不能同时为零，参考图必须与图谱同尺寸。预览给出受影响任务和误报。确认后 apply 附 preview_token，history 列出恢复点，restore 用 restore_id。', {
+    project: { type: 'string' }, graph_id: { type: 'string' }, mode: { type: 'string', enum: ['preview','apply','history','restore'] },
+    targets: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'object', required: ['screen_id','ref_id'], properties: {
+      screen_id: { type: 'string' }, ref_id: { type: 'string' },
+    } } }, dx: { type: 'integer' }, dy: { type: 'integer' }, include_actions: { type: 'boolean' },
+    preview_token: { type: 'string' }, restore_id: { type: 'string' },
+  }, ['project','graph_id','mode']),
+  schema('inspect_ui_controls', '只读查询本机指定 HWND 的 Windows UI Automation 控件。优先用唯一 automationId 或 name 并限定 controlType，密码框不读取。', {
+    hwnd: { type: 'integer', minimum: 1 }, process_id: { type: 'integer', minimum: 1 },
+    max_results: { type: 'integer', minimum: 1, maximum: 100 },
+  }, ['hwnd']),
+  schema('preview_bundle', '隔离预览完整包或轻量自动任务包，返回差异、依赖和有效期五分钟的 preview_id。不会启用新触发器。', { bundle: { type: 'object' } }, ['bundle']),
+  schema('apply_bundle', '仅经用户确认后应用预览，覆盖上次回滚点。文件有变动时拒绝。', {
+    preview_id: { type: 'string' }, confirm: { type: 'boolean' },
+  }, ['preview_id', 'confirm']),
+  schema('get_bundle_rollback', '查看最近一次导入的回滚点和受影响文件。', {}),
+  schema('undo_bundle', '仅经用户确认后回滚最近一次导入。导入后发生新修改时拒绝覆盖。', {
+    rollback_id: { type: 'string' }, confirm: { type: 'boolean' },
+  }, ['rollback_id', 'confirm']),
+  schema('get_handoff_context', '省略 flow_id 核对本机实例。指定后读取目标、限制、未决事项、当前修订最近验收通过记录和下一项检查。不启动运行。', { flow_id: { type: 'string' } }),
+  schema('table_batch', '将本地 CSV/JSON 映射到流程。先 preview，再按原参数附 preview_id 创建手动队列。不自动运行。导出用 task_id。', tableFields, ['action']),
+  schema('list_auto_tasks', '列出任务队列和当前状态。include_schedule=true 同时预判未来 24 小时的占用冲突。', { include_schedule: { type: 'boolean' } }),
   schema('create_auto_task', '创建一个「自动任务队列」（可将多个已验收的主/子任务流编排为一条龙顺序队列，配置运行环境 local/child_session/follow_flow、定时触发器、失败重试与收尾通知/关机动作）。', {
-    name: { type: 'string', description: '自动任务名称（如 每日日常一条龙）' },
-    description: { type: 'string', description: '说明' },
-    execution_mode: { type: 'string', description: '队列默认运行环境：child_session / local / follow_flow（默认 child_session）' },
-    enabled: { type: 'boolean', description: '是否立即激活定时调度（默认 false，手动触发或确认后开启）' },
-    trigger: { type: 'object', description: '触发配置：{ type: "manual"|"daily"|"weekly"|"interval"|"delay_once"|"once_at", time?: "08:00", weekdays?: [0..6], interval_minutes?: 60, delay_minutes?: 10 }' },
-    steps: { type: 'array', description: '步骤数组 [{ type: "flow"|"auto_task"|"delay", flow_id?, label?, execution_mode?: "inherit"|"flow"|"local"|"child_session", options?, on_error?: "continue"|"stop", retry_count?: 1, delay_seconds?: 10 }]' },
-    post_action: { type: 'object', description: '收尾动作：{ type: "none"|"notify"|"shutdown"|"sleep"|"hibernate"|"run_auto_task", notify_message?, only_on_success? }' },
+    ...taskFields,
   }, ['name', 'steps']),
   schema('update_auto_task', '更新已有自动任务的名称、步骤队列、运行环境、定时开关或收尾动作。', {
     task_id: { type: 'string', description: '自动任务 ID（autotask_xxxx）' },
-    name: { type: 'string', description: '新名称' },
-    description: { type: 'string', description: '新说明' },
-    execution_mode: { type: 'string', description: 'child_session / local / follow_flow' },
-    enabled: { type: 'boolean', description: '是否启用定时' },
-    trigger: { type: 'object', description: '新的触发配置' },
-    steps: { type: 'array', description: '新的步骤列表' },
-    post_action: { type: 'object', description: '新的收尾动作' },
+    ...taskFields,
   }, ['task_id']),
   schema('delete_auto_task', '删除指定自动任务。', {
     task_id: { type: 'string', description: '自动任务 ID' },
   }, ['task_id']),
-  schema('run_auto_task', '立即触发运行指定自动任务队列（支持可选覆写 execution_mode 或 dry_run）。', {
+  schema('run_auto_task', '建议先 plan_only=true 只读预演。补跑需使用预演返回的最新 plan_id 和逐项核实决定。实跑 wait=true 时等待完成。', {
     task_id: { type: 'string', description: '自动任务 ID' },
-    execution_mode: { type: 'string', description: '可选覆写：local / child_session / follow_flow' },
-    dry_run: { type: 'boolean', description: '是否试运行（默认 false）' },
+    ...taskRunFields,
   }, ['task_id']),
+  schema('generate_flow_from_demo', '从已录制示教的动作和视觉信号生成可编辑蓝图。默认只预览，候选规则仍待验证。可另选独立示教复测。不会执行。', {
+    demo_id: { type: 'string' }, name: { type: 'string' },
+    steps: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'object', required: ['event_idx', 'sensor'], properties: {
+      event_idx: { type: 'integer', minimum: 0, description: '原始动作的 idx，按录制先后排序' },
+      frame_labels: frameLabels(false),
+      sensor: { type: 'object', description: '使用 analyze_demo_triggers 的 suggested_sensor。仅用已标定的视觉信号。' },
+    } } },
+    validation_demo_id: { type: 'string', description: '另一段独立验证示教' },
+    save: { type: 'boolean', description: '默认 false，true 时按验证结果另存草稿' },
+  }, ['demo_id', 'steps']),
   schema('list_custom_nodes', '列出所有已注册的可复用自定义节点（custom.*）及其端口与实现代码。', {}),
   schema('save_custom_node', '创建或更新一个可复用的自定义蓝图节点（custom.*），如同虚幻引擎 C++ 封装蓝图函数节点，保存后立即可在蓝图节点库中使用。', {
     type: { type: 'string', description: '节点标识，如 custom.calc_combo（仅小写字母/数字/下划线）' },
@@ -615,9 +691,11 @@ const TOOL_SCHEMAS = [
     type: { type: 'string', description: '自定义节点类型 ID' },
   }, ['type']),
   schema('create_script_flow', '直接用 MeoScript (async JavaScript) 创建一个脚本模式任务流（支持运行策略 options、流程参数 params、状态变量 variables、参考分辨率、子会话模式与调用蓝图/脚本子流程）。', {
+    spec: flowSpec,
     name: { type: 'string', description: '任务流名称' },
     description: { type: 'string', description: '任务流说明' },
     window_title: { type: 'string', description: '目标窗口标题' },
+    ...flowCoordinateOptions,
     reference_width: { type: 'number', description: '参考客户区宽度（如 1920），设置后自动启用跨分辨率虚拟坐标空间' },
     reference_height: { type: 'number', description: '参考客户区高度（如 1080）' },
     supports_child_session: { type: 'boolean', description: '是否支持 Windows 子会话后台运行（默认 true）' },
@@ -633,8 +711,8 @@ const TOOL_SCHEMAS = [
       type: 'array',
       description: '流程参数定义数组（低频校准常量），每项格式：{ key, label, type: "text"|"number"|"boolean"|"select", default, group?, help?, choices? }；脚本内用 meo.param.<key> 读取',
     },
-    variables: { type: 'array', description: '运行期状态变量数组 [{ name, value }]；脚本内用 meo.var.<name> 读写' },
-    script: { type: 'string', description: 'MeoScript 异步 JavaScript 代码体（使用 meo.opt / meo.param / meo.var，先查 search_sdk 核实接口名）' },
+    variables: { type: 'array', description: '运行期状态变量数组 [{ name, value }]；脚本内用 meo.vars.<name> 读写' },
+    script: { type: 'string', description: 'MeoScript 异步 JavaScript 代码体（使用 meo.opt / meo.param / meo.vars，先查 search_sdk 核实接口名，音频模板键限 1–128 字符且需显式注册）' },
   }, ['name', 'script']),
   schema('update_flow_script', '更新指定任务流的 MeoScript 脚本代码（自动语法检查并保存历史快照）。', {
     flow_id: { type: 'string', description: '任务流 ID' },
@@ -644,7 +722,7 @@ const TOOL_SCHEMAS = [
   }, ['flow_id', 'script']),
   schema('compile_flow_dsl', '执行 FlowBuilder JavaScript DSL 代码并编译为可视化蓝图任务流（传入 flow_id 则覆写该流程，留空则新建流程）。', {
     flow_id: { type: 'string', description: '可选：目标任务流 ID，留空表示新建' },
-    dsl: { type: 'string', description: 'FlowBuilder DSL 代码（使用构建器对象 b：b.meta / b.option / b.variable / b.node / b.connect）' },
+    dsl: { type: 'string', description: 'FlowBuilder DSL 代码，b.meta 可设 reference_width、reference_height、coord_fit 和 coord_inset。编译在独立线程执行，超时终止。' },
     project: { type: 'string', description: '新建时的所属项目 ID' },
     folder: { type: 'string', description: '新建时的文件夹' },
     kind: { type: 'string', description: '新建时的类型 main/sub/tool' },
@@ -788,7 +866,7 @@ const TOOL_SCHEMAS = [
     graph_id: { type: 'string', description: '图谱 ID，默认 default' },
     edge_id: { type: 'string', description: '要删除的边 ID' },
   }, ['edge_id']),
-  schema('validate_ui_graph', '对 UI 路由图谱做结构连通性检验与离线正负样本混淆矩阵检测（逐一用每个界面的参考截图跑全图特征，提前发现孤岛节点、悬空边、特征撞脸误报与自检漏报）。', {
+  schema('validate_ui_graph', '对 UI 路由图谱做结构连通性检验与离线正负样本混淆矩阵检测（逐一用每个界面的参考截图跑全图特征，提前发现孤岛节点、悬空边、特征撞脸误报与自检漏报）。离线模式同时核对 planned_refs / evaluated_refs / missing_refs / error_refs，未覆盖或缺图不能通过。', {
     project: { type: 'string', description: '可选：项目 ID（默认 global，自动解析已绑定图谱）' },
     graph_id: { type: 'string', description: '图谱 ID，默认 default' },
     run_offline_eval: { type: 'boolean', description: '是否对已保存参考截图执行离线混淆矩阵检测（默认 true）' },
@@ -797,7 +875,8 @@ const TOOL_SCHEMAS = [
     project: { type: 'string', description: '可选：项目 ID（默认 global，自动解析已绑定图谱）' },
     graph_id: { type: 'string', description: '图谱 ID，默认 default' },
     target: { description: '目标界面 ID（字符串或字符串数组）' },
-    window_title: { type: 'string', description: '可选：目标窗口标题（实机测试时建议填写）' },
+    window_title: { type: 'string', description: '目标窗口标题，实机必填' },
+    execution_mode: { type: 'string', enum: ['local', 'child_session'], description: '子会话预演须指定 start_screen，实跑连接失败时禁止改用本机' },
     dry_run: { type: 'boolean', description: '默认 true（零输入只校验连通性与规划最短路）；设 false 执行实机跳转' },
     start_screen: { type: 'string', description: '可选：dry_run 时可显式指定起始界面 ID 进行纯静态规划校验' },
     max_steps: { type: 'number', description: '最大跳转步数（默认 12）' },
@@ -841,24 +920,40 @@ const TOOL_SCHEMAS = [
     },
     reason: { type: 'string', description: '可选：本次局部修改说明（写入历史快照记录）' },
   }, ['flow_id', 'edits']),
-  schema('test_vision_offline', '【P1 离线多图视觉/OCR 回归实验室】一次性对 1~16 张离线截图（支持素材/截屏/本地图/UI 图谱参考图，可混传正负样本 expected_match=true/false）批量执行原生模板匹配、HSV/色彩/网格规则及多区域 OCR 校验，返回通过率、误报数(FP)、漏报数(FN)与逐图明细，全程零窗口抢占。', {
+  schema('test_vision_offline', '【P1 离线多图视觉/OCR 回归实验室】一次性对 1~16 张离线截图（支持素材/截屏/本地图/UI 图谱参考图，可混传正负样本 expected_match=true/false）批量执行原生模板匹配、HSV/色彩/网格规则及多区域 OCR 校验，invalid_samples 计入总样本，不计入误报或漏报。只有全部有效且断言满足时 ok=true。', {
     samples: {
       type: 'array',
-      description: '离线样本列表（1~16 项），每项支持 { label?, capture_name?, file_path?, image_base64?, ui_graph_ref?: { project?, graph_id?, screen_id, ref_id? }, expected_match?: boolean }',
+      description: '离线样本列表（1~16 项），每项支持 { label?, capture_name?, file_path?, image_base64?, ui_graph_ref?: { project?, graph_id?, screen_id, ref_id? }, expected_match?: boolean, grid_assertions?: array }',
       items: { type: 'object' },
     },
-    checks: { type: 'array', description: '可选：原生 meo.scan 视觉规则数组（template / hsv_ratio / color_match / edge 等）', items: { type: 'object' } },
-    grid: { type: 'object', description: '可选：声明式网格矩阵评测配置' },
+    checks: { type: 'array', description: '带唯一 id 的静态 meo.scan 数组（template / hsv_ratio / color_ratio / pixels 等）。缺图、漏项、重复或未知 kind 均为无效', items: { type: 'object' } },
+    grid: {
+      type: 'object', description: '使用 evaluate_scan_on_capture 的 grid 设置。只提供统计时请另配 checks 或 ocr_regions。样本 grid_assertions 可覆盖全局 assertions。',
+      properties: {
+        predicates: { type: 'object' },
+        assertions: { type: 'array', description: '如 [{ "tag":"mark", "min_matches":1 }]。每项指定 matched_count 或 min_matches / max_matches。',
+          items: { type: 'object', required: ['tag'], properties: {
+            tag: { type: 'string' }, matched_count: { type: 'integer', minimum: 0 },
+            min_matches: { type: 'integer', minimum: 0 }, max_matches: { type: 'integer', minimum: 0 },
+          } },
+        },
+      },
+    },
     ocr_regions: {
       type: 'array',
-      description: '可选：离线 OCR 区域校验数组，每项 { id, region: "x,y,w,h", scale?, profile?, expect_contains?, expect_regex? }',
+      description: '可选：离线 OCR 区域校验数组，每项 { id, region: "x,y,w,h", scale?, profile?, singleLine?, strictProfile?, expect_contains?, expect_regex? }',
       items: { type: 'object' },
     },
     reference_width: { type: 'number', description: '可选：规则基准参考宽度' },
     reference_height: { type: 'number', description: '可选：规则基准参考高度' },
-    coord_fit: { type: 'string', description: '可选：坐标适配模式（stretch / contain / cover）' },
+    coord_fit: { type: 'string', enum: ['stretch', 'contain'] },
+    coord_inset: { type: 'object', description: '可选非负物理边距 left / top / right / bottom' },
   }, ['samples']),
   schema('eval_flow_snippet', '【P1 只读离线脚本沙盒】在隔离 VM 沙盒中只读执行一小段 MeoScript 片段（可绑定一张离线截图测试 meo.ocr / meo.scan / meo.findImage / meo.vision.* / 求解器 / 坐标几何计算），严禁一切实机键鼠操控、文件系统写入与外部命令，默认 8 秒超时，适合快速验证识别与解析逻辑。', {
+    image_base64: { type: 'string', description: '已有离线截图 base64 数据' },
+    reference_width: { type: 'number' }, reference_height: { type: 'number' },
+    coord_fit: { type: 'string', enum: ['stretch', 'contain'] },
+    coord_inset: { type: 'object', description: '可选非负物理边距 left / top / right / bottom' },
     script: { type: 'string', description: '要验证的 MeoScript 异步函数体片段（可使用 return 返回计算结果，meo.log 打印日志）' },
     capture_name: { type: 'string', description: '可选：绑定 data/captures/ 下的离线截屏文件名' },
     file_path: { type: 'string', description: '可选：绑定本地截图文件路径' },
@@ -911,6 +1006,11 @@ const TOOL_SCHEMAS = [
 ];
 
 const MUTATING = new Set([
+  'table_batch',
+  'adapt_ui_graph',
+  'apply_bundle', 'undo_bundle',
+  'generate_flow_from_demo',
+  'sync_catalog',
   'create_project', 'update_project', 'upsert_project_knowledge', 'delete_project_knowledge',
   'create_flow', 'build_flow', 'apply_ops', 'move_flow',
   'set_flow_options', 'set_option_values', 'set_flow_params', 'set_param_values', 'update_flow_settings', 'set_flow_spec',

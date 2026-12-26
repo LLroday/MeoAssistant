@@ -223,6 +223,7 @@ internal static partial class Program
             try { oldBmp.Dispose(); } catch { }
             Captures.Remove(id);
         }
+        CaptureOrder.Remove(id);
         CaptureBgra.Remove(id);
         long bytes;
         if (CaptureBytes.TryGetValue(id, out bytes))
@@ -234,15 +235,21 @@ internal static partial class Program
 
     private static void EnforceCaptureBudgetLocked()
     {
-        while (CaptureOrder.Count > 0 && !Captures.ContainsKey(CaptureOrder.Peek()))
-            CaptureOrder.Dequeue();
-
-        while (Captures.Count > MaxCaptureCount || (Captures.Count > MinCaptureKeep && _totalCaptureBytes > MaxCaptureBudgetBytes))
+        // Keep the pair useful for differences when possible. A decoded copy
+        // may be regenerated, but the byte ceiling always wins over retention.
+        while (Captures.Count > MaxCaptureCount || _totalCaptureBytes > MaxCaptureBudgetBytes)
         {
-            if (CaptureOrder.Count == 0) break;
-            int old = CaptureOrder.Dequeue();
-            if (!Captures.ContainsKey(old)) continue;
-            RemoveCaptureLocked(old);
+            int oldest = CaptureOrder.First.Value;
+            if (Captures.Count <= 2 && CaptureBgra.Count > 0)
+            {
+                int id = CaptureBgra.ContainsKey(oldest) ? oldest : CaptureOrder.Last.Value;
+                long bytes = CaptureBgra[id].Bgra.LongLength;
+                CaptureBgra.Remove(id);
+                CaptureBytes[id] -= bytes;
+                _totalCaptureBytes -= bytes;
+                continue;
+            }
+            RemoveCaptureLocked(oldest);
         }
     }
 
@@ -252,10 +259,15 @@ internal static partial class Program
         {
             int id = _nextCapture++;
             long bmpBytes = Math.Max(0L, (long)bmp.Width * bmp.Height * 4L);
+            if (bmpBytes > MaxCaptureBudgetBytes)
+            {
+                bmp.Dispose();
+                throw new Exception("capture exceeds byte budget; use a smaller region");
+            }
             Captures[id] = bmp;
             CaptureBytes[id] = bmpBytes;
             _totalCaptureBytes += bmpBytes;
-            CaptureOrder.Enqueue(id);
+            CaptureOrder.AddLast(id);
             EnforceCaptureBudgetLocked();
             return id;
         }
@@ -281,21 +293,10 @@ internal static partial class Program
     {
         int keep = Math.Max(0, keepCount);
         int cleared = 0;
-        while (CaptureOrder.Count > 0 && !Captures.ContainsKey(CaptureOrder.Peek()))
-            CaptureOrder.Dequeue();
-        while (Captures.Count > keep && CaptureOrder.Count > 0)
+        while (Captures.Count > keep)
         {
-            int old = CaptureOrder.Dequeue();
-            if (!Captures.ContainsKey(old)) continue;
-            RemoveCaptureLocked(old);
+            RemoveCaptureLocked(CaptureOrder.First.Value);
             cleared++;
-        }
-        if (keep == 0 && Captures.Count > 0)
-        {
-            var ids = new List<int>(Captures.Keys);
-            foreach (int id in ids) { RemoveCaptureLocked(id); cleared++; }
-            CaptureOrder.Clear();
-            _totalCaptureBytes = 0;
         }
         return cleared;
     }
@@ -586,9 +587,67 @@ internal static partial class Program
         }
     }
 
-    private static readonly Dictionary<string, MemoryMappedFile> ShmSlots = new Dictionary<string, MemoryMappedFile>();
-    private static readonly Dictionary<string, long> ShmSlotSizes = new Dictionary<string, long>();
+    // A consumer owns the mapping from export to acknowledgement, including
+    // retries. Expired/failed leases are destroyed, never reused under the same
+    // name, so a late reader cannot accidentally open another request's frame.
+    private const int MaxShmSlots = 12;
+    private const long MaxShmBytes = 128L * 1024L * 1024L;
+    private sealed class FrameMapping
+    {
+        public string Name;
+        public MemoryMappedFile File;
+        public long Size;
+        public long Lease;
+        public long Touched;
+    }
+    private static readonly Dictionary<string, FrameMapping> ShmSlots = new Dictionary<string, FrameMapping>();
     private static readonly object ShmLock = new object();
+    private static long _shmSequence;
+    private static long _shmBytes;
+    private static readonly string ShmPrefix = "Local\\MeoShm_" + Process.GetCurrentProcess().Id + "_" + Guid.NewGuid().ToString("N") + "_";
+
+    private static void DropFrameMapping(FrameMapping mapping)
+    {
+        if (!ShmSlots.Remove(mapping.Name)) return;
+        _shmBytes -= mapping.Size;
+        mapping.File.Dispose();
+    }
+
+    private static FrameMapping RentFrameMapping(long bytes, long now, bool lease)
+    {
+        if (bytes <= 8 || bytes > MaxShmBytes) throw new Exception("shm_budget: frame size exceeds byte limit");
+        FrameMapping best = null;
+        foreach (var slot in new List<FrameMapping>(ShmSlots.Values))
+        {
+            if (slot.Lease != 0 && now - slot.Touched > TimeSpan.FromMinutes(3).Ticks)
+            {
+                DropFrameMapping(slot);
+                continue;
+            }
+            if (lease && slot.Lease == 0 && slot.Size >= bytes && (best == null || slot.Size < best.Size)) best = slot;
+        }
+        if (best == null)
+        {
+            long size = Math.Max(bytes, 64L * 1024L);
+            while (ShmSlots.Count >= MaxShmSlots || _shmBytes + size > MaxShmBytes)
+            {
+                FrameMapping oldest = null;
+                foreach (var slot in ShmSlots.Values)
+                    if (slot.Lease <= 0 && (oldest == null || slot.Touched < oldest.Touched)) oldest = slot;
+                if (oldest == null) throw new Exception("shm_budget: all frame slots in use");
+                DropFrameMapping(oldest);
+            }
+            string name = ShmPrefix + (++_shmSequence).ToString();
+            best = new FrameMapping { Name = name, Size = size, File = MemoryMappedFile.CreateNew(name, size) };
+            ShmSlots.Add(name, best);
+            _shmBytes += size;
+        }
+        best.Touched = now;
+        // Legacy callers don't acknowledge a frame. Their names are unique and
+        // never overwritten, only retired by trim or capacity pressure.
+        best.Lease = lease ? ++_shmSequence : -1;
+        return best;
+    }
 
     private static Dictionary<string, object> ExportCaptureShm(Dictionary<string, object> p)
     {
@@ -596,50 +655,44 @@ internal static partial class Program
         if (captureId <= 0) throw new Exception("export_capture_shm 缺少 captureId");
         var img = GetCaptureBgra(captureId);
         var region = RegionOf(p, img.W, img.H);
-        string slot = GetString(p, "slot").Trim();
-        if (slot.Length == 0) slot = "frame";
-        string shmName = "Local\\MeoShm_" + Process.GetCurrentProcess().Id + "_" + slot;
-
         int rw = region.Width, rh = region.Height;
-        int rowBytes = rw * 4;
+        int rowBytes = checked(rw * 4);
         long totalBytes = 8L + (long)rowBytes * rh;
-
         lock (ShmLock)
         {
-            long curSize = ShmSlotSizes.ContainsKey(shmName) ? ShmSlotSizes[shmName] : 0;
-            if (!ShmSlots.ContainsKey(shmName) || curSize < totalBytes)
+            var slot = RentFrameMapping(totalBytes, DateTime.UtcNow.Ticks, GetBool(p, "lease", false));
+            try
             {
-                if (ShmSlots.ContainsKey(shmName))
+                using (var acc = slot.File.CreateViewAccessor(0, totalBytes, MemoryMappedFileAccess.Write))
                 {
-                    try { ShmSlots[shmName].Dispose(); } catch { }
-                    ShmSlots.Remove(shmName);
+                    acc.Write(0, rw);
+                    acc.Write(4, rh);
+                    if (region.X == 0 && rw == img.W)
+                        acc.WriteArray(8, img.Bgra, region.Y * rowBytes, checked(rh * rowBytes));
+                    else
+                        for (int y = 0; y < rh; y++)
+                            acc.WriteArray(8L + (long)y * rowBytes, img.Bgra, ((region.Y + y) * img.W + region.X) * 4, rowBytes);
                 }
-                long alloc = Math.Max(totalBytes, 1024L * 1024L);
-                ShmSlots[shmName] = MemoryMappedFile.CreateOrOpen(shmName, alloc);
-                ShmSlotSizes[shmName] = alloc;
+                return Ok("ok", true, "shmName", slot.Name, "leaseId", slot.Lease, "width", rw, "height", rh,
+                          "offsetX", region.X, "offsetY", region.Y, "bytes", totalBytes);
             }
-            var mmf = ShmSlots[shmName];
-            using (var acc = mmf.CreateViewAccessor(0, totalBytes, MemoryMappedFileAccess.Write))
-            {
-                acc.Write(0, rw);
-                acc.Write(4, rh);
-                if (region.X == 0 && region.Y == 0 && rw == img.W && rh == img.H)
-                {
-                    acc.WriteArray(8, img.Bgra, 0, img.Bgra.Length);
-                }
-                else
-                {
-                    var rowBuf = new byte[rowBytes];
-                    for (int y = 0; y < rh; y++)
-                    {
-                        int srcOff = ((region.Y + y) * img.W + region.X) * 4;
-                        Buffer.BlockCopy(img.Bgra, srcOff, rowBuf, 0, rowBytes);
-                        acc.WriteArray(8L + (long)y * rowBytes, rowBuf, 0, rowBytes);
-                    }
-                }
-            }
+            catch { DropFrameMapping(slot); throw; }
         }
-        return Ok("ok", true, "shmName", shmName, "width", rw, "height", rh, "offsetX", region.X, "offsetY", region.Y, "bytes", totalBytes);
+    }
+
+    private static Dictionary<string, object> ReleaseCaptureShm(Dictionary<string, object> p)
+    {
+        string name = GetString(p, "shmName");
+        long id = (long)GetDouble(p, "leaseId", 0);
+        lock (ShmLock)
+        {
+            FrameMapping slot;
+            if (id <= 0 || !ShmSlots.TryGetValue(name, out slot) || slot.Lease != id)
+                return Ok("ok", true, "released", false);
+            if (GetBool(p, "discard", false)) DropFrameMapping(slot);
+            else { slot.Lease = 0; slot.Touched = DateTime.UtcNow.Ticks; }
+            return Ok("ok", true, "released", true);
+        }
     }
 
     private static int ReleaseIdleShmSlots()
@@ -647,13 +700,9 @@ internal static partial class Program
         lock (ShmLock)
         {
             int count = ShmSlots.Count;
-            foreach (var kv in ShmSlots)
-            {
-                try { kv.Value.Dispose(); } catch { }
-            }
-            ShmSlots.Clear();
-            ShmSlotSizes.Clear();
-            return count;
+            foreach (var slot in new List<FrameMapping>(ShmSlots.Values))
+                if (slot.Lease <= 0 || DateTime.UtcNow.Ticks - slot.Touched > TimeSpan.FromMinutes(3).Ticks) DropFrameMapping(slot);
+            return count - ShmSlots.Count;
         }
     }
 

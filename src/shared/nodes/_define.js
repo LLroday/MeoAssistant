@@ -50,6 +50,7 @@ function node(def) {
     execOutputs: def.execOutputs || [],
     dataInputs: def.dataInputs || [],
     dataOutputs: def.dataOutputs || [],
+    ...(def.strictOutputs ? { strictOutputs: true } : {}),
     props: def.props || [],
     keywords: def.keywords || '',
     doc: def.doc || '',
@@ -68,7 +69,7 @@ function add(def) {
   return meta;
 }
 
-function registerCustomNode(def) {
+function customNodeMeta(def) {
   if (!def || typeof def !== 'object') throw new Error('自定义节点定义无效');
   const rawType = String(def.type || '').trim();
   if (!/^custom\.[a-z][a-z0-9_]{1,48}$/.test(rawType)) {
@@ -97,6 +98,11 @@ function registerCustomNode(def) {
     isCustom: true,
     code: String(def.code || ''),
   });
+  return meta;
+}
+
+function registerCustomNode(def) {
+  const meta = customNodeMeta(def);
   NODE_TYPES[meta.type] = meta;
   return meta;
 }
@@ -123,6 +129,7 @@ module.exports = {
   node,
   add,
   registerCustomNode,
+  customNodeMeta,
   unregisterCustomNode,
   listCustomNodes,
 };

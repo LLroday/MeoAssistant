@@ -6,7 +6,7 @@
 
 - **普通用户 / 任务流创作者**：请直接阅读 [用户手册（docs/MANUAL.md）](./docs/MANUAL.md) 与根目录 [README.md](./README.md)，无需改动引擎源码。
 - **引擎开发者 / 贡献者**：动手修改 `src/` 或 `tools/` 前，请先阅读：
-  - [docs/dev/ARCHITECTURE.md](./docs/dev/ARCHITECTURE.md)（通用引擎架构宪法与五问门禁）
+  - [docs/dev/ARCHITECTURE.md](./docs/dev/ARCHITECTURE.md)（通用引擎架构宪法与六问门禁）
   - [docs/dev/DESIGN_PRINCIPLES.md](./docs/dev/DESIGN_PRINCIPLES.md)（工程设计原则与反模式手册）
   - [docs/dev/ENGINE_GAPS.md](./docs/dev/ENGINE_GAPS.md)（通用引擎演进缺口池）
 

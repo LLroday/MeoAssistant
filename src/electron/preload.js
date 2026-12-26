@@ -52,6 +52,11 @@ contextBridge.exposeInMainWorld('meoDesktop', {
     return () => ipcRenderer.removeListener('meo:agentFocus', handler);
   },
   openFlowInMain: (flowId) => ipcRenderer.invoke('meo:openFlowInMain', flowId || ''),
+  onOpenGuide: (cb) => {
+    const handler = () => cb();
+    ipcRenderer.on('meo:openGuide', handler);
+    return () => ipcRenderer.removeListener('meo:openGuide', handler);
+  },
   onOpenFlowInMain: (cb) => {
     if (typeof cb !== 'function') return () => {};
     const handler = (_ev, payload) => cb(payload || {});

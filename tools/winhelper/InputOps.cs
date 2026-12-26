@@ -122,9 +122,18 @@ internal static partial class Program
         return MoveTo(x, y, duration, false);
     }
 
-    private static bool MoveTo(int x, int y, double duration, bool curve)
+    // A nonzero handle is an explicit binding. Never fall through to untargeted
+    // physical input when the window disappears, including during a settle delay.
+    private static void GuardInputTarget(IntPtr hwnd, int sequence)
     {
-        int startSeq = _abortInputSeq;
+        if (AbortInputSequence != sequence) throw new OperationCanceledException("Input cancelled");
+        if (hwnd != IntPtr.Zero && !IsWindow(hwnd)) throw new InvalidOperationException("目标窗口已失效，已取消输入");
+    }
+
+    private static bool MoveTo(int x, int y, double duration, bool curve, IntPtr hwnd = default(IntPtr))
+    {
+        int startSeq = AbortInputSequence;
+        GuardInputTarget(hwnd, startSeq);
         if (duration <= 0.001)
         {
             int[] n = Absolute(x, y);
@@ -151,7 +160,8 @@ internal static partial class Program
 
         for (int i = 1; i <= steps; i++)
         {
-            if (_abortInputSeq != startSeq) return false;
+            if (AbortInputSequence != startSeq) return false;
+            GuardInputTarget(hwnd, startSeq);
             double rawT = (double)i / steps;
             int pxInt, pyInt;
             if (i == steps)
@@ -196,7 +206,7 @@ internal static partial class Program
     private static Dictionary<string, object> MouseMove(Dictionary<string, object> p)
     {
         int x = GetInt(p, "x", 0), y = GetInt(p, "y", 0);
-        MoveTo(x, y, GetDouble(p, "duration", 0), GetBool(p, "curve", false));
+        if (!MoveTo(x, y, GetDouble(p, "duration", 0), GetBool(p, "curve", false), GetHwnd(p))) throw new Exception("Mouse movement cancelled");
         return Ok("ok", true, "x", x, "y", y);
     }
 
@@ -210,7 +220,7 @@ internal static partial class Program
             ? Math.Max(1, Math.Min(240, reqSteps))
             : (duration <= 0.001 ? 1 : Math.Max(2, Math.Min(120, (int)Math.Round(duration * 60.0))));
 
-        int startSeq = _abortInputSeq;
+        int startSeq = AbortInputSequence;
         int sentX = 0, sentY = 0;
         int executed = 0;
         bool aborted = false;
@@ -218,7 +228,8 @@ internal static partial class Program
 
         for (int i = 1; i <= steps; i++)
         {
-            if (_abortInputSeq != startSeq) { aborted = true; break; }
+            if (AbortInputSequence != startSeq) { aborted = true; break; }
+            GuardInputTarget(GetHwnd(p), startSeq);
             double t = (double)i / steps;
             int targetX = (i == steps) ? dx : (int)Math.Round(dx * t);
             int targetY = (i == steps) ? dy : (int)Math.Round(dy * t);
@@ -239,6 +250,7 @@ internal static partial class Program
 
     private static Dictionary<string, object> MouseButton(Dictionary<string, object> p)
     {
+        int sequence = AbortInputSequence;
         string btnName = GetString(p, "button");
         if (btnName.Length == 0) btnName = "left";
         uint[] btn = ButtonFlags(btnName);
@@ -246,8 +258,9 @@ internal static partial class Program
         if (mode.Length == 0) mode = "tap";
         if (p.ContainsKey("x") && p.ContainsKey("y") && p["x"] != null && p["y"] != null)
         {
-            MoveTo(GetInt(p, "x", 0), GetInt(p, "y", 0), 0.0, false);
+            MoveTo(GetInt(p, "x", 0), GetInt(p, "y", 0), 0.0, false, GetHwnd(p));
         }
+        if (mode != "up") GuardInputTarget(GetHwnd(p), sequence);
         if (mode == "down")
         {
             Send(new[] { MouseInput(btn[0], 0, 0, 0) });
@@ -273,6 +286,8 @@ internal static partial class Program
         int sx = hasPoint ? GetInt(p, "x", 0) : 0;
         int sy = hasPoint ? GetInt(p, "y", 0) : 0;
         IntPtr targetHwnd = GetHwnd(p);
+        int sequence = AbortInputSequence;
+        GuardInputTarget(targetHwnd, sequence);
         string policy = GetString(p, "occlusionPolicy").Trim().ToLowerInvariant();
         if (policy.Length == 0) policy = targetHwnd != IntPtr.Zero ? "penetrate_msg" : "ignore";
 
@@ -282,7 +297,7 @@ internal static partial class Program
         IntPtr origFg = restoreBg ? GetForegroundWindow() : IntPtr.Zero;
         POINT origCursor = new POINT();
         bool hasOrigCursor = restoreBg && GetCursorPos(out origCursor);
-        if (hasPoint && targetHwnd != IntPtr.Zero && IsWindow(targetHwnd) && policy != "ignore")
+        if (hasPoint && targetHwnd != IntPtr.Zero && policy != "ignore")
         {
             IntPtr hitRoot;
             string hitTitle;
@@ -335,7 +350,8 @@ internal static partial class Program
             int settleMs = GetInt(p, "settleMs", -1);
             if (hasPoint)
             {
-                if (!MoveTo(sx, sy, moveDur, curve))
+                GuardInputTarget(targetHwnd, sequence);
+                if (!MoveTo(sx, sy, moveDur, curve, targetHwnd))
                 {
                     return Ok("ok", false, "aborted", true);
                 }
@@ -343,16 +359,17 @@ internal static partial class Program
                 if (effSettle > 0) System.Threading.Thread.Sleep(effSettle);
             }
             double hold = Math.Max(0.005, GetDouble(p, "hold", 0.06));
-            Send(new[] { MouseInput(btn[0], 0, 0, 0) });
-            System.Threading.Thread.Sleep((int)Math.Max(1, Math.Round(hold * 1000.0)));
-            Send(new[] { MouseInput(btn[1], 0, 0, 0) });
-            if (GetBool(p, "double", false))
+            int taps = GetBool(p, "double", false) ? 2 : 1;
+            for (int tap = 0; tap < taps; tap++)
             {
-                int doubleGapMs = Math.Max(10, Math.Min(500, GetInt(p, "doubleGapMs", 50)));
-                System.Threading.Thread.Sleep(doubleGapMs);
-                Send(new[] { MouseInput(btn[0], 0, 0, 0) });
-                System.Threading.Thread.Sleep((int)Math.Max(1, Math.Round(hold * 1000.0)));
-                Send(new[] { MouseInput(btn[1], 0, 0, 0) });
+                if (tap > 0) System.Threading.Thread.Sleep(Math.Max(10, Math.Min(500, GetInt(p, "doubleGapMs", 50))));
+                GuardInputTarget(targetHwnd, sequence);
+                if (!Send(new[] { MouseInput(btn[0], 0, 0, 0) })) throw new Exception("Windows rejected button down");
+                try { System.Threading.Thread.Sleep((int)Math.Max(1, Math.Round(hold * 1000.0))); }
+                finally
+                {
+                    if (!Send(new[] { MouseInput(btn[1], 0, 0, 0) })) throw new Exception("Windows rejected button up");
+                }
             }
             return Ok("ok", true, "penetrated", raisedTopmost);
         }
@@ -380,6 +397,8 @@ internal static partial class Program
         int x1 = GetInt(p, "x1", 0), y1 = GetInt(p, "y1", 0), x2 = GetInt(p, "x2", 0), y2 = GetInt(p, "y2", 0);
         double duration = Math.Max(0.05, GetDouble(p, "duration", 0.4));
         IntPtr targetHwnd = GetHwnd(p);
+        int sequence = AbortInputSequence;
+        GuardInputTarget(targetHwnd, sequence);
         string policy = GetString(p, "occlusionPolicy").Trim().ToLowerInvariant();
         if (policy.Length == 0) policy = targetHwnd != IntPtr.Zero ? "penetrate_msg" : "ignore";
 
@@ -389,7 +408,7 @@ internal static partial class Program
         IntPtr origFg = restoreBg ? GetForegroundWindow() : IntPtr.Zero;
         POINT origCursor = new POINT();
         bool hasOrigCursor = restoreBg && GetCursorPos(out origCursor);
-        if (targetHwnd != IntPtr.Zero && IsWindow(targetHwnd) && policy != "ignore")
+        if (targetHwnd != IntPtr.Zero && policy != "ignore")
         {
             IntPtr hitRoot;
             string hitTitle;
@@ -438,11 +457,13 @@ internal static partial class Program
 
         try
         {
-            int startSeq = _abortInputSeq;
+            int startSeq = sequence;
+            GuardInputTarget(targetHwnd, sequence);
             bool curve = GetBool(p, "curve", false);
             double moveDur = Math.Max(0, GetDouble(p, "moveDuration", 0));
-            if (!MoveTo(x1, y1, moveDur, curve)) throw new Exception("Windows rejected the drag start position input (SendInput)");
+            if (!MoveTo(x1, y1, moveDur, curve, targetHwnd)) throw new Exception("Windows rejected the drag start position input (SendInput)");
             System.Threading.Thread.Sleep(35);
+            GuardInputTarget(targetHwnd, sequence);
             if (!Send(new[] { MouseInput(btn[0], 0, 0, 0) })) throw new Exception("Windows rejected the drag button-down input (SendInput)");
             System.Threading.Thread.Sleep(35);
             int steps = Math.Max(12, Math.Min(100, (int)(duration * 60)));
@@ -463,7 +484,7 @@ internal static partial class Program
             {
                 for (int i = 1; i <= steps; i++)
                 {
-                    if (_abortInputSeq != startSeq) break;
+                    GuardInputTarget(targetHwnd, startSeq);
                     double rawT = (double)i / steps;
                     int tx, ty;
                     if (i == steps) { tx = x2; ty = y2; }
@@ -478,7 +499,7 @@ internal static partial class Program
                         tx = (int)(x1 + ddx * rawT);
                         ty = (int)(y1 + ddy * rawT);
                     }
-                    if (!MoveTo(tx, ty, 0, false))
+                    if (!MoveTo(tx, ty, 0, false, targetHwnd))
                         throw new Exception("Windows rejected mouse movement during drag (SendInput)");
                     System.Threading.Thread.Sleep((int)Math.Max(5, duration * 1000 / steps));
                 }
@@ -486,10 +507,11 @@ internal static partial class Program
                 if (holdEndMs > 60)
                 {
                     int remain = holdEndMs;
-                    while (remain > 0 && _abortInputSeq == startSeq)
+                    while (remain > 0 && AbortInputSequence == startSeq)
                     {
                         int chunk = Math.Min(40, remain);
-                        MoveTo(x2, y2, 0, false);
+                        GuardInputTarget(targetHwnd, startSeq);
+                        MoveTo(x2, y2, 0, false, targetHwnd);
                         System.Threading.Thread.Sleep(chunk);
                         remain -= chunk;
                     }
@@ -498,12 +520,12 @@ internal static partial class Program
                 {
                     System.Threading.Thread.Sleep(holdEndMs);
                 }
-                if (!Send(new[] { MouseInput(btn[1], 0, 0, 0) })) throw new Exception("Windows rejected the drag button-up input (SendInput)");
+                GuardInputTarget(targetHwnd, startSeq);
             }
             finally
             {
-                // Always release the button if a movement fails, avoiding a stuck mouse button.
-                Send(new[] { MouseInput(btn[1], 0, 0, 0) });
+                // Release even when the target was destroyed mid-drag.
+                if (!Send(new[] { MouseInput(btn[1], 0, 0, 0) })) throw new Exception("Windows rejected the drag button-up input (SendInput)");
             }
             return Ok("ok", true, "penetrated", raisedTopmost);
         }
@@ -527,6 +549,7 @@ internal static partial class Program
 
     private static Dictionary<string, object> Scroll(Dictionary<string, object> p)
     {
+        GuardInputTarget(GetHwnd(p), AbortInputSequence);
         int amount = GetInt(p, "amount", 3);
         bool horizontal = GetBool(p, "horizontal", false);
         uint flag = horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
@@ -576,6 +599,7 @@ internal static partial class Program
 
     private static Dictionary<string, object> KeyAction(Dictionary<string, object> p)
     {
+        int sequence = AbortInputSequence;
         string key = GetString(p, "key").Trim();
         if (key.Length == 0) throw new Exception("按键不能为空");
         string mode = GetString(p, "mode");
@@ -586,6 +610,7 @@ internal static partial class Program
         if (vk == 0) throw new Exception("无法识别按键: " + key);
         if (mode == "down")
         {
+            GuardInputTarget(GetHwnd(p), sequence);
             if (shift != 0) KeyDown(0x10, useSc);
             KeyDown(vk, useSc);
         }
@@ -600,6 +625,7 @@ internal static partial class Program
             double hold = Math.Max(0.01, GetDouble(p, "hold", 0.05));
             for (int i = 0; i < times; i++)
             {
+                GuardInputTarget(GetHwnd(p), sequence);
                 if (shift != 0) KeyDown(0x10, useSc);
                 KeyDown(vk, useSc);
                 System.Threading.Thread.Sleep((int)(hold * 1000));
@@ -613,6 +639,8 @@ internal static partial class Program
 
     private static Dictionary<string, object> Combo(Dictionary<string, object> p)
     {
+        int sequence = AbortInputSequence;
+        GuardInputTarget(GetHwnd(p), sequence);
         string combo = GetString(p, "combo").Trim();
         var parts = new List<string>();
         foreach (var part in combo.Split('+')) { if (part.Trim().Length > 0) parts.Add(part.Trim()); }
@@ -621,7 +649,7 @@ internal static partial class Program
         double hold = Math.Max(0.01, GetDouble(p, "hold", 0.06));
         if (parts.Count == 1)
         {
-            return KeyAction(Ok("key", parts[0], "hold", hold, "useScancode", useSc));
+            return KeyAction(Ok("key", parts[0], "hold", hold, "useScancode", useSc, "hwnd", GetHwnd(p).ToInt64()));
         }
         var mods = new List<int>();
         for (int i = 0; i < parts.Count - 1; i++)
@@ -632,13 +660,26 @@ internal static partial class Program
         }
         int[] main = ResolveVk(parts[parts.Count - 1]);
         if (main[0] == 0) throw new Exception("无法识别按键: " + parts[parts.Count - 1]);
-        foreach (int m in mods) { KeyDown(m, useSc); System.Threading.Thread.Sleep(10); }
-        if (main[1] != 0) KeyDown(0x10, useSc);
-        KeyDown(main[0], useSc);
-        System.Threading.Thread.Sleep((int)(hold * 1000));
-        KeyUp(main[0], useSc);
-        if (main[1] != 0) KeyUp(0x10, useSc);
-        for (int i = mods.Count - 1; i >= 0; i--) { KeyUp(mods[i], useSc); System.Threading.Thread.Sleep(10); }
+        var held = new List<int>();
+        try
+        {
+            foreach (int m in mods)
+            {
+                GuardInputTarget(GetHwnd(p), sequence);
+                KeyDown(m, useSc);
+                held.Add(m);
+                System.Threading.Thread.Sleep(10);
+            }
+            GuardInputTarget(GetHwnd(p), sequence);
+            if (main[1] != 0) { KeyDown(0x10, useSc); held.Add(0x10); }
+            KeyDown(main[0], useSc);
+            held.Add(main[0]);
+            System.Threading.Thread.Sleep((int)(hold * 1000));
+        }
+        finally
+        {
+            for (int i = held.Count - 1; i >= 0; i--) KeyUp(held[i], useSc);
+        }
         return Ok("ok", true);
     }
 
@@ -647,6 +688,7 @@ internal static partial class Program
         string text = GetString(p, "text");
         double interval = Math.Max(0, GetDouble(p, "interval", 0.01));
         bool useSc = GetBool(p, "useScancode", true);
+        int sequence = AbortInputSequence;
         var events = new List<INPUT>();
         foreach (char ch in text)
         {
@@ -663,6 +705,7 @@ internal static partial class Program
         for (int i = 0; i < events.Count; i += 40)
         {
             int n = Math.Min(40, events.Count - i);
+            GuardInputTarget(GetHwnd(p), sequence);
             Send(events.GetRange(i, n).ToArray());
             System.Threading.Thread.Sleep((int)(interval * 1000 * n));
         }

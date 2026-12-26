@@ -1,6 +1,7 @@
 'use strict';
 
 const { parse } = require('acorn');
+const { inputModes, deviceBackends } = require('./input-contract');
 const { fields, verificationKeys, decisions } = require('./realtime-schema');
 const { suggestClosest } = require('./sdk-registry');
 
@@ -31,6 +32,30 @@ function lintRealtimeCalls(code, report) {
       }
     }
     const fn = node.callee;
+    if (node.type === 'CallExpression' && fn.type === 'MemberExpression') {
+      const arg = node.arguments[0];
+      const literal = arg?.type === 'Identifier' ? scope.get(arg.name) : arg;
+      if (fn.object?.object?.name === 'meo' && fn.object.property?.name === 'audio'
+          && ['registerTemplate', 'templateMatch'].includes(fn.property?.name)) {
+        const props = literal?.type === 'ObjectExpression' ? literal.properties : [];
+        const key = props.find(p => ['templateKey', 'key'].includes(p.key?.name || p.key?.value));
+        const value = key?.value?.type === 'Identifier' ? scope.get(key.value.name) : key?.value;
+        const missing = !arg || (!key && literal?.type === 'ObjectExpression' && !props.some(p => p.computed || p.type === 'SpreadElement'));
+        if (missing || (value?.type === 'Literal' && !/^.{1,128}$/s.test(String(value.value ?? '').trim()))) {
+          report('error', 'meo.audio.' + fn.property.name + ' 的 templateKey 需要 1–128 字符');
+        }
+      }
+      if (literal?.type === 'Literal' && typeof literal.value === 'string') {
+        const value = literal.value.trim();
+        if (fn.object?.name === 'meo' && fn.property?.name === 'setInputMode' && !inputModes.includes(value)) {
+          report('error', 'meo.setInputMode 未知输入模式「' + value + '」，使用 ' + inputModes.filter(Boolean).join(' / ') + ' 或空字符串');
+        }
+        if (fn.object?.object?.name === 'meo' && fn.object.property?.name === 'device' && fn.property?.name === 'createBackend'
+            && value && value.toLowerCase() !== 'hdr' && !deviceBackends.includes(value.toLowerCase())) {
+          report('error', 'meo.device.createBackend 未知设备后端「' + value + '」，支持 ' + deviceBackends.join(' / '));
+        }
+      }
+    }
     if (node.type === 'CallExpression' && fn.property?.name === 'createController'
       && fn.object?.property?.name === 'rt' && fn.object.object?.name === 'meo') {
       inspect(node.arguments[0], scope);

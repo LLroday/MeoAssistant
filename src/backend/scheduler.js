@@ -1,6 +1,10 @@
 'use strict';
 
 const fs = require('node:fs');
+const { createSchedulePersistence } = require('./schedule-persistence');
+const { conflictSettings } = require('../shared/auto-task-contract');
+const { blocked } = require('./schedule-policy');
+
 const path = require('node:path');
 const { newId } = require('../shared/util');
 
@@ -15,26 +19,21 @@ function createScheduler({ dataDir, runner, storage, broadcast, getActiveAutoTas
   let ticking = false;
   let closed = false;
 
+  let loadError = '';
   function load() {
     try {
       if (!fs.existsSync(FILE)) return [];
       const raw = JSON.parse(fs.readFileSync(FILE, 'utf8'));
-      return Array.isArray(raw) ? raw : (Array.isArray(raw?.schedules) ? raw.schedules : []);
-    } catch {
+      const list = Array.isArray(raw) ? raw : raw?.schedules;
+      if (!Array.isArray(list)) throw new Error('定时任务数据格式错误');
+      return list;
+    } catch (e) {
+      loadError = '读取定时任务失败，' + e.message;
       return [];
     }
   }
 
-  function save() {
-    try {
-      fs.mkdirSync(path.dirname(FILE), { recursive: true });
-      const tmp = `${FILE}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, schedules: items }, null, 2), 'utf8');
-      fs.renameSync(tmp, FILE);
-    } catch {
-      /* ignore */
-    }
-  }
+  function save() { persistence.save(); }
 
   function prune() {
     const pending = items.filter((s) => s.status === 'pending');
@@ -61,6 +60,7 @@ function createScheduler({ dataDir, runner, storage, broadcast, getActiveAutoTas
   }
 
   async function schedule(payload = {}) {
+    const policy = conflictSettings(payload);
     const flowId = String(payload.flowId || payload.flow_id || '').trim();
     if (!flowId) throw new Error('定时任务缺少 flowId');
     let flowName = String(payload.flowName || payload.flow_name || '').trim();
@@ -86,6 +86,9 @@ function createScheduler({ dataDir, runner, storage, broadcast, getActiveAutoTas
     }
 
     const entry = {
+      ...policy,
+      // Keep existing same-flow deferral for old clients, now with a deadline.
+      defer_same_flow: payload.conflict_policy === undefined,
       id: newId('sched_'),
       flow_id: flowId,
       flow_name: flowName || flowId,
@@ -151,12 +154,29 @@ function createScheduler({ dataDir, runner, storage, broadcast, getActiveAutoTas
     return task ? (task.task_name || '自动任务队列') : '';
   }
 
+  // "fail" is the default policy. For it, a busy child session defers and failures are retried, so that a
+  // self-rescheduling flow keeps its chain. An explicit skip or wait follows schedule-policy instead.
+  function usesDefaultPolicy(item) {
+    return (item.conflict_policy || 'fail') === 'fail';
+  }
+
+  function deferForChildSession(item, message) {
+    item.status = 'pending';
+    item.triggered_at = null;
+    item.run_at = Date.now() + BUSY_RETRY_MS;
+    item.waiting_for = message;
+    save();
+    emitUpdate();
+    return { ok: true, deferred: true, run_at: item.run_at, waiting_for: item.waiting_for };
+  }
+
   // Puts a failed schedule back to pending. Returns false when retries are used up or a newer schedule replaced it.
   function retryLater(item, error) {
     const attempts = item.attempts || 0;
-    if (closed || attempts >= RETRY_DELAYS_MS.length) return false;
+    if (closed || !usesDefaultPolicy(item) || attempts >= RETRY_DELAYS_MS.length) return false;
     if (items.some((s) => s !== item && s.status === 'pending' && s.flow_id === item.flow_id)) return false;
     item.attempts = attempts + 1;
+    delete item.waiting_until;
     item.status = 'pending';
     item.error = error;
     item.run_at = Date.now() + RETRY_DELAYS_MS[attempts];
@@ -177,28 +197,46 @@ function createScheduler({ dataDir, runner, storage, broadcast, getActiveAutoTas
     emitUpdate();
   }
 
+  function rejectBusy(item, message, sameFlow = false) {
+    const policy = sameFlow && item.defer_same_flow !== false
+      ? { ...item, conflict_policy: 'wait' } : item;
+    const decision = blocked(policy, message, item.waiting_until);
+    item.error = decision.error;
+    if (decision.status === 'waiting') {
+      item.status = 'pending';
+      item.triggered_at = null;
+      item.waiting_until = decision.until;
+      item.run_at = Math.min(decision.until, Date.now() + decision.delay);
+    } else {
+      item.status = decision.status;
+      item.triggered_at = Date.now();
+      prune();
+    }
+    save();
+    emitUpdate();
+    return {
+      ok: decision.status !== 'failed', deferred: decision.status === 'waiting',
+      skipped: decision.status === 'skipped', run_at: item.run_at, schedule: item, error: decision.error,
+    };
+  }
+
   async function triggerItem(item) {
     if (!item || item.status !== 'pending') return { ok: false, error: '定时任务不存在或非等待状态' };
     const actives = typeof runner?.activeRuns === 'function' ? runner.activeRuns() : [];
-    if (actives.some((r) => r.flow_id === item.flow_id)) {
-      item.run_at = Date.now() + 15000;
-      save();
-      emitUpdate();
-      return { ok: true, deferred: true, run_at: item.run_at };
-    }
-    const busyWith = childSessionBusyWith(item, actives);
-    if (busyWith) {
-      item.run_at = Date.now() + BUSY_RETRY_MS;
-      item.waiting_for = `子会话忙碌：等待「${busyWith}」结束`;
-      save();
-      emitUpdate();
-      return { ok: true, deferred: true, run_at: item.run_at, waiting_for: item.waiting_for };
-    }
+    const busyWith = usesDefaultPolicy(item) ? childSessionBusyWith(item, actives) : '';
+    if (busyWith) return deferForChildSession(item, `子会话忙碌：等待「${busyWith}」结束`);
     delete item.waiting_for;
+    if (item.waiting_until && Date.now() >= item.waiting_until) return rejectBusy(item, item.error, true);
+    if (actives.some((r) => !r.dry_run && r.flow_id === item.flow_id)) {
+      return rejectBusy(item, '同一任务流仍在运行', true);
+    }
     item.status = 'triggered';
     item.triggered_at = Date.now();
+    // Consume the trigger durably before dispatch so a crash cannot replay it.
+    save();
     try {
       const started = await runner.start(item.flow_id, {
+        signal: item.waiting_until ? { admissionDeadline: item.waiting_until } : undefined,
         dryRun: false,
         executionMode: item.execution_mode || 'local',
         inputMode: item.input_mode || '',
@@ -207,12 +245,11 @@ function createScheduler({ dataDir, runner, storage, broadcast, getActiveAutoTas
       });
       item.last_run_id = started?.run_id || '';
       item.error = null;
-      prune();
-      save();
-      emitUpdate();
-      void watchOutcome(item, item.last_run_id).catch(() => {});
-      return { ok: true, run_id: item.last_run_id, schedule: item };
     } catch (e) {
+      if (e.code === 'RESOURCE_BUSY') {
+        if (usesDefaultPolicy(item) && item.execution_mode === 'child_session') return deferForChildSession(item, e.message);
+        return rejectBusy(item, e.message);
+      }
       item.error = e?.message || String(e);
       if (!retryLater(item, item.error)) item.status = 'failed';
       prune();
@@ -220,6 +257,11 @@ function createScheduler({ dataDir, runner, storage, broadcast, getActiveAutoTas
       emitUpdate();
       return { ok: false, error: item.error, schedule: item };
     }
+    prune();
+    save();
+    emitUpdate();
+    void watchOutcome(item, item.last_run_id).catch(() => {});
+    return { ok: true, run_id: item.last_run_id, schedule: item };
   }
 
   async function runNow(id) {
@@ -229,12 +271,13 @@ function createScheduler({ dataDir, runner, storage, broadcast, getActiveAutoTas
   }
 
   async function tick() {
-    if (ticking) return;
+    if (ticking || persistence.error) return;
     ticking = true;
     try {
       const now = Date.now();
       const due = items.filter((s) => s.status === 'pending' && s.run_at <= now);
       for (const item of due) {
+        if (persistence.error || !timer || !items.includes(item)) break;
         await triggerItem(item);
       }
     } finally {
@@ -244,7 +287,19 @@ function createScheduler({ dataDir, runner, storage, broadcast, getActiveAutoTas
 
   items = load();
   prune();
-  timer = setInterval(() => { void tick(); }, 1000);
+  const persistence = createSchedulePersistence({
+    file: FILE, label: '定时任务', broadcast, loadError,
+    snapshot: () => ({ version: 1, schedules: items }),
+    restore: doc => {
+      const previous = new Map(items.map(s => [s.id, s]));
+      items = doc.schedules.map(s => Object.assign(previous.get(s.id) || {}, s));
+    },
+  });
+  timer = setInterval(() => {
+    void tick().catch(e => {
+      if (!persistence.error) broadcast?.({ type: 'notify', title: '定时任务调度失败', level: 'error', message: e.message });
+    });
+  }, 1000);
   timer.unref?.();
 
   function shutdown() {
@@ -256,6 +311,7 @@ function createScheduler({ dataDir, runner, storage, broadcast, getActiveAutoTas
   }
 
   return {
+    get storageError() { return persistence.error; },
     list,
     get,
     schedule,

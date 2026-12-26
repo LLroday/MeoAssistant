@@ -89,7 +89,7 @@ export default function BundleImportReportModal({
                 资源包导入完成{report?.bundle_name ? ` · ${report.bundle_name}` : ''}
               </div>
               <div className="bundle-modal-sub">
-                已自动执行跨设备运行环境体检，确认绿色就绪即可直接运行
+                {envCheck ? '已检查本机环境。请先预演，再决定是否启用定时。' : '环境检查未完成，请重新体检。'}
               </div>
             </div>
           </div>
@@ -129,8 +129,8 @@ export default function BundleImportReportModal({
                     {envCheck.overall === 'error'
                       ? `本机环境存在 ${counts.error} 项阻断问题，请先处理后再运行`
                       : envCheck.overall === 'warn'
-                        ? `核心组件已就绪，有 ${counts.warn} 项跨设备注意项建议确认`
-                        : '本机环境体检全部通过，可直接开跑！'}
+                        ? `尚有 ${counts.warn} 项需要核对，请先查看详情`
+                        : '本次环境检查通过，实际运行前请核对目标和参数。'}
                   </strong>
                 </div>
                 {envCheck.reference_resolution && (
@@ -195,7 +195,7 @@ export default function BundleImportReportModal({
 
         <div className="modal-foot bundle-modal-foot">
           <div className="muted-tiny">
-            提示：如需调整副本/BOSS顺序或开启定时，可随时前往「自动任务中心」点击卡片上的「策略」。
+            再次打开「导入」可回滚最近一次变更。修改过的文件会受保护。
           </div>
           <div className="row gap-8">
             {(imp.auto_tasks || []).length > 0 && (

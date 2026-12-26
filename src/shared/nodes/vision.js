@@ -10,6 +10,25 @@ const REGION_PROP = prop('region', '识别区域', 'text', '', {
 });
 
 add({
+  type: 'vision.ui_control', title: '识别窗口控件', category: '图像识别', icon: 'scan',
+  description: '通过 Windows UI Automation 只读定位本机目标窗口的可见控件，精确匹配且区分大小写。',
+  execInput: false, strictOutputs: true,
+  dataOutputs: [
+    pin('found', '唯一匹配', 'boolean'), pin('matchCount', '匹配数', 'number'),
+    pin('x', '中心 X', 'number'), pin('y', '中心 Y', 'number'),
+    pin('width', '宽度', 'number'), pin('height', '高度', 'number'),
+  ],
+  props: [
+    prop('automationId', '控件标识', 'text', '', { help: '优先选择稳定的 AutomationId' }),
+    prop('name', '控件名称', 'text', '', { help: '名称与控件标识至少填写一项' }),
+    prop('controlType', '控件类型', 'text', '', { help: '可选，例如 Button 或 CheckBox' }),
+  ],
+  keywords: 'Windows UI Automation UIA automationId 控件树 可访问性',
+  doc: '需绑定本机目标窗口。试运行不探测，控件无匹配或存在歧义时 found 为假，此时读取坐标会报错。',
+  aiHint: '用 inspect_ui_controls 获取控件属性。found 连 control.branch 的 condition，真分支再让 input.click 读取 x 和 y。仅支持本机非 CDP 窗口。',
+});
+
+add({
   type: 'vision.find_image', title: '查找图片', category: '图像识别', icon: 'scan',
   description: '在目标窗口画面中查找模板图片，输出是否找到、坐标和相似度。',
   execInput: false,

@@ -7,6 +7,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const { listenHttp } = require('../src/backend/http/listen');
 const { WebSocketServer } = require('ws');
 const { newFlow, addNode, addEdge } = require('../src/shared/flow');
 const { Executor, RunRuntime } = require('../src/engine/executor');
@@ -161,7 +162,7 @@ test('CDP Engine: connects to mock DevTools endpoint, captures PNG into winhelpe
     });
   });
 
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await listenHttp(server, '127.0.0.1');
   const port = server.address().port;
   const endpoint = `http://127.0.0.1:${port}`;
 

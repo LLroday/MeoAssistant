@@ -358,11 +358,103 @@ test('GAP-107 static regression guard: native byte budgets, zero hot-path LOH al
   const sandboxSrc = read('src/engine/sandbox.js');
   assert.match(sandboxSrc, /ephemeral:\s*opts\.ephemeral\s*!==\s*false/, 'meo.scan must default ephemeral to true');
   const execSrc = read('src/engine/executor.js');
-  const watcherSlice = execSrc.slice(execSrc.indexOf('this.host.scan({'), execSrc.indexOf('this.host.scan({') + 260);
-  assert.match(watcherSlice, /ephemeral:\s*true/, 'interrupt watcher scan must set ephemeral: true');
+  for (const program of [execSrc, read('src/engine/handlers/control.js'), read('src/engine/handlers/vision.js')]) {
+    assert.match(program, /scanFrame\(ctx, nativeChecks, \{[^}]*ephemeral:\s*true/, 'watchers, reactor and blueprint scans must release temporary frames');
+  }
+  assert.match(read('src/engine/scan-utils.js'), /ephemeral:\s*opts\.ephemeral\s*!==\s*false/);
+  assert.match(whFft, /ToScanBgra\(bmp, rect\)/, 'temporary bitmap scans must reuse scratch buffers');
+  assert.match(whTemp, /MaxRoiDiffSlots/);
+  assert.match(whTemp, /MaxRoiDiffBytes/);
   const runnerSrc = read('src/backend/runner.js');
   const runCapMatch = runnerSrc.match(/MAX_RUN_RECENT_CAPTURES\s*=\s*(\d+)/);
   assert.ok(runCapMatch && Number(runCapMatch[1]) >= 8 && Number(runCapMatch[1]) <= 12,
     'MAX_RUN_RECENT_CAPTURES must stay in [8, 12] to prevent premature regionDiff expiry while remaining bounded');
 });
 
+
+test('capture byte budget also holds with only two large hydrated frames', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows native capture');
+  try {
+    const data = makePngBase64(4200, 2048, () => {});
+    for (let i = 0; i < 2; i++) {
+      const { captureId } = await winhelper.call('import_capture', { data }, 15000);
+      await winhelper.call('find_color', { captureId, color: '#000000', region: '0,0,1,1' });
+    }
+    const stats = await winhelper.call('memory_stats');
+    t.diagnostic('Two large frames retained ' + stats.captureBytes + ' bytes in ' + stats.captureCount + ' entries');
+    assert.ok(stats.captureBytes <= 128 * 1024 * 1024);
+    assert.ok(stats.captureCount > 0);
+    assert.equal(stats.captureOrderCount, stats.captureCount);
+  } finally { winhelper.shutdown(); }
+});
+
+test('FFT source registration invalidates an older frame of the same dimensions', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows native FFT');
+  const badge = (x,y) => (x * 59 + y * 31 + x * y * 7) % 191 + 33;
+  function pixels(width, height, left, top) {
+    return makePngBase64(width, height, (y, raw, pos) => {
+      for (let x = 0; x < width; x++) {
+        const dx = x - left, dy = y - top;
+        const value = dx >= 0 && dy >= 0 && dx < 12 && dy < 12 ? badge(dx,dy) : 4;
+        const p = pos + 4*x;
+        raw[p] = raw[p+1] = raw[p+2] = value;
+        raw[p+3] = 255;
+      }
+    });
+  }
+  try {
+    const sourceKey = 'replacement', image = pixels(12, 12, 0, 0);
+    const coords = [];
+    for (const left of [15, 81]) {
+      await winhelper.call('register_image', { key: sourceKey, image: pixels(128, 80, left, 16) });
+      const hit = await winhelper.call('match_template', {
+        sourceKey, image, templateKey: 'badge', useFft: true, grayscale: true, threshold: 0.94, scales: [1],
+      });
+      assert.ok(hit.found);
+      coords.push(hit.x);
+    }
+    assert.deepEqual(coords, [15, 81]);
+  } finally { winhelper.shutdown(); }
+});
+
+test('Vision Pro temporal caches enforce byte limits and forget reset positions', async t => {
+  if (!visionBackend.isProAvailable()) return t.skip('Windows Vision Pro build required');
+  try {
+    const sourceImage = makePngBase64(1152, 1024, () => {});
+    for (let i = 0; i < 12; i++) {
+      const slot = 'track-' + Math.min(i, 8);
+      const result = await visionBackend.callPro('vertical_motion_probe', { sourceImage, slot, scale: 1, reset: true });
+      assert.equal(result.hasPrev, false);
+    }
+    const read = () => visionBackend.callPro('memory_stats');
+    const stats = await read();
+    t.diagnostic('Temporal slots ' + stats.probeFrameCount + ', bytes ' + stats.probeFrameBytes);
+    assert.ok(stats.probeFrameCount > 0 && stats.probeFrameCount < stats.probePerTypeLimit);
+    assert.equal(stats.probeOrderCount, stats.probeFrameCount);
+    assert.ok(stats.probeFrameBytes <= stats.probePerTypeByteLimit);
+    await visionBackend.trimProMemory({ clearCaches: true });
+    const after = await read();
+    assert.equal(after.probeFrameCount, 0);
+    assert.equal(after.probeFrameBytes, 0);
+    assert.equal(after.probeOrderCount, 0);
+  } finally { visionBackend.shutdownPro(); winhelper.shutdown(); }
+});
+
+test('idle maintenance leaves both stopped native daemons asleep', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cold-trim-'));
+  const runner = createRunner({ storage: createStorage(dir), configStore: createConfigStore(dir), registerHotkeys: false });
+  try {
+    winhelper.shutdown();
+    visionBackend.shutdownPro();
+    const generation = winhelper.restartCount();
+    const result = await runner.trimMemory({ clearCaches: true });
+    assert.equal(result.winhelper.skipped, true);
+    assert.equal(result.visionpro.skipped, true);
+    assert.equal(winhelper.restartCount(), generation);
+    assert.equal(winhelper.isRunning(), false);
+    assert.equal(visionBackend.isProRunning(), false);
+  } finally {
+    await runner.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

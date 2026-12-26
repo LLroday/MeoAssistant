@@ -89,7 +89,7 @@ const DEFAULT_SETTINGS = {
   auto_start: false,
   start_minimized: true,
   data_cache_ms: 120,
-  ap_products_catalog_path: 'ap_products_catalog.csv',
+  catalog_paths: {},
   hotkeys: { ...DEFAULT_HOTKEYS },
   humanize: { ...DEFAULT_HUMANIZE },
 };
@@ -255,11 +255,9 @@ function createConfigStore(dataDir = '') {
     next.start_minimized = src.start_minimized !== undefined ? Boolean(src.start_minimized) : (next.start_minimized !== false);
     next.focus_before_input = !!next.focus_before_input;
     next.use_scancode = !!next.use_scancode;
-    next.ap_products_catalog_path = String(
-      src.ap_products_catalog_path !== undefined
-        ? src.ap_products_catalog_path
-        : DEFAULT_SETTINGS.ap_products_catalog_path,
-    ).trim() || DEFAULT_SETTINGS.ap_products_catalog_path;
+    next.catalog_paths = Object.fromEntries(Object.entries(src.catalog_paths || {}).filter(
+      ([id, file]) => id.trim() && !['__proto__', 'constructor', 'prototype'].includes(id) && typeof file === 'string' && file.trim(),
+    ));
 
     const hkSrc = src.hotkeys && typeof src.hotkeys === 'object' ? src.hotkeys : {};
     const normHk = (k) => normalizeHotkeyCombo(hkSrc[k] !== undefined ? hkSrc[k] : DEFAULT_HOTKEYS[k]);
@@ -545,7 +543,13 @@ function createConfigStore(dataDir = '') {
     const settings = rawSettings ? sanitizeSettings(rawSettings) : current.settings;
 
     const next = { providers, active_provider, assistant, agent_bridge, supervisor, settings };
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+    const temp = CONFIG_PATH + '.tmp.' + process.pid;
+    try {
+      fs.writeFileSync(temp, JSON.stringify(next, null, 2), 'utf8');
+      fs.renameSync(temp, CONFIG_PATH);
+    } finally {
+      if (fs.existsSync(temp)) fs.unlinkSync(temp);
+    }
     return publicConfig();
   }
 

@@ -629,7 +629,7 @@ function createUiGraphStore(dataDir) {
           if (!safe) continue;
           const b64 = stripDataUrl(refFiles[fname]);
           if (b64) {
-            try { fs.writeFileSync(safe, Buffer.from(b64, 'base64')); } catch { /* ignore */ }
+            fs.writeFileSync(safe, Buffer.from(b64, 'base64'));
           }
         }
       }
