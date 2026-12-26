@@ -622,14 +622,16 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       throw new Error(`Windows 子会话内已有任务「${csOther.record.flow_name}」正在运行（同一时刻子会话仅支持串行执行一个任务）`);
     }
     const pingRes = await childSessionRef.ping().catch(() => ({ connected: false }));
-    if (!pingRes?.connected) {
-      const csCfg = childSessionRef.getConfig?.() || {};
-      if (csCfg.autoConnectOnRun !== false && typeof childSessionRef.ensureConnected === 'function') {
+    const csCfg = childSessionRef.getConfig?.() || {};
+    if (csCfg.autoConnectOnRun !== false && typeof childSessionRef.ensureConnected === 'function') {
+      if (!pingRes?.connected) {
         emitEvent(run, { type: 'log', level: 'info', message: '检测到跨会话协作需要子会话，正在自动连接 Windows 子会话…' });
-        await childSessionRef.ensureConnected({ timeoutMs: 22000 });
-      } else {
-        throw new Error('Windows 子会话代理未连接，请先前往「子会话」页面检测环境并连接子会话');
       }
+      // Needed even when the agent answers: it can be alive inside a disconnected session, where capture
+      // and input fail. ensureConnected() re-attaches it, and returns at once when already attached.
+      await childSessionRef.ensureConnected({ timeoutMs: 22000 });
+    } else if (!pingRes?.connected) {
+      throw new Error('Windows 子会话代理未连接，请先前往「子会话」页面检测环境并连接子会话');
     }
     run.childBridge = childSessionRef.createBridge();
     if (typeof childSessionRef.notifyRunStarted === 'function') {
@@ -1745,12 +1747,13 @@ function createRunner({ storage, configStore, llm, broadcast, sidecarStore = nul
       if (!childSessionRef) {
         throw new Error('引擎未初始化 Windows 子会话管理器，无法在子会话模式下运行');
       }
-      const pingRes = await childSessionRef.ping();
-      if (!pingRes?.connected) {
-        const csCfg = childSessionRef.getConfig?.() || {};
-        if (csCfg.autoConnectOnRun !== false && typeof childSessionRef.ensureConnected === 'function') {
-          await childSessionRef.ensureConnected({ timeoutMs: 32000 });
-        } else {
+      const csCfg = childSessionRef.getConfig?.() || {};
+      if (csCfg.autoConnectOnRun !== false && typeof childSessionRef.ensureConnected === 'function') {
+        // Not gated on ping(): the agent can answer from a disconnected session (see ensureChildBridgeForRun).
+        await childSessionRef.ensureConnected({ timeoutMs: 32000 });
+      } else {
+        const pingRes = await childSessionRef.ping();
+        if (!pingRes?.connected) {
           throw new Error('Windows 子会话代理未连接，请先前往「子会话」页面检测环境并连接子会话');
         }
       }

@@ -1321,12 +1321,15 @@ function createAutoTaskManager({
                 resRec.execution_mode = stepExecMode;
                 if (stepExecMode === 'child_session' && !dryRun && childSessionManager) {
                   const pingRes = await childSessionManager.ping().catch(() => ({ connected: false }));
-                  if (!pingRes?.connected) {
-                    const csCfg = childSessionManager.getConfig?.() || {};
-                    if (csCfg.autoConnectOnRun !== false && typeof childSessionManager.ensureConnected === 'function') {
+                  const csCfg = childSessionManager.getConfig?.() || {};
+                  if (csCfg.autoConnectOnRun !== false && typeof childSessionManager.ensureConnected === 'function') {
+                    if (!pingRes?.connected) {
                       exec.current_step_label = `${resRec.label}（正在自动连接子会话…）`;
                       emitUpdate();
-                      await childSessionManager.ensureConnected({ timeoutMs: 32000 });
+                    }
+                    // Needed even when the agent answers: it can be alive inside a disconnected session.
+                    await childSessionManager.ensureConnected({ timeoutMs: 32000 });
+                    if (!pingRes?.connected) {
                       exec.current_step_label = resRec.label;
                       emitUpdate();
                     }
