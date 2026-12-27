@@ -37,6 +37,7 @@ function checkDimensions(raw) {
   }
   if (!width || !height) throw new Error('无法读取 PNG 或 JPEG 图片尺寸');
   if (width > 8192 || height > 8192 || width * height > 16777216) throw new Error('单张图片不能超过 1677 万像素，单边最多 8192 像素');
+  return { width, height };
 }
 
 function validateRequest(args) {
@@ -163,4 +164,4 @@ async function compareFlowOffline({ storage, runner }, args) {
   };
 }
 
-module.exports = { compareFlowOffline };
+module.exports = { compareFlowOffline, getImageDimensions: checkDimensions };

@@ -106,6 +106,7 @@ const TOOL_GROUPS = {
       'update_flow_settings', 'update_flow', 'duplicate_flow', 'delete_flow',
       'list_project_knowledge', 'delete_project_knowledge',
       'preview_bundle', 'apply_bundle', 'get_bundle_rollback', 'undo_bundle',
+      'review_bundle_export', 'export_bundle',
     ],
   },
   auto_tasks: {
@@ -132,6 +133,7 @@ const TOOL_GROUPS = {
 
 const READ_ONLY_TOOLS = new Set([
   'preview_bundle', 'get_bundle_rollback', 'compare_flow_offline', 'inspect_ui_controls',
+  'review_bundle_export',
   ...CORE_READ_TOOLS,
   'load_tool_group',
   'ask_user',
@@ -273,7 +275,7 @@ function getToolRisk(name, args = {}) {
   const n = String(name || '');
   if (n === 'table_batch' && ['preview','export_results','export_failed'].includes(args.action)) return 'read';
   if (n === 'adapt_ui_graph') return ['preview','history'].includes(args.mode) ? 'read' : 'destructive';
-  if (n === 'apply_bundle' || n === 'undo_bundle') return 'destructive';
+  if (n === 'apply_bundle' || n === 'undo_bundle' || n === 'export_bundle') return 'destructive';
   if (n === 'run_auto_task' && args.plan_only === true) return 'read';
   if (n === 'generate_flow_from_demo' && args.save !== true) return 'read';
   if (n === 'test_ui_route' && args && args.dry_run !== false) return 'read';

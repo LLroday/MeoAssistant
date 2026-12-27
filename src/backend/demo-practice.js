@@ -1,6 +1,7 @@
 'use strict';
 
 const { deflateSync } = require('node:zlib');
+const { pngChunk } = require('./bundle-image-privacy-png');
 const { newFlow, addNode, addEdge } = require('../shared/flow');
 
 const PRACTICE_ID = 'practice_v1';
@@ -31,21 +32,7 @@ function practiceAnalysis() {
 }
 
 // Six synthetic RGB frames generated on demand without desktop capture, user
-// files or cached bitmaps. Support Electron builds predating zlib.crc32.
-function pngChunk(type, data) {
-  const out = Buffer.alloc(data.length + 12);
-  out.writeUInt32BE(data.length);
-  out.write(type, 4);
-  data.copy(out, 8);
-  let crc = 0xffffffff;
-  for (const byte of out.subarray(4, -4)) {
-    crc ^= byte;
-    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
-  }
-  out.writeUInt32BE((crc ^ 0xffffffff) >>> 0, out.length - 4);
-  return out;
-}
-
+// files or cached bitmaps.
 function practicePng(idx) {
   const stride = WIDTH * 3 + 1;
   const raw = Buffer.alloc(stride * HEIGHT);

@@ -4,6 +4,7 @@ import {
   Plus, Trash2, ChevronDown, ChevronRight, CheckSquare, Square, GripVertical,
 } from 'lucide-react';
 import { Select } from './Select.jsx';
+import { evalShowIf } from '../../../shared/options.js';
 import { strategyFields, strategyValues } from '../../../shared/catalog-extension.js';
 import CatalogBar from './CatalogBar.jsx';
 import PlanListField from './PlanListField.jsx';
@@ -26,17 +27,6 @@ export function resolveInitialParamValues(flow) {
     out[prm.key] = saved[prm.key] !== undefined ? saved[prm.key] : prm.default;
   }
   return out;
-}
-
-function evalShowIf(cond, values) {
-  if (!cond) return true;
-  if (Array.isArray(cond)) return cond.every((c) => evalShowIf(c, values));
-  if (typeof cond !== 'object' || !cond.key) return true;
-  const v = values?.[cond.key];
-  if (Object.prototype.hasOwnProperty.call(cond, 'equals')) return v === cond.equals || String(v) === String(cond.equals);
-  if (Object.prototype.hasOwnProperty.call(cond, 'notEquals')) return v !== cond.notEquals && String(v) !== String(cond.notEquals);
-  if (cond.truthy) return Boolean(v);
-  return true;
 }
 
 function normalizeArr(val, fallback) {

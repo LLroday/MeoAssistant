@@ -65,6 +65,7 @@ function AppShell() {
   }, []);
   const [showGuide, setShowGuide] = useState(false);
   const [showRouteStudio, setShowRouteStudio] = useState(false);
+  const [bundleRoute, setBundleRoute] = useState(null);
   const [showUiGraphStudio, setShowUiGraphStudio] = useState(false);
   const [uiGraphLaunch, setUiGraphLaunch] = useState(null); // null | { project?, graphId?, screenId? }
   const [knowledgeFocusReq, setKnowledgeFocusReq] = useState(null); // null | { projectId?, itemId?, createDraft? }
@@ -1049,11 +1050,11 @@ function AppShell() {
             windows={windows}
             projects={lib.projects}
             flows={lib.flows}
-            selectedProjectId={lib.selectedProjectId}
-            selectedFlowId={editor.flow?.id || ''}
-            defaultWindowTitle={editor.flow?.target?.window_title || ''}
+            selectedProjectId={bundleRoute?.projectId || lib.selectedProjectId}
+            selectedFlowId={bundleRoute?.flowId || editor.flow?.id || ''}
+            defaultWindowTitle={bundleRoute ? '' : (editor.flow?.target?.window_title || '')}
             onRefreshWindows={refreshWindows}
-            onClose={() => setShowRouteStudio(false)}
+            onClose={() => { setShowRouteStudio(false); setBundleRoute(null); }}
             toast={toast}
           />
         )}
@@ -1103,6 +1104,8 @@ function AppShell() {
         {bundleImportReport && (
           <BundleImportReportModal
             report={bundleImportReport}
+            routeStudioOpen={showRouteStudio}
+            onOpenRouteStudio={(projectId, flowId) => { setBundleRoute({ projectId, flowId }); setShowRouteStudio(true); }}
             onClose={() => setBundleImportReport(null)}
             onOpenSettings={() => setShowSettings(true)}
             onOpenChildSession={() => { setMode('child_session'); setSideCollapsed(true); }}
