@@ -233,11 +233,33 @@ internal static partial class Program
         return pool[0];
     }
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeoutMs, out IntPtr result);
+    [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr hWnd);
+
+    /// <summary>
+    /// PrintWindow and focus changes wait for the target's UI thread without a time limit, and the RPC loop
+    /// handles one request at a time, so one frozen window would stall every later request.
+    /// IsHungAppWindow alone only turns true after 5 s, hence the bounded WM_NULL probe.
+    /// </summary>
+    private const uint ResponsiveProbeMs = 1500;
+
+    private static bool IsWindowResponsive(IntPtr hwnd)
+    {
+        if (IsHungAppWindow(hwnd)) return false;
+        IntPtr ignored;
+        IntPtr sent = SendMessageTimeoutW(hwnd, 0 /* WM_NULL */, IntPtr.Zero, IntPtr.Zero, 0x0002 /* SMTO_ABORTIFHUNG */, ResponsiveProbeMs, out ignored);
+        if (sent != IntPtr.Zero) return true;
+        // Other failures (e.g. access denied) say nothing about whether the window is frozen.
+        return Marshal.GetLastWin32Error() != 1460 /* ERROR_TIMEOUT */ && !IsHungAppWindow(hwnd);
+    }
+
     private static bool FocusWindow(IntPtr hwnd)
     {
         try
         {
             if (!IsWindow(hwnd)) return false;
+            if (!IsWindowResponsive(hwnd)) return GetForegroundWindow() == hwnd;
             if (IsIconic(hwnd))
             {
                 ShowWindow(hwnd, 9);

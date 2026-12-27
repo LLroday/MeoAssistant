@@ -777,6 +777,9 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     'typeText', 'bgText', 'scroll', 'bgScroll', 'runProgram', 'closeSessionApps',
   ]);
 
+  /** Safe to ask again after a timeout: these only read window state. */
+  const READ_ONLY_RPC = new Set(['findWindow', 'listWindows', 'windowInfo']);
+
   function rpcOnceHttp(method, params = {}, timeoutMs = 10000) {
     return new Promise((resolve, reject) => {
       const payload = Buffer.from(JSON.stringify({ method, params }), 'utf8');
@@ -858,7 +861,10 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
           || /socket hang up|fetch failed|other side closed/i.test(msg)
         );
         // Never double-fire a non-idempotent click/key/runProgram after the agent accepted the socket
-        const canRetry = !isPingOrShutdown && isTransientNet && (!nonIdempotent || isRefused);
+        // The agent uses the same time limit, so either side may be the one that reports the timeout.
+        const isReadTimeout = attempt === 1 && READ_ONLY_RPC.has(method)
+          && (code === 'ETIMEDOUT' || /响应超时/.test(msg));
+        const canRetry = isReadTimeout || (!isPingOrShutdown && isTransientNet && (!nonIdempotent || isRefused));
         if (!canRetry || attempt >= maxAttempts) {
           throw e;
         }
