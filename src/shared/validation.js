@@ -776,6 +776,11 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
   const nodes = Array.isArray(flow.nodes) ? flow.nodes : [];
   const edges = Array.isArray(flow.edges) ? flow.edges : [];
   const optionKeys = new Set();
+  if (opts.forShare) {
+    for (const problem of require('./bundle-privacy').executableIssues(flow, false)) {
+      issues.push(issue('warn', `分享审查 · ${problem.location} 存在${problem.reason}。请改用本机参数或单独审查。导出不会改写脚本。`));
+    }
+  }
   for (const opt of Array.isArray(flow.options) ? flow.options : []) {
     const k = String(opt?.key || '').trim();
     if (!k) {

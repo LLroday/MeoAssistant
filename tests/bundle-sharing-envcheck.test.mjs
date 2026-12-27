@@ -236,12 +236,12 @@ test('Bundle Share (1+2): auto-task tree + knowledge + asset meta + sanitization
   }
 });
 
-test('Bundle Share: sanitizing masks home usernames without truncating long text', async () => {
+test('Bundle Share: sanitizing masks local paths without truncating long text', async () => {
   const srcDir = mkTmp('meo-src-');
   const dstDir = mkTmp('meo-dst-');
   try {
     const homePath = 'C:\\Users\\alice\\Desktop\\note.txt';
-    const masked = 'C:\\Users\\***\\Desktop\\note.txt';
+    const masked = '[本机路径]';
     const filler = '一段较长的说明文字。'.repeat(40);
     const longText = `${filler}\n参考 ${homePath}\n${filler}结尾`;
     const expected = longText.replace(homePath, masked);

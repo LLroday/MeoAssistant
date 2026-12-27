@@ -1,9 +1,7 @@
 'use strict';
 
 const { nowIso } = require('../shared/util');
-
-const PATH_KEY_HINT_RE = /(?:^|_)(?:path|exe|lnk|cmd|command|launcher|client_cmd|shortcut|program|binary|executable)(?:$|_)/i;
-const PATH_LABEL_HINT_RE = /(?:启动命令|启动路径|客户端路径|快捷方式|程序路径|安装路径|可执行文件)/;
+const { resolveBundleInputs, checkBundleInputs } = require('./bundle-input-check');
 
 function isLikelyIdeOrSelfWindow(w) {
   const title = String(w?.title || '').trim();
@@ -12,70 +10,6 @@ function isLikelyIdeOrSelfWindow(w) {
   if (title.includes('妙妙助手') || title.includes('MeoAssistant')) return true;
   if (['code', 'code.exe', 'cursor', 'cursor.exe', 'antigravity', 'antigravity.exe', 'electron', 'electron.exe'].includes(proc)) return true;
   return false;
-}
-
-function collectEmptyLocalPathItems(flows, strippedFromBundle = []) {
-  const items = [];
-  const seen = new Set();
-
-  // First include explicitly stripped keys from bundle sanitization metadata if still empty
-  const flowMap = new Map(flows.map((f) => [f.id, f]));
-  for (const s of (Array.isArray(strippedFromBundle) ? strippedFromBundle : [])) {
-    if (!s || !s.flow_id || !s.key) continue;
-    const fl = flowMap.get(s.flow_id);
-    if (!fl) continue;
-    const curVal = s.scope?.includes('param')
-      ? (fl.param_values?.[s.key] ?? '')
-      : (fl.option_values?.[s.key] ?? '');
-    if (String(curVal || '').trim()) continue; // Recipient already configured their own path!
-    const sig = `${s.flow_id}::${s.key}`;
-    if (seen.has(sig)) continue;
-    seen.add(sig);
-    items.push({
-      flow_id: fl.id,
-      flow_name: fl.name || fl.id,
-      key: s.key,
-      label: s.label || s.key,
-      source: 'sanitized',
-    });
-  }
-
-  // Also scan options/params that look like launcher/client file paths and are currently empty
-  for (const fl of flows) {
-    for (const opt of (Array.isArray(fl.options) ? fl.options : [])) {
-      if (!opt || !opt.key || (opt.type && !['string', 'text', 'file', 'path'].includes(opt.type))) continue;
-      if (!PATH_KEY_HINT_RE.test(opt.key) && !PATH_LABEL_HINT_RE.test(String(opt.label || ''))) continue;
-      const val = fl.option_values?.[opt.key] !== undefined ? fl.option_values[opt.key] : (opt.default ?? '');
-      if (String(val || '').trim()) continue;
-      const sig = `${fl.id}::${opt.key}`;
-      if (seen.has(sig)) continue;
-      seen.add(sig);
-      items.push({
-        flow_id: fl.id,
-        flow_name: fl.name || fl.id,
-        key: opt.key,
-        label: opt.label || opt.key,
-        source: 'schema',
-      });
-    }
-    for (const p of (Array.isArray(fl.params) ? fl.params : [])) {
-      if (!p || !p.key || (p.type && !['string', 'text', 'file', 'path'].includes(p.type))) continue;
-      if (!PATH_KEY_HINT_RE.test(p.key) && !PATH_LABEL_HINT_RE.test(String(p.label || ''))) continue;
-      const val = fl.param_values?.[p.key] !== undefined ? fl.param_values[p.key] : (p.default ?? '');
-      if (String(val || '').trim()) continue;
-      const sig = `${fl.id}::${p.key}`;
-      if (seen.has(sig)) continue;
-      seen.add(sig);
-      items.push({
-        flow_id: fl.id,
-        flow_name: fl.name || fl.id,
-        key: p.key,
-        label: p.label || p.key,
-        source: 'schema',
-      });
-    }
-  }
-  return items;
 }
 
 /**
@@ -96,22 +30,30 @@ async function runBundleEnvCheck({
   importResult = null,
 } = {}) {
   const checks = [];
-  const queueFlows = new Set();
+  const queueFlows = new Map();
   const queueTitles = new Set();
   let queueUsesChild = false;
   if (autoTaskManager?.preview) {
-    function visit(items) {
+    function visit(items, taskId) {
+      const task = autoTaskManager.get?.(taskId);
+      const steps = new Map((task?.steps || []).map(step => [step.id, step]));
       for (const item of items || []) {
-        if (item.flow_id) queueFlows.add(item.flow_id);
+        if (item.execution_mode === 'disabled') continue;
+        if (item.flow_id) {
+          if (!queueFlows.has(item.flow_id)) queueFlows.set(item.flow_id, new Map());
+          // Preview values are display-only and collapse arrays. Use the actual overrides.
+          const key = JSON.stringify([taskId, item.step_id, item.execution_mode]);
+          queueFlows.get(item.flow_id).set(key, { step: steps.get(item.step_id), mode: item.execution_mode });
+        }
         if (item.target) queueTitles.add(item.target);
-        if (item.children) visit(item.children);
+        if (item.children) visit(item.children, item.auto_task_id);
       }
     }
     for (const id of autoTaskIds || []) {
       try {
         const plan = await autoTaskManager.preview(id);
         queueUsesChild ||= Boolean(plan.usesChild);
-        visit(plan.items);
+        visit(plan.items, id);
       } catch (e) {
         checks.push({ id: 'task_' + id, title: '无法检查队列 ' + id, status: 'warn', summary: e.message });
       }
@@ -122,16 +64,25 @@ async function runBundleEnvCheck({
   const flows = [];
   if (storage) {
     const ids = new Set(Array.isArray(flowIds) ? flowIds.filter(Boolean) : []);
-    for (const id of queueFlows) ids.add(id);
+    for (const id of queueFlows.keys()) ids.add(id);
     if (!ids.size && projectId) {
-      const list = await storage.listFlows().catch(() => []);
+      const list = await storage.listFlows().catch(() => {
+        checks.push({ id: 'flow_list_unavailable', title: '流程配置', status: 'warn', summary: '未能读取项目流程列表，请重新体检。' });
+        return [];
+      });
       for (const f of list) {
         if ((f.project || 'global') === projectId) ids.add(f.id);
       }
     }
+    const missing = [];
     for (const fid of ids) {
       const f = await storage.loadFlow(fid).catch(() => null);
       if (f) flows.push(f);
+      else missing.push(fid);
+    }
+    if (missing.length) {
+      checks.push({ id: 'flow_unavailable', title: '流程配置', status: 'warn',
+        summary: '有 ' + missing.length + ' 个任务流未能读取，未检查其启动条件。', detail: missing.join('、') });
     }
   }
   const project = (projectId && projectStore?.get) ? projectStore.get(projectId) : null;
@@ -148,21 +99,16 @@ async function runBundleEnvCheck({
 
   // Determine target window titles & reference resolution from flows/project
   const titleSet = new Set(queueTitles);
-  if (project?.window_title) titleSet.add(String(project.window_title).trim());
+  const inputs = [];
   let refW = 0;
   let refH = 0;
   let anyUsesChildSession = queueUsesChild;
   for (const f of flows) {
-    const wt = String(f?.target?.window_title || '').trim();
-    if (wt && !wt.startsWith('=')) {
-      titleSet.add(wt);
-    } else if (wt.startsWith('=')) {
-      // Dynamic window_title expression (e.g. =opt.branch == "local" ? param.local_window_title : ...)
-      for (const p of (Array.isArray(f.params) ? f.params : [])) {
-        if (!p?.key || !/window_title/i.test(p.key)) continue;
-        const pv = String((f.param_values && f.param_values[p.key] !== undefined ? f.param_values[p.key] : p.default) || '').trim();
-        if (pv && !pv.startsWith('=')) titleSet.add(pv);
-      }
+    const steps = queueFlows.get(f.id);
+    if (steps?.size) {
+      for (const { step, mode } of steps.values()) inputs.push(resolveBundleInputs(f, step, mode));
+    } else {
+      inputs.push(resolveBundleInputs(f));
     }
     if (!refW && Number(f?.target?.reference_width) > 0 && Number(f?.target?.reference_height) > 0) {
       refW = Number(f.target.reference_width);
@@ -176,6 +122,12 @@ async function runBundleEnvCheck({
       if (t?.execution_mode === 'child_session') anyUsesChildSession = true;
     }
   }
+  // A subflow may receive a different branch from its caller. Prefer queue and
+  // entry-point targets over subflow defaults and the project's fallback title.
+  const entries = inputs.filter(i => i.title && (!queueFlows.size || queueFlows.has(i.flow.id)));
+  const mains = entries.filter(i => i.flow.kind !== 'sub' || queueFlows.has(i.flow.id));
+  for (const input of mains.length ? mains : entries) titleSet.add(input.title);
+  if (!titleSet.size && project?.window_title) titleSet.add(String(project.window_title).trim());
   const targetTitles = [...titleSet].filter(Boolean);
 
   // Match live windows against targetTitles
@@ -346,25 +298,7 @@ async function runBundleEnvCheck({
 
   // 4. Local paths cleared during sanitization or missing required paths
   const strippedPaths = importResult?.sanitized_source?.stripped_local_paths || [];
-  const missingLocalPaths = collectEmptyLocalPathItems(flows, strippedPaths);
-  if (missingLocalPaths.length > 0) {
-    checks.push({
-      id: 'local_paths_to_configure',
-      title: '待补填的本机启动路径',
-      status: 'warn',
-      summary: `检测到 ${missingLocalPaths.length} 项本机路径已脱敏留空（若手动打开目标程序可忽略）`,
-      detail: '分享包已自动剥离原作者本机盘符与用户名路径；若希望自动启动拉起客户端，请前往对应任务流配置填入你本机的安装路径。',
-      items: missingLocalPaths.slice(0, 8),
-    });
-  } else {
-    checks.push({
-      id: 'local_paths_to_configure',
-      title: '待补填的本机启动路径',
-      status: 'ok',
-      summary: '未发现需要手动补填的本机文件路径',
-      detail: '所有路径参数已就绪或不需要本机绝对路径。',
-    });
-  }
+  checks.push(...checkBundleInputs(inputs, matchedWindows, strippedPaths));
 
   // 5. Child session check (only relevant when child_session is configured)
   if (anyUsesChildSession) {

@@ -6,6 +6,9 @@ const crypto = require('node:crypto');
 const { nowIso, newId } = require('../shared/util');
 const { normalizeFlow } = require('../shared/flow');
 const { createUiGraphStore } = require('./ui-graphs');
+const { finalizeBundle } = require('./bundle-privacy');
+const { routePath } = require('../shared/bundle-privacy');
+const { isStopError } = require('../engine/primitives');
 
 const BUNDLE_FORMAT = 'meo-flow-bundle';
 const BUNDLE_SCHEMA_VERSION = 1;
@@ -195,16 +198,16 @@ function containsLocalAbsolutePath(val) {
   return LOCAL_ABS_PATH_RE.test(s);
 }
 
-// Mask home-directory usernames and keep everything else. Use this for content that ships in the bundle.
-function redactHomePaths(val) {
-  return String(val || '')
-    .replace(USER_HOME_SEG_RE, '$1***')
-    .replace(POSIX_HOME_SEG_RE, '$1***');
+function redactPathForReport() {
+  return '[请在本机配置]';
 }
 
-// Short, redacted preview for the sanitize report only; never write it back into exported content.
-function redactPathForReport(val) {
-  return redactHomePaths(val).trim().slice(0, 120);
+// Free text is not a report excerpt. Preserve complete knowledge and instructions.
+function cleanNotes(text) {
+  return text
+    .replace(/(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/]|\\{2,4}[\p{L}\d_.-]+\\+|\/(?:Users|home)\/)[^\n\r"'<>，。；\s]+/gu, '[本机路径]')
+    .replace(/\b(?:run|cap|media|demo)_[a-f0-9]{8,}(?:_[a-f0-9]+)*(?:\.(?:jpe?g|png))?\b/gi,'[本地样本]')
+    .replace(/\bhwnd\s*[:=]\s*\d+/gi, '[本机窗口]');
 }
 
 function sanitizeFlowForExport(rawFlow, { stripLocalPaths = true } = {}) {
@@ -233,7 +236,7 @@ function sanitizeFlowForExport(rawFlow, { stripLocalPaths = true } = {}) {
     if (typeof opt.help === 'string' && (USER_HOME_SEG_RE.test(opt.help) || POSIX_HOME_SEG_RE.test(opt.help))) {
       USER_HOME_SEG_RE.lastIndex = 0;
       POSIX_HOME_SEG_RE.lastIndex = 0;
-      opt.help = redactHomePaths(opt.help);
+      opt.help = cleanNotes(opt.help);
     }
   }
   if (flow.option_values && typeof flow.option_values === 'object') {
@@ -286,14 +289,8 @@ function sanitizeFlowForExport(rawFlow, { stripLocalPaths = true } = {}) {
   }
 
   // 3. Redact personal home usernames in flow description & spec text
-  if (typeof flow.description === 'string') flow.description = redactHomePaths(flow.description);
-  if (flow.spec && typeof flow.spec === 'object') {
-    if (Array.isArray(flow.spec.constraints)) {
-      flow.spec.constraints = flow.spec.constraints.map((c) => (
-        typeof c === 'string' && containsLocalAbsolutePath(c) ? redactHomePaths(c) : c
-      ));
-    }
-  }
+  if (typeof flow.description === 'string') flow.description = cleanNotes(flow.description);
+  if (flow.spec) flow.spec = JSON.parse(JSON.stringify(flow.spec, (k,v) => typeof v === 'string' ? cleanNotes(v) : v));
 
   // 4. Warn (without mutating executable JS) if script body still embeds a drive path literal
   const scriptTexts = [String(flow.script || '')];
@@ -324,7 +321,11 @@ function sanitizeAutoTaskForExport(rawTask, { stripLocalPaths = true } = {}) {
   const task = JSON.parse(JSON.stringify(rawTask));
   delete task.state;
   delete task.history;
-  delete task.checkpoint;
+  // Scheduling policy is portable. Progress lives in state.daily_checkpoint.
+  if (task.checkpoint) {
+    const { enabled, reset_hour } = task.checkpoint;
+    task.checkpoint = { enabled, reset_hour };
+  }
   const stripped = [];
   if (stripLocalPaths && Array.isArray(task.steps)) {
     for (const s of task.steps) {
@@ -555,6 +556,7 @@ function collectFlowReferences(flow, assetNameSet, userDataRelSet = null, allFlo
 
 async function exportBundle({
   storage,
+  runner,
   customNodeStore,
   sidecarStore,
   projectStore,
@@ -567,6 +569,9 @@ async function exportBundle({
   autoTaskIds = [],
   includeAutoTasks = true,
   includeKnowledge = true,
+  privacyMode = 'standard',
+  imageReviews,
+  includeRoutes = privacyMode === 'standard',
   sanitize = true,
   stripLocalPaths = true,
   includeDataFiles = [],
@@ -578,6 +583,10 @@ async function exportBundle({
   minEngineVersion = '',
 } = {}) {
   const DATA_DIR = path.resolve(dataDir || storage.DATA_DIR);
+  if (!['review','strict','standard'].includes(privacyMode) || typeof includeRoutes !== 'boolean'
+    || (imageReviews !== undefined && privacyMode !== 'strict')) {
+    throw Object.assign(new Error('无效的分享审查模式或路线设置'), {status:400});
+  }
   const [allAssets, allFlowSummaries] = await Promise.all([
     storage.listAssets(),
     storage.listFlows(),
@@ -802,6 +811,7 @@ async function exportBundle({
   const dataFiles = [];
   const externalFiles = [];
   const excludedRuntimeFiles = [];
+  let excludedRoutes = 0;
   const seenResolved = new Set();
   for (const rel of allDataFiles) {
     let full = path.resolve(DATA_DIR, rel);
@@ -819,6 +829,10 @@ async function exportBundle({
     const dedupeKey = storedRel.toLowerCase();
     if (seenResolved.has(dedupeKey)) continue;
     seenResolved.add(dedupeKey);
+    if (!includeRoutes && routePath(storedRel)) {
+      excludedRoutes++;
+      continue;
+    }
 
     if (sanitize && isRuntimeTransientDataPath(storedRel)) {
       excludedRuntimeFiles.push(storedRel);
@@ -905,12 +919,15 @@ async function exportBundle({
       knowledge = rawKn.map((k) => {
         const copy = JSON.parse(JSON.stringify(k));
         if (sanitize && stripLocalPaths) {
-          if (typeof copy.detail === 'string') copy.detail = redactHomePaths(copy.detail);
-          if (typeof copy.evidence === 'string') copy.evidence = redactHomePaths(copy.evidence);
+          for (const key of ['title','detail','evidence']) {
+            if (typeof copy[key] === 'string') copy[key] = cleanNotes(copy[key]);
+          }
         }
         return copy;
       });
-    } catch { /* ignore */ }
+    } catch (e) {
+      if (isStopError(e) || privacyMode !== 'standard') throw e;
+    }
   }
 
   const usesSidecarBridge = sidecars.some(sc => sc.base_url || sc.on_run_end_url);
@@ -919,7 +936,7 @@ async function exportBundle({
     ? `${autoTasks[0].name} 完整资源包`
     : (projectId && project ? `${project.name} 资源包` : `${flows[0]?.name || flows[0]?.id || '任务流'} 资源包`);
 
-  return {
+  return finalizeBundle({
     format: BUNDLE_FORMAT,
     schema_version: BUNDLE_SCHEMA_VERSION,
     engine_version: ENGINE_VERSION,
@@ -967,7 +984,7 @@ async function exportBundle({
     sidecars,
     ui_graphs: uiGraphs,
     knowledge,
-  };
+  }, {runner,privacyMode,imageReviews,includeRoutes,excludedRoutes});
 }
 
 function remapSubflowIdsInFlow(flow, idMap) {

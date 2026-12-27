@@ -3617,7 +3617,9 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     });
   }
 
-  async function validateUiGraph({ project = 'global', graphId = 'default', runOfflineEval = true, graphOverride, strictReferenceSize = false, deadline = 0 } = {}) {
+  // The optional resolver is a private, function-only dependency for evaluating
+  // staged bytes. Never accept paths from the public validation request.
+  async function validateUiGraph({ project = 'global', graphId = 'default', runOfflineEval = true, graphOverride, strictReferenceSize = false, deadline = 0 } = {}, stagedResolver) {
     if (!uiGraphRef) throw new Error('UI 路由图存储未启用');
     const graph = graphOverride || (uiGraphRef.resolveGraph ? uiGraphRef.resolveGraph(graphId, project) : uiGraphRef.get(project, graphId));
     if (!graph) throw new Error(`未找到界面路由图: ${project}/${graphId}`);
@@ -3639,7 +3641,8 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     };
     return evaluateGraphOffline(graph, {
       runOfflineEval, strictReferenceSize, deadline,
-      resolveRefPath: runOfflineEval ? ((file) => uiGraphRef.getRefFilePath(graph.project, graph.id, file)) : null,
+      resolveRefPath: !runOfflineEval ? null : typeof stagedResolver === 'function' && graphOverride
+        ? stagedResolver : file => uiGraphRef.getRefFilePath(graph.project, graph.id, file),
       winhelper: runOfflineEval ? winhelper : null,
       ocrCaptureFn,
       findTemplateOnCaptureFn,

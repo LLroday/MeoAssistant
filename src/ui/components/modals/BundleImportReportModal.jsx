@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2, AlertTriangle, XCircle, Info, RefreshCw, ShieldAlert,
   Settings, MonitorCog, ExternalLink, X, Sparkles, PackageCheck,
 } from 'lucide-react';
+import PlanListField from '../common/PlanListField.jsx';
 import { api } from '../../api.js';
 
 function StatusIcon({ status }) {
@@ -12,6 +13,68 @@ function StatusIcon({ status }) {
   return <Info size={16} className="bundle-ic-info" />;
 }
 
+function BundleInputEditor({ item, onSaved, onCancel, onOpenRouteStudio, toast }) {
+  const [field, setField] = useState(null);
+  const [value, setValue] = useState('');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const isParam = item.tier === 'params';
+  const valuesKey = isParam ? 'param_values' : 'option_values';
+  const read = flow => {
+    const schema = flow?.[item.tier]?.find(s => s.key === item.key);
+    if (!schema) throw new Error('字段已变更，请重新体检。');
+    return { schema, value: flow[valuesKey]?.[item.key] ?? schema.default ?? '', project: flow.project };
+  };
+
+  useEffect(() => {
+    let active = true;
+    api.flow(item.flow_id).then(({ flow }) => {
+      if (!active) return;
+      const current = read(flow);
+      setField(current);
+      setValue(current.value);
+    }).catch(e => { if (active) setError(e.message); });
+    return () => { active = false; };
+  }, [item]);
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const current = read((await api.flow(item.flow_id)).flow);
+      if (JSON.stringify(current) !== JSON.stringify(field)) throw new Error('字段已变更，请重新体检。');
+      const write = isParam ? api.saveParamValues : api.saveOptionValues;
+      await write(item.flow_id, { [item.key]: value });
+      await onSaved();
+    } catch (e) {
+      toast?.(e.message || '保存失败', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="column gap-6">
+      <strong>{item.flow_name} · {isParam ? '流程参数' : '运行策略'} · {item.label}</strong>
+      {field?.schema.help && <span className="bundle-check-detail">{field.schema.help}</span>}
+      {error ? <span className="text-danger">{error}</span> : !field ? <span>正在读取配置…</span> :
+        item.reason === 'empty_queue' ? (
+          <PlanListField schema={field.schema} value={value} defaultValue={field.schema.default}
+            projectId={field.project} onChange={setValue}
+            onOpenRouteStudio={() => onOpenRouteStudio?.(field.project, item.flow_id)} />
+        ) : (
+          <input className="input" type="text" value={value} autoFocus disabled={saving}
+            aria-label={item.label} onChange={e => setValue(e.target.value)} />
+        )}
+      <div className="row gap-6">
+        <button type="button" className="btn tiny primary" onClick={save}
+          disabled={saving || !field || JSON.stringify(field.value) === JSON.stringify(value)}>
+          {saving ? '正在保存…' : '保存并重新体检'}
+        </button>
+        <button type="button" className="btn tiny" disabled={saving} onClick={onCancel}>取消</button>
+      </div>
+    </div>
+  );
+}
+
 export default function BundleImportReportModal({
   report, // result from POST /api/bundles/import
   onClose,
@@ -19,9 +82,12 @@ export default function BundleImportReportModal({
   onOpenChildSession,
   onOpenFlow,
   onOpenAutoTasks,
+  onOpenRouteStudio,
+  routeStudioOpen,
   toast,
 }) {
   const [envCheck, setEnvCheck] = useState(report?.env_check || null);
+  const [editing, setEditing] = useState(null);
   const [checking, setChecking] = useState(false);
 
   const imp = report?.imported || {};
@@ -77,7 +143,7 @@ export default function BundleImportReportModal({
       : 'ok';
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={onClose} style={routeStudioOpen ? { display: 'none' } : undefined}>
       <div className="modal bundle-modal import-report" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div className="row gap-8">
@@ -94,7 +160,7 @@ export default function BundleImportReportModal({
             </div>
           </div>
           <div className="row gap-6">
-            <button type="button" className="btn small" onClick={handleRecheck} disabled={checking}>
+            <button type="button" className="btn small" onClick={handleRecheck} disabled={checking || editing !== null}>
               <RefreshCw size={13} className={checking ? 'spin' : ''} /> 重新体检
             </button>
             <button type="button" className="icon-btn" onClick={onClose}><X size={16} /></button>
@@ -149,19 +215,29 @@ export default function BundleImportReportModal({
                         {ck.detail && <div className="bundle-check-detail">{ck.detail}</div>}
                         {Array.isArray(ck.items) && ck.items.length > 0 && (
                           <div className="bundle-path-links">
-                            {ck.items.map((it, idx) => (
+                            {ck.items.flatMap(it => it.alternative ? [it, it.alternative] : [it]).map((it, idx) => (
                               <button
                                 key={`${it.flow_id}-${it.key}-${idx}`}
                                 type="button"
                                 className="bundle-path-btn"
-                                onClick={() => { onClose?.(); onOpenFlow?.(it.flow_id); }}
-                                title="点击跳转到该任务流配置本机路径"
+                                disabled={checking || editing !== null}
+                                onClick={() => {
+                                  if (it.override) { onClose?.(); onOpenAutoTasks?.(); }
+                                  else if (it.tier) setEditing(it);
+                                  else { onClose?.(); onOpenFlow?.(it.flow_id); }
+                                }}
+                                title={it.override ? '请修改自动任务中的步骤覆盖值' : '编辑此项配置'}
                               >
                                 <ExternalLink size={11} />
-                                <span>{it.flow_name} · {it.label}</span>
+                                <span>{it.flow_name} · {it.label}{it.override ? '（步骤覆盖）' : ''}</span>
                               </button>
                             ))}
                           </div>
+                        )}
+                        {editing && ck.items?.some(it => it === editing || it.alternative === editing) && (
+                          <BundleInputEditor item={editing} onOpenRouteStudio={onOpenRouteStudio}
+                            onCancel={() => setEditing(null)} onSaved={async () => { setEditing(null); await handleRecheck(); }}
+                            toast={toast} />
                         )}
                       </div>
                     </div>

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X, PackageOpen, Undo2 } from 'lucide-react';
 import { request } from '../../api.js';
+import { MAX_BUNDLE_FILE_BYTES } from '../../../shared/bundle-privacy.js';
 
 const send = (route, body) => request('/api/bundles/' + route, {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -26,7 +27,7 @@ export default function BundleChangeModal({ onClose, onChanged, dirty, currentFl
     if (!file || busy) return;
     setBusy(true); setUndo(false); setPlan(null); setError('');
     try {
-      if (file.size > 139 * 1024 * 1024) throw new Error('文件过大，请分批导出');
+      if (file.size > MAX_BUNDLE_FILE_BYTES) throw new Error('文件过大，请分批导出');
       setPlan(await send('preview', { bundle: JSON.parse(await file.text()) }));
     } catch (e) { setError(e.message); }
     finally { setBusy(false); }

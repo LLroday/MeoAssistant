@@ -9,6 +9,17 @@ const VALID_OPTION_TYPES = new Set([
   'priority_list', 'strategy_list', 'plan_list',
 ]);
 
+function evalShowIf(cond, values) {
+  if (!cond) return true;
+  if (Array.isArray(cond)) return cond.every((c) => evalShowIf(c, values));
+  if (typeof cond !== 'object' || !cond.key) return true;
+  const v = values?.[cond.key];
+  if (Object.prototype.hasOwnProperty.call(cond, 'equals')) return v === cond.equals || String(v) === String(cond.equals);
+  if (Object.prototype.hasOwnProperty.call(cond, 'notEquals')) return v !== cond.notEquals && String(v) !== String(cond.notEquals);
+  if (cond.truthy) return Boolean(v);
+  return true;
+}
+
 function normalizePriorityList(raw, fallback) {
   let list = raw;
   if (typeof list === 'string') {
@@ -70,13 +81,17 @@ function normalizeStrategyList(raw, fallback) {
     .filter(Boolean);
 }
 
-function normalizePlanList(raw, schema = null) {
+function planRows(raw, schema = null) {
   let list = raw;
   if (typeof list === 'string') {
     try { list = JSON.parse(list); } catch { list = null; }
   }
   const fallback = schema && Array.isArray(schema.default) ? schema.default : [];
-  if (!Array.isArray(list)) list = fallback;
+  return Array.isArray(list) ? list : fallback;
+}
+
+function normalizePlanList(raw, schema = null) {
+  const list = planRows(raw, schema);
   const cols = Array.isArray(schema?.columns) ? schema.columns : [];
   return list
     .map((item, idx) => {
@@ -222,8 +237,10 @@ const { rewriteConfigRef, reclassifyFlowConfig } = require('./config-tier');
 
 module.exports = {
   VALID_OPTION_TYPES,
+  evalShowIf,
   normalizePriorityList,
   normalizeStrategyList,
+  planRows,
   normalizePlanList,
   coerceOptionValue,
   effectiveOptions,

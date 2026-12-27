@@ -336,6 +336,10 @@ function createToolkit({
         return await require('../ui-graph-adaptation').adaptUiGraph({ uiGraphStore, runner, storage, broadcast }, input);
       }
       if (name === 'inspect_ui_controls') return await require('../ui-automation').inspectUiControls(a);
+      if (name === 'review_bundle_export' || name === 'export_bundle') {
+        return await require('../bundle-export-tool').exportTool(
+          {storage,runner,autoTaskManager,projectStore,customNodeStore,sidecarStore,uiGraphStore},name,a);
+      }
       if (['preview_bundle', 'apply_bundle', 'get_bundle_rollback', 'undo_bundle'].includes(name)) {
         const services = { storage, runner, autoTaskManager, projectStore, customNodeStore, sidecarStore, childSession, broadcast, configStore };
         const change = require('../bundle-changes');
@@ -1111,7 +1115,7 @@ function createToolkit({
         const flow = await storage.loadFlow(a.flow_id);
         if (!flow) return { ok: false, error: `任务流不存在: ${a.flow_id}` };
         requireRevision(flow, a.expected_revision);
-        const report = await storage.validateFlow(flow);
+        const report = await storage.validateFlow(flow, {forShare:a.for_share === true});
         return { ok: true, revision: revisionOf(flow), valid: report.ok, errors: report.errors, warnings: report.warnings, issues: report.issues };
       }
 
@@ -2343,7 +2347,7 @@ function createToolkit({
 
   async function runTool(name, args = {}) {
     const a = args || {};
-    if (!['sync_catalog', 'apply_bundle', 'undo_bundle'].includes(name) && MUTATING.has(name) && a.flow_id) {
+    if (!['sync_catalog', 'apply_bundle', 'undo_bundle','export_bundle'].includes(name) && MUTATING.has(name) && a.flow_id) {
       return withFlowLock(a.flow_id, () => runToolUnlocked(name, a));
     }
     return runToolUnlocked(name, a);

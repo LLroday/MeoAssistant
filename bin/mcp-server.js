@@ -93,10 +93,13 @@ function errorReply(id, code, message) {
 async function postToolOnce(conn, name, args) {
   const headers = { 'Content-Type': 'application/json' };
   if (conn.token) headers['X-Meo-Token'] = conn.token;
-  return fetch(`${conn.api}/api/tools/execute`, {
+  // Share the desktop's bounded 140 MiB preview endpoint. All other tools
+  // retain the smaller general-purpose request limit.
+  const preview = name === 'preview_bundle';
+  return fetch(conn.api + (preview ? '/api/bundles/preview' : '/api/tools/execute'), {
     method: 'POST',
     headers,
-    body: JSON.stringify({ name, args: args || {} }),
+    body: JSON.stringify(preview ? {bundle: args?.bundle} : { name, args: args || {} }),
     signal: AbortSignal.timeout(180000),
   });
 }
@@ -366,6 +369,7 @@ function buildPromptMessages(name, args = {}) {
 const MCP_INSTRUCTIONS = [
   '妙妙助手（Meo Assistant）通用 Windows 桌面自动化引擎与本机 Agent 协作工作台。',
   '先查 get_handoff_context、get_engine_guide、search_sdk、list_recipes、get_recipe 和 list_node_types。task_lifecycle 含示教、验收、补跑、实时策略和调度。generate_flow_from_demo 先预览，run_auto_task 用 plan_only:true，核实 get_run_report.acceptance 后再结案。回归使用 compare_flow_offline，图谱适配用 adapt_ui_graph 的 preview，升级先 preview_bundle，控件用 inspect_ui_controls，表格用 table_batch。',
+  '分享先用 review_bundle_export 逐图检查，默认不带路线。核实图片和遮挡范围再用 export_bundle 保存到本机。导入大包可用 preview_bundle。',
   '【标准创建闭环】优先用 build_flow 一次性创建蓝图、create_script_flow 创建 MeoScript 脚本、apply_ops 原子修改；每次修改后务必调用 validate_flow，它会检查未知 meo.* API 拼写、错误节点属性、缺失参考分辨率与循环护栏，并返回精确纠错建议。',
   '【现代运行模式】默认本机前台穿透（input_mode="foreground" + occlusion_policy="penetrate_msg"）；真后台无感挂机使用 Windows 子会话（supports_child_session=true、execution_mode="child_session"），脚本内支持 meo.withSession("local"|"child_session", fn) 单流程双窗口跨会话协同。',
   '【跨分辨率必做】使用像素坐标时，务必在 build_flow / create_script_flow / update_flow 中填写 reference_width 与 reference_height（如 1920, 1080），引擎会自动激活双向虚拟坐标空间兼容子会话低分辨率窗口。',

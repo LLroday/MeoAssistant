@@ -42,6 +42,12 @@ const flowSpec = {
   },
 };
 
+const bundleScope = {
+  project_id: {type:'string'}, flow_id: {type:'string'}, auto_task_id: {type:'string'},
+  include_routes: {type:'boolean',description:'默认 false，排除路线及队列。静态地图仍会保留。'},
+  include_knowledge: {type:'boolean',description:'默认 true，遇到本机知识图片附件需先处理。'},
+};
+
 function schema(name, description, properties, required = []) {
   return {
     type: 'function',
@@ -312,6 +318,7 @@ const TOOL_SCHEMAS = [
     name: { type: 'string', description: '变量名' },
   }, ['flow_id', 'name']),
   schema('validate_flow', '对任务流进行静态校验，检查孤立节点、未接出口、缺失参数、表达式语法等。', {
+    for_share: {type:'boolean',description:'额外提示代码中的隐私和路线文件引用。完整检查请用 review_bundle_export。'},
     expected_revision: expectedRevision,
     flow_id: { type: 'string', description: '任务流 ID' },
   }, ['flow_id']),
@@ -649,6 +656,17 @@ const TOOL_SCHEMAS = [
     hwnd: { type: 'integer', minimum: 1 }, process_id: { type: 'integer', minimum: 1 },
     max_results: { type: 'integer', minimum: 1, maximum: 100 },
   }, ['hwnd']),
+  schema('review_bundle_export', '导出审查，恰选一个范围，返回去重图片和风险位置。指定 image_sha256 可查看单个原图，可能含个人信息，请先核实权限。', {
+    ...bundleScope, image_sha256: {type:'string'},
+  }),
+  schema('export_bundle', '逐图确认后严格导出到本机独立文件。使用与 review_bundle_export 相同的范围，不修改原库。参考图可填矩形，遮挡后自动比较识别，失败不出包。', {
+    ...bundleScope, confirm: {type:'boolean'}, image_reviews: {type:'array',items:{
+      type:'object', required:['sha256','approved','rects'], additionalProperties:false,
+      properties:{sha256:{type:'string'},approved:{type:'boolean'},rects:{type:'array',maxItems:128,
+        description:'[左,上,右,下] 归一化数组的列表。无须遮挡时为 []。',
+        items:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}}}},
+    }},
+  }, ['confirm','image_reviews']),
   schema('preview_bundle', '隔离预览完整包或轻量自动任务包，返回差异、依赖和有效期五分钟的 preview_id。不会启用新触发器。', { bundle: { type: 'object' } }, ['bundle']),
   schema('apply_bundle', '仅经用户确认后应用预览，覆盖上次回滚点。文件有变动时拒绝。', {
     preview_id: { type: 'string' }, confirm: { type: 'boolean' },
@@ -1017,6 +1035,7 @@ const TOOL_SCHEMAS = [
 ];
 
 const MUTATING = new Set([
+  'export_bundle',
   'table_batch',
   'adapt_ui_graph',
   'apply_bundle', 'undo_bundle',

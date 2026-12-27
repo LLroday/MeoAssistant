@@ -123,7 +123,11 @@ export const api = {
   sidecarLogs: (id, limit = 100) => request(`/api/sidecars/${encodeURIComponent(id)}/logs?limit=${encodeURIComponent(limit)}`),
 
   // Portable Flow Bundles
-  exportBundle: (payload) => request('/api/bundles/export', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  exportBundle: (payload) => request('/api/bundles/export', {
+    method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}),
+    // A masked reference set needs a before/after offline recognition pass.
+    signal: AbortSignal.timeout(240_000),
+  }),
   importBundle: (payload) => request('/api/bundles/import', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
   envCheckBundle: (payload) => request('/api/bundles/env-check', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
 

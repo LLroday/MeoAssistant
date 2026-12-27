@@ -3,11 +3,12 @@
 const { sendJson } = require('../http/util');
 const { exportBundle, importBundle } = require('../bundles');
 const { runBundleEnvCheck } = require('../bundle-env-check');
+const { MAX_BUNDLE_BODY_BYTES } = require('../../shared/bundle-privacy');
 
 function registerBundleRoutes(router) {
   const change = require('../bundle-changes');
   router.add('POST', '/api/bundles/preview', async ctx => {
-    const body = await ctx.body(140 * 1024 * 1024);
+    const body = await ctx.body(MAX_BUNDLE_BODY_BYTES);
     sendJson(ctx.res, 200, await change.previewBundle(ctx.services, body.bundle));
   });
   router.add('GET', '/api/bundles/last', async ctx => {
@@ -28,8 +29,11 @@ function registerBundleRoutes(router) {
       ? body.auto_task_ids
       : (body?.auto_task_id ? [body.auto_task_id] : []);
     const bundle = await exportBundle(
-      { storage, customNodeStore, sidecarStore, projectStore, uiGraphStore, autoTaskManager, dataDir },
+      { storage, customNodeStore, sidecarStore, projectStore, uiGraphStore, autoTaskManager, dataDir, runner: ctx.services.runner },
       {
+        privacyMode: body.privacy_mode,
+        imageReviews: body.image_reviews,
+        includeRoutes: body.include_routes,
         flowIds: Array.isArray(body?.flow_ids) ? body.flow_ids : (body?.flow_id ? [body.flow_id] : []),
         projectId: body?.project_id || '',
         autoTaskIds,
@@ -50,7 +54,7 @@ function registerBundleRoutes(router) {
   });
 
   router.add('POST', '/api/bundles/import', async (ctx) => {
-    const body = await ctx.body(140 * 1024 * 1024);
+    const body = await ctx.body(MAX_BUNDLE_BODY_BYTES);
     const {
       storage, customNodeStore, sidecarStore, projectStore, uiGraphStore,
       autoTaskManager, runner, childSession, dataDir, broadcast,

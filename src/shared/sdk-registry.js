@@ -43,6 +43,7 @@ const ENGINE_GUIDE_SECTIONS = [
       'adapt_ui_graph({project,graph_id,mode:"preview",targets:[{screen_id,ref_id}],dx,dy}) 检查同尺寸新图与已知偏移。确认影响范围和正负样本后按原参数附 preview_token 改为 apply。history 列还原点，restore 使用 restore_id。',
       'list_auto_tasks({include_schedule:true}) 只读查看未来 24 小时冲突。按需设置 conflict_policy 为 fail、skip 或 wait，wait_limit_sec 限制等待。时长估算不构成预约保证。',
       'preview_bundle({bundle}) 隔离列出变更。用户确认后 apply_bundle({preview_id,confirm:true})。get_bundle_rollback 查看最近导入，undo_bundle({rollback_id,confirm:true}) 仅在用户确认且后续无新修改时使用。',
+      '导出前 validate_flow({flow_id,for_share:true}) 检查脚本。review_bundle_export 选择 project_id、flow_id 或 auto_task_id，默认不含路线，用 image_sha256 查看单张图。人工复核每个摘要后，export_bundle 提交相同范围和 image_reviews:[{sha256,approved:true,rects:[]}]、confirm:true。rects 为归一化的左上右下矩形数组，仅独立参考图可遮挡。遮挡后逐图离线对照，新增漏判或串判即拒绝。导入体检按已选分支和实际窗口提示启动路径，路线队列与自定义文件可择一配置。',
       '本机原生控件先用 inspect_ui_controls({hwnd}) 读取，再用 vision.ui_control 按 automationId 或 name 及可选 controlType 精确匹配。验证 found、matchCount 后再连接 x/y。子会话和 CDP 不支持。',
       'table_batch({action:"preview",flow_id,format:"csv",content,key_column,mapping}) 先检查唯一行标识和参数名到列名的映射。按相同输入附 preview_id 改用 create 创建手动队列。用 task_id 调 export_results 或 export_failed。未知和待验收项先核实。不要分享含敏感行的表格队列。',
       '外部客户端先在设置页自检本机 MCP。get_handoff_context({flow_id}) 查看实例标识、目标、限制、对应修订的通过记录和待核实项。使用 get_run_report 核对原始证据，流程修订相同仍需核实现场与参数。',

@@ -308,11 +308,11 @@ function createStorage(dataDir, { projectStore = null } = {}) {
     return saveFlow(copy);
   }
 
-  async function validateFlow(flow) {
+  async function validateFlow(flow, { forShare = false } = {}) {
     const { validate: liveValidate } = require('../shared/validation');
     const assetNames = new Set((await listAssets()).map((a) => a.name));
     const flowIds = new Set((await listFlows()).map((f) => f.id));
-    return liveValidate(flow, assetNames, flowIds);
+    return liveValidate(flow, { assetExists: n => assetNames.has(n), flowExists: id => flowIds.has(id), forShare });
   }
 
   const ASSET_META_PATH = path.join(ASSETS_DIR, '.meta.json');
