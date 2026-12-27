@@ -372,7 +372,7 @@ const MCP_INSTRUCTIONS = [
   '【三层数据模型】options(=opt.key)仅放启动前高频策略(0-5项)；params(=param.key)放窗口名/OCR关键词/区域坐标/阈值超时等校准常量；variables(=vars.name)放运行期状态变量。',
   '【实机盯屏自愈闭环】当用户要求“实机调试/盯屏审查/一直修到跑通”时，禁止只做静态阅读，更禁止只看纯文本日志盲跑！应先隔离验收底层 2D 导航/进本底座再叠上层业务；调用 start_live_debug → run_flow → watch_run(include_screenshot=true) 亲眼看图，15~20 秒未进入预期画面立刻止损修复，严禁盲等超时或用无脑 else{按ESC} 兜底！',
   '【模糊需求自主探索建流】面对“帮我弄一个 XX 一条龙自动任务”等无前置流程的模糊需求时，严禁盲猜坐标！请先调 get_engine_guide({ topic: "fuzzy_discovery" })，再按「环境侦察 → 3~5 题澄清拆模块 → explore_action 实机探索 + inspect_screen_region 实测采样 + evaluate_scan_on_capture 离线批量校验阈值/网格矩阵 + save_asset_from_capture 无损切图 → 逐模块建流(含 flow.spec)并 start_live_debug 盯屏验收 → create_auto_task 编排一条龙」闭环交付。',
-  '离线评测使用 test_vision_offline，网格需 grid.assertions（tag 加 matched_count 或 min_matches/max_matches）。invalid_samples、缺少参考图或检测模型降级都不能作为放行依据，先检查 get_ai_status 和 get_ocr_status。roi_diff 需要连续帧，同名槽在当前运行内有效。',
+  '离线评测使用 test_vision_offline，仅提交启用且 id 唯一的静态视觉条件，核对 checks_requested、checks_evaluated 和 evaluated_ids。网格需 grid.assertions（tag 加 matched_count 或 min_matches/max_matches）。invalid_samples、缺少参考图或检测模型降级都不能作为放行依据，先检查 get_ai_status 和 get_ocr_status。eval_flow_snippet 用 flow_id 和 capture_name 回放，meo.findImage 使用 list_assets 的原始文件名。roi_diff 需要连续帧，同名槽在当前运行内有效。',
   '【目录同步】sync_catalog 只支持明确项目。先展示差异，确认后携带 preview_id 和 confirm=true。',
   '【并发编辑】用 get_flow 读取 revision，作为 expected_revision 传给 apply_ops、update_flow、validate_flow 或 run_flow。版本冲突须重新读取并核对变更。',
   '【来源守卫】fast_screen 默认核验本机或来源子会话前景。CDP 请用 list_cdp_targets 绑定目标，按页面及主帧标识校验，导航后重新采样。不得以缺信号代替通过。',
@@ -394,7 +394,7 @@ async function handleMessage(msg) {
         resources: { subscribe: false, listChanged: false },
         prompts: { listChanged: false },
       },
-      serverInfo: { name: 'meo-assistant', version: pkg.version || '1.0.0' },
+      serverInfo: { name: 'meo-assistant', version: pkg.version || '1.1.0' },
       instructions: MCP_INSTRUCTIONS,
     });
   }

@@ -15,7 +15,11 @@ async function evaluateFrame(ctx, capInfo, opts = {}) {
   const gridCellCheckIds = new Set();
 
   if (gridCfg) {
-    const preds = (gridCfg.predicates && typeof gridCfg.predicates === 'object')
+    if (gridCfg.cells !== undefined && !Array.isArray(gridCfg.cells)) throw new Error('grid.cells 应为格子坐标数组');
+    for (const key of ['rows', 'cols']) {
+      if (gridCfg[key] !== undefined && (!Number.isSafeInteger(gridCfg[key]) || gridCfg[key] < 1)) throw new Error('grid.' + key + ' 应为正整数');
+    }
+    const preds = (gridCfg.predicates && typeof gridCfg.predicates === 'object' && !Array.isArray(gridCfg.predicates))
       ? Object.entries(gridCfg.predicates)
       : [];
     if (preds.length === 0) {
@@ -38,23 +42,28 @@ async function evaluateFrame(ctx, capInfo, opts = {}) {
       })();
 
     if (!cellList.length || cellList.length * preds.length > 10000) throw new Error('grid 格子为空或检查数量超过 10000');
-    for (const [r, c] of cellList) {
+    for (const cell of cellList) {
+      if (!Array.isArray(cell) || cell.length !== 2) throw new Error('grid.cells 每项应为 [行,列]');
+      const [r, c] = cell;
       if (![r, c].every(Number.isInteger) || r < 0 || c < 0 || r >= board.rows || c >= board.cols) throw new Error('grid.cells 包含越界索引');
       for (const [tag, spec] of preds) {
-        if (!tag || ['__proto__', 'constructor', 'prototype'].includes(tag) || !spec || typeof spec !== 'object' || spec.id || spec.enabled === false) {
+        if (!tag.trim() || ['__proto__', 'constructor', 'prototype'].includes(tag) || !spec || typeof spec !== 'object' ||
+            Array.isArray(spec) || ['id', 'when', 'region'].some(key => Object.hasOwn(spec, key)) || spec.enabled === false) {
           throw new Error('grid.predicates 非法项 ' + tag);
         }
+        const kind = spec.kind ?? spec.type ?? 'hsv_ratio';
+        if (!['color_ratio', 'hsv_ratio'].includes(String(kind).toLowerCase())) throw new Error('grid.predicates ' + tag + ' 不支持 kind ' + kind);
         const id = `__grid_${tag}_${r}_${c}`;
         const reg = board.cellSubRegion(r, c, spec, defaultSz);
         const cleanSpec = {};
         for (const [k, v] of Object.entries(spec || {})) {
-          if (!GEOM_KEYS.has(k)) cleanSpec[k] = v;
+          if (!GEOM_KEYS.has(k) && k !== 'threshold') cleanSpec[k] = v;
         }
         allChecks.push({
           id,
-          kind: spec?.kind || 'hsv_ratio',
+          kind,
           region: reg,
-          minRatio: Number(spec?.minRatio ?? spec?.threshold ?? 0.12),
+          minRatio: spec.minRatio ?? spec.threshold ?? 0.12,
           ...cleanSpec,
         });
         gridCellCheckIds.add(id);
@@ -63,10 +72,13 @@ async function evaluateFrame(ctx, capInfo, opts = {}) {
     gridMeta = { rows: board.rows, cols: board.cols, preds, cellList };
   }
 
-  const { nativeChecks, specList } = await buildScanChecks(ctx, allChecks, { still: true, requireId: true });
+  const { nativeChecks, specList } = await buildScanChecks(ctx, allChecks, {
+    still: true, requireId: true, frameSize: { width: refW, height: refH },
+  });
   if (!nativeChecks.length) throw new Error('没有可执行的静态视觉规则');
+  if (nativeChecks.length !== allChecks.length) throw new Error('部分静态视觉规则未执行');
   const t0 = Date.now();
-  const { results } = await scanFrame(ctx, nativeChecks, { ephemeral: true });
+  const { results } = await scanFrame(ctx, nativeChecks, { ephemeral: true, requirePixelCount: true });
   const scope = ctx.evalScope({ scan: results });
   const scaledResults = Object.fromEntries(specList.map(spec => [
     spec.id, { ...results[spec.id], matched: evalWhen(spec, results, scope) },
@@ -126,7 +138,7 @@ async function evaluateFrame(ctx, capInfo, opts = {}) {
     image_size: { width: capInfo.width, height: capInfo.height },
     reference_size: { width: refW, height: refH },
     scaled: Boolean(sc?.active),
-    checks_requested: specList.length,
+    checks_requested: allChecks.length,
     checks_evaluated: Object.keys(scaledResults).length,
     evaluated_ids: Object.keys(scaledResults),
     eval_ms: evalMs,

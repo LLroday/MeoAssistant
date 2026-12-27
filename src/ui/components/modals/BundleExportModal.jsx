@@ -148,6 +148,7 @@ export default function BundleExportModal({
                 <div className="bundle-opt-title">自动脱敏净化：剔除运行断点、校准缓存与历史报告（强烈推荐）</div>
                 <div className="bundle-opt-desc">
                   跳过 <code>pipeline/*</code>、<code>*checkpoint*</code>、<code>nav_calibration/*</code> 与 <code>*_report_latest*</code>，避免别人导入后继承你「今天已刷完」的断点状态。
+                  同时移除本地服务的环境变量、探活请求头及带认证信息、查询参数或片段的地址。分享前请检查启动命令和脚本中是否写入密钥。
                 </div>
               </div>
               <input
@@ -211,7 +212,8 @@ export default function BundleExportModal({
                 <div><span>知识条目</span><b>{result.summary.knowledge || 0}</b></div>
               </div>
 
-              {(result.sanitized?.excluded_runtime_files?.length > 0 || result.sanitized?.stripped_local_paths?.length > 0) && (
+              {(result.sanitized?.excluded_runtime_files?.length > 0 || result.sanitized?.stripped_local_paths?.length > 0 ||
+                result.sanitized?.stripped_sidecar_fields?.length > 0) && (
                 <div className="bundle-sanitize-box">
                   <div className="bundle-sanitize-title">
                     <ShieldCheck size={14} /> 已自动脱敏净化
@@ -220,6 +222,14 @@ export default function BundleExportModal({
                     <div className="bundle-sanitize-row">
                       已剔除 {result.sanitized.excluded_runtime_files.length} 个运行期缓存/断点文件：
                       <code>{result.sanitized.excluded_runtime_files.join('、')}</code>
+                    </div>
+                  )}
+                  {result.sanitized.stripped_sidecar_fields?.length > 0 && (
+                    <div className="bundle-sanitize-row">
+                      以下本地服务字段需在接收端重新配置
+                      {result.sanitized.stripped_sidecar_fields.map(({ id, fields }) => (
+                        <span key={id} className="bundle-chip">{id} · {fields.join('、')}</span>
+                      ))}
                     </div>
                   )}
                   {result.sanitized.stripped_local_paths?.length > 0 && (

@@ -31,6 +31,18 @@
 
 详见 [任务生命周期、接口和验证边界](dev/TASK_LIFECYCLE.md)。
 
+### 分享包含本地服务的任务包
+
+分享前检查「自动脱敏净化」。默认会移除本地服务的环境变量、探活请求头，以及含认证信息、查询参数或片段的服务地址。接收方需按导出结果列出的服务 ID 和字段在本机重新配置。启动命令、脚本正文和地址路径仍可能包含私有信息，请在分享前复核。
+
+使用 `meo.sidecar.onRunEnd`、`meo.window.toScreen`、单对象形式的 `meo.http` 或蓝图中的新版服务地址输出时，导出器会提示最低版本 1.1.0。运行时覆盖服务配置后，清理回调使用本次配置。停止前后对同一服务、方法和地址重复登记，只会发出一次请求。
+
+### 用同一批截图验证识别规则
+
+1. 用 `evaluate_scan_on_capture` 检查单帧。每条规则提供唯一 `id`，使用 `{id, kind, ...}` 或 `{id, when: {kind, ...}}`。只提交启用的静态视觉条件。像素点使用参考坐标，容差为 0 到 255。核对 `checks_requested`、`checks_evaluated` 和 `evaluated_ids`，网格会按格子和谓词展开。
+2. 用 `test_vision_offline` 混合正例和负例。负例设 `expected_match: false`。所有条件都完成后才比较预期。缺少模板、漏采像素或规则错误会得到 `status: "invalid"`、`matched: null` 和 `passed: false`。无效样本计入通过率分母，误报和漏报只统计有效样本。单独使用网格时需要 `grid.assertions`。
+3. 用 `eval_flow_snippet` 回放脚本。`flow_id` 提供流程配置和参考尺寸，`capture_name` 选择截图。`meo.findImage` 及 `kind: "template"` 的 `asset` 使用 `list_assets` 返回的素材原名。路径、别名或缺失素材会报错。正常找图未命中返回 `found: false`。
+
 ## 1. 推荐标准工作流（面向 Agent 与用户）
 
 1. **按需自查引擎能力（严禁凭空编造 API）**：
@@ -172,7 +184,8 @@ AI 节点使用你配置的 AI 模型额度，不要在高频循环里每轮都�
 | `window.check` | `found` / `not_found`；输出 `hwnd`、`title`、`width`、`height`、`clientWidth`、`clientHeight` | `title`、`minWidth`、`minHeight`、`focus`、`setAsTarget`、`clientWidth`、`clientHeight` |
 | `window.resize` | `then` / `failed`；输出 `clientWidth`、`clientHeight`、`resized` | `title`、`clientWidth`、`clientHeight`、`timeout` |
 | `window.info` | 数据输出 `hwnd`、`title`、`x`、`y`、`width`、`height`、`clientX`、`clientY`、`clientWidth`、`clientHeight` | 无 |
-| `system.http` | `then` / `failed`；输出 `status`、`body`、`json`、`error` | `method`、`url`、`headers`、`body`、`timeout` |
+| `system.http` | `then` / `failed`；输出 `status`、`body`、`json`、`error` | `method`、`url`、`headers`、`body`（支持 `{变量名}`）、`timeout`、`silent` |
+| `system.sidecar` | `then` / `failed`；输出 `ok`、`status`、`url`、`pid`、`health`、`error` | `sidecarId`、`action`（`ensure`/`health`/`start`/`stop`） |
 | `system.run_program` | `then` / `failed`；输出 `exitCode`、`stdout`、`stderr` | `command`、`cwd`、`wait`、`timeout` |
 | `system.notify` | `then` | `message`、`level`、`beep` |
 | `system.clipboard_set` | `then` | 输入 `text`；属性 `text` |

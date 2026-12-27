@@ -2,7 +2,7 @@
 
 const { ExecContext, Executor, RunRuntime } = require('../engine/executor');
 const { createPerceptionHost } = require('./perception-host');
-const { inspectChecks, assertCheckResults } = require('../shared/scan-contract');
+const { STATIC_SCAN_KINDS } = require('../shared/scan-contract');
 const { updateCoordinates } = require('../shared/target-coordinates');
 const wh = require('../engine/winhelper');
 
@@ -34,11 +34,11 @@ function createOfflineContext({ storage, configStore, flow, frame, opts, logs = 
       });
     },
     async scan({ checks, region = '' }) {
-      const problems = inspectChecks(checks, { still: true });
-      if (problems.length) throw new Error(problems.join('，'));
-      const res = await wh.call('scan', { captureId: capture().captureId, checks, region, ephemeral: true }, 20000);
-      assertCheckResults(checks, res?.results);
-      return res;
+      // buildScanChecks has already resolved names to native image bytes. Do not
+      // re-interpret the payload as user input. scanFrame validates the reply.
+      const unsupported = checks.find(c => !STATIC_SCAN_KINDS.includes(c.kind));
+      if (unsupported) throw new Error(unsupported.id + ' 静态单帧不支持 ' + unsupported.kind);
+      return wh.call('scan', { captureId: capture().captureId, checks, region, ephemeral: true }, 20000);
     },
   };
   const runtime = new RunRuntime({ runId: 'offline', flow: model, host, dryRun: true, settings: {}, inputMode: 'foreground' });

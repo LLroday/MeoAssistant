@@ -110,7 +110,9 @@ function createVisionLab({ storage, configStore, acquireExploreCapture, parseExp
           if (scan) {
             row.scan = scan.results || scan.grid_summary;
             row.grid_summary = scan.grid_summary;
+            row.checks_requested = scan.checks_requested;
             row.checks_evaluated = scan.checks_evaluated;
+            row.evaluated_ids = scan.evaluated_ids;
           }
           row.image_size = { width: frame.width, height: frame.height };
           const tests = Object.values(scan?.results || {}).map(item => item.matched);

@@ -55,6 +55,11 @@ function safeName(name, defaultExt = '.png') {
   return base.slice(0, 120);
 }
 
+// Asset lookups must not silently turn a path or typo into a different stored name.
+function isAssetName(name) {
+  return typeof name === 'string' && name.length > 0 && safeName(name, '') === name;
+}
+
 /** 解析 "x,y,w,h" / {x,y,w,h} / [x,y,w,h]，裁剪到图像范围。 */
 function parseRegion(value, width, height) {
   let x = 0, y = 0, w = width, h = height;
@@ -173,6 +178,6 @@ function extractJson(raw) {
 }
 
 module.exports = {
-  num, integer, boolean, text, clamp, nowIso, newId, safeName, parseRegion,
+  num, integer, boolean, text, clamp, nowIso, newId, safeName, isAssetName, parseRegion,
   renderTemplate, sleep, safeValue, trimValue, stripFences, extractJson,
 };

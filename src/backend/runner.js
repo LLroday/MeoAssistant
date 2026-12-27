@@ -1405,6 +1405,12 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         ensure: (idOrSpec, overrides = null) => (sidecarRef ? sidecarRef.ensure(idOrSpec, overrides) : Promise.resolve({ ok: false, error: 'Sidecar 管理器未启用' })),
         stop: (id) => (sidecarRef ? sidecarRef.stop(id) : Promise.resolve({ ok: false, error: 'Sidecar 管理器未启用' })),
         logs: (id, limit = 100) => (sidecarRef ? sidecarRef.logs(id, limit) : []),
+        resolveRunEndHook: (idOrSpec, hookSpec = null, opts = {}) => (
+          sidecarRef ? sidecarRef.resolveRunEndHook(idOrSpec, hookSpec, opts) : null
+        ),
+        triggerRunEnd: (hookDesc, meta = {}) => (
+          sidecarRef ? sidecarRef.triggerRunEnd(hookDesc, meta) : Promise.resolve({ ok: false, error: 'Sidecar 管理器未启用' })
+        ),
       },
       loadUiGraph(graphId = 'default', project = '') {
         if (!uiGraphRef) return null;
@@ -3613,17 +3619,18 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     const { evaluateGraphOffline } = require('../engine/ui-graph-runtime');
     const cfgSettings = configStore.getSettings?.() || {};
     const ocrCaptureFn = (...args) => readCaptureLines(cfgSettings, ...args);
+    const perception = createPerceptionHost({ storage, configStore });
     const findTemplateOnCaptureFn = async (captureId, assetName, imgOpts = {}) => {
-      const asset = await storage.readAsset(assetName);
+      const asset = await perception.readAsset(assetName);
       if (!asset?.base64) throw new Error('未找到模板素材 ' + assetName);
-      return visionBackend.matchTemplate({
+      return perception.matchTemplate({
         captureId,
         image: asset.base64,
         templateKey: `${asset.name}:${asset.mtime || 0}`,
         region: imgOpts.region || '',
         threshold: imgOpts.threshold ?? 0.82,
         grayscale: Boolean(imgOpts.grayscale),
-      }, { mode: cfgSettings.vision_backend || 'auto', customPath: cfgSettings.vision_pro_path || '' });
+      });
     };
     return evaluateGraphOffline(graph, {
       runOfflineEval, strictReferenceSize, deadline,

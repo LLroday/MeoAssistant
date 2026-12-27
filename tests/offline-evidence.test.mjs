@@ -14,7 +14,13 @@ const { createConfigStore } = require('../src/backend/config');
 const { createPerceptionHost } = require('../src/backend/perception-host');
 const { RunRuntime, ExecContext, Executor } = require('../src/engine/executor');
 const { runScriptBody } = require('../src/engine/sandbox');
-const { assertCheckResults, inspectChecks } = require('../src/shared/scan-contract');
+const { assertCheckResults, inspectChecks, STATIC_SCAN_KINDS } = require('../src/shared/scan-contract');
+const { createToolkit } = require('../src/backend/tools');
+const { TOOL_SCHEMAS } = require('../src/backend/tools/schemas');
+const { newFlow, addNode } = require('../src/shared/flow');
+const { validate } = require('../src/shared/validation');
+const { scanFrame } = require('../src/engine/scan-utils');
+const { StopRun } = require('../src/engine/primitives');
 const icon = path.resolve('assets/meo-assistant.png');
 const sample = { file_path: icon };
 const template = { id: 'icon', kind: 'template', asset: 'logo.png', threshold: 0.8 };
@@ -27,7 +33,7 @@ async function lab(fn) {
     detect: { all: [template] }, refs: [{ id: 'ok', file: 'one.png' }],
   } } };
   const runner = createRunner({
-    storage, configStore,
+    storage, configStore, registerHotkeys: false,
     uiGraphStore: { resolveGraph: () => graph, getRefFilePath: (_p, _g, f) => f === 'one.png' ? icon : path.join(dir, f) },
   });
   try {
@@ -92,6 +98,96 @@ test('batch scan accounts for every requested ID, including template errors, mis
   })).ok, true);
 }));
 
+test('an invalid rule cannot prove a negative, alone or beside a valid rule, through both tool entry points', () => lab(async ({ runner, storage, configStore }) => {
+  const { runTool } = createToolkit({ runner, storage, configStore });
+  const { name } = await storage.saveCaptureBase64(fs.readFileSync(icon, 'base64'), 'frame.png');
+  const negative = { capture_name: name, expected_match: false };
+  const typo = { id: 'bad', kind: 'pixels_typo', points: '0,0,#fff' };
+  const miss = { ...template, negate: true };
+  const checks = [miss, { id: 'second', when: { type: 'template', image: 'logo.png' } }];
+  const valid = await runTool('test_vision_offline', { samples: [negative], checks });
+  assert.equal(valid.ok, true, JSON.stringify(valid));
+  assert.equal(valid.samples[0].matched, false);
+  assert.equal(valid.samples[0].checks_requested, 2);
+  assert.equal(valid.samples[0].checks_evaluated, 2);
+  assert.deepEqual(valid.samples[0].evaluated_ids, ['icon', 'second']);
+  for (const rules of [
+    [typo], [miss, typo], [miss, { ...typo, enabled: false }], [miss, { ...typo, when: { kind: 'always' } }],
+    [miss, { id: 'bad', kind: 'expr', expr: 'scan.absent.matched' }], [miss, { ...template, id: 'bad', asset: 'absent.png' }],
+    [miss, { ...template, id: 'bad', threshlod: 0.9 }], [miss, { ...template, id: 'bad', scales: '1,nope' }],
+    [miss, { ...ratio, id: 'bad', minRatio: 'oops' }], [miss, { id: 'bad', kind: 'color_ratio', colour: '#fff' }],
+    [miss, { id: 'bad', kind: 'pixels', points: '0,0,#fff;999999999999,1,#fff' }],
+    [{ id: 'bad', kind: 'pixels', points: '999999999999,0,#fff' }], [{ id: 'bad', kind: 'pixels', points: '-1,0,#fff' }],
+  ]) {
+    const one = await runTool('evaluate_scan_on_capture', { capture_name: name, checks: rules });
+    assert.equal(one.ok, false, JSON.stringify(rules));
+    assert.match(one.error, /bad/);
+    assert.equal(one.checks_requested, rules.length);
+    assert.equal(one.checks_evaluated, 0);
+    const result = await runTool('test_vision_offline', { samples: [negative, sample], checks: rules });
+    assert.equal(result.ok, false, JSON.stringify(rules));
+    const s = result.summary;
+    assert.deepEqual([s.invalid_samples, s.valid_samples, s.passed_samples, s.failed_samples, s.false_positives, s.false_negatives, s.pass_rate],
+      [2, 0, 0, 0, 0, 0, 0]);
+    for (const row of result.samples) {
+      assert.deepEqual([row.ok, row.status, row.passed, row.matched], [false, 'invalid', false, null]);
+      assert.match(row.error, /bad/);
+    }
+  }
+  const script = 'return await meo.scan(inputs.checks)';
+  const invalid = await runTool('eval_flow_snippet', { capture_name: name, script, inputs: { checks: [miss, typo] } });
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error, /pixels_typo/);
+  const liveRules = await runTool('eval_flow_snippet', {
+    capture_name: name, script, inputs: { checks: [miss, { ...typo, enabled: false }, { id: 'ready', kind: 'always' }] },
+  });
+  assert.equal(liveRules.ok, true, liveRules.error);
+  assert.equal(liveRules.result.results.ready.matched, true);
+  assert.deepEqual(Object.keys(liveRules.result.results), ['icon', 'ready']);
+}));
+
+test('grid predicates cannot replace generated cell identity, coordinates or the static check', () => lab(async ({ runner }) => {
+  for (const field of [{ id: '' }, { region: '1,2,3,4' }, { when: { kind: 'always' } }, { kind: 'pixels_typo' }]) {
+    const grid = { rows: 1, cols: 1, predicates: { empty: field }, assertions: [{ tag: 'empty', matched_count: 0 }] };
+    const r = await runner.testVisionOffline({ samples: [{ ...sample, expected_match: false }], checks: [template], grid });
+    assert.equal(r.samples[0].status, 'invalid');
+    assert.match(r.samples[0].error, /empty/);
+  }
+}));
+
+test('native failure, dropped points, incomplete and unrelated results cannot be negated into matches', async () => {
+  const pixels = { id: 'p', kind: 'pixels', points: '# note;0,0,#fff;1,1,#fff', negate: true };
+  const run = reply => scanFrame({ host: { scan: async () => reply } }, [pixels], { requirePixelCount: true });
+  const p = { matched: false, totalCount: 2 };
+  await run({ results: { p } });
+  for (const reply of [
+    { error: 'capture failed', results: { p } }, { results: {} }, { results: [] }, { results: { p, extra: p } },
+    { results: { p: { matched: false } } }, { results: { p: { ...p, totalCount: 0 } } },
+    { results: { p: { ...p, totalCount: 1 } } }, { results: { p: { ...p, samples: [] } } },
+  ]) await assert.rejects(run(reply), /capture failed|检测结果|像素采样/);
+  const stop = new StopRun('stop');
+  await assert.rejects(scanFrame({ host: { scan: async () => { throw stop; } } }, [pixels]), e => e === stop);
+});
+
+test('MCP and blueprint validation share static kinds and reject malformed points and missing assets', () => {
+  for (const name of ['test_vision_offline', 'evaluate_scan_on_capture']) {
+    const { items } = TOOL_SCHEMAS.find(t => t.function.name === name).function.parameters.properties.checks;
+    assert.equal(items.type, 'object');
+    assert.deepEqual(items.properties.kind.enum, STATIC_SCAN_KINDS);
+    assert.ok(!STATIC_SCAN_KINDS.includes('expr') && STATIC_SCAN_KINDS.includes('template'));
+  }
+  const flow = newFlow({ name: 'check' });
+  const node = addNode(flow, 'vision.multi_check', 260, 140, 'scan', { checks: [
+    template, { id: 'bad', kind: 'pixels', points: '0,0,#fff,256', mode: 'some' },
+  ] });
+  const errors = validate(flow, new Set()).errors.join(' ');
+  assert.match(errors, /logo\.png/);
+  assert.match(errors, /pixels\.points/);
+  assert.match(errors, /pixels\.mode/);
+  node.values.checks = [template];
+  assert.doesNotMatch(validate(flow, new Set(['logo.png'])).errors.join(' '), /logo\.png/);
+});
+
 test('graph evaluation includes missing references and failed templates without scoring them as misses', () => lab(async ({ runner, graph }) => {
   const evaluate = runOfflineEval => runner.validateUiGraph({ graphId: 'g', runOfflineEval });
   const good = await evaluate(true);
@@ -108,6 +204,10 @@ test('graph evaluation includes missing references and failed templates without 
   assert.equal(invalid.ok, false);
   assert.equal(invalid.offline_eval.error_refs, 1);
   assert.equal(invalid.offline_eval.self_misses.length, 0);
+  screen.detect.all = [{ ...template, asset: '../logo.png' }];
+  const alias = await evaluate(true);
+  assert.equal(alias.ok, false);
+  assert.equal(alias.offline_eval.error_refs, 1);
   assert.equal(invalid.offline_eval.evaluated_refs, 0);
   screen.refs = [];
   assert.equal((await evaluate(true)).ok, false);

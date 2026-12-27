@@ -12,10 +12,14 @@ function emptySidecar() {
     description: '',
     command: '',
     cwd: '',
+    base_url: '',
     health_url: 'http://127.0.0.1:8765/api/state',
     health_method: 'GET',
     health_timeout_ms: 3000,
     startup_timeout_ms: 15000,
+    on_run_end_url: '',
+    on_run_end_method: 'POST',
+    on_run_end_timeout_ms: 2000,
     stop_on_exit: true,
     _isNew: true,
   };
@@ -150,7 +154,9 @@ export default function SidecarsTab({ toast }) {
               </div>
             </div>
             <div className="muted-sm">
+              {(sc.url || sc.base_url) && <div>服务地址：<code>{sc.url || sc.base_url}</code></div>}
               {sc.health_url && <div>健康探针：<code>{sc.health_url}</code></div>}
+              {sc.on_run_end_url && <div>结束/急停清理：<code>{sc.on_run_end_method || 'POST'} {sc.on_run_end_url}</code></div>}
               {sc.command && <div>启动命令：<code>{sc.command}</code></div>}
               {rt.last_error && <div className="text-danger">最近错误：{rt.last_error}</div>}
             </div>
@@ -178,8 +184,24 @@ export default function SidecarsTab({ toast }) {
               <input className="input mono" value={editing.health_url} onChange={(e) => setEditing((s) => ({ ...s, health_url: e.target.value }))} placeholder="http://127.0.0.1:8765/api/state?k=..." />
             </div>
             <div className="field">
+              <label>服务根地址 base_url（可选；留空自动取健康检查 URL 的域名端口）</label>
+              <input className="input mono" value={editing.base_url || ''} onChange={(e) => setEditing((s) => ({ ...s, base_url: e.target.value }))} placeholder="http://127.0.0.1:8765" />
+            </div>
+            <div className="field">
               <label>归属项目 ID（留空=全局通用）</label>
               <input className="input mono" value={editing.project} onChange={(e) => setEditing((s) => ({ ...s, project: e.target.value }))} placeholder="如 my-game-project" />
+            </div>
+            <div className="field">
+              <label>结束/急停清理回调（可选；支持相对路径如 /release_all 或完整 URL）</label>
+              <div className="row gap-6">
+                <select className="input" style={{ width: 92 }} value={editing.on_run_end_method || 'POST'} onChange={(e) => setEditing((s) => ({ ...s, on_run_end_method: e.target.value }))}>
+                  <option value="POST">POST</option>
+                  <option value="GET">GET</option>
+                  <option value="PUT">PUT</option>
+                  <option value="DELETE">DELETE</option>
+                </select>
+                <input className="input mono" style={{ flex: 1 }} value={editing.on_run_end_url || ''} onChange={(e) => setEditing((s) => ({ ...s, on_run_end_url: e.target.value }))} placeholder="/release_all 或 http://127.0.0.1:8765/release_all" />
+              </div>
             </div>
             <div className="field">
               <label>启动命令（可选；留空则仅作外部在线探活）</label>

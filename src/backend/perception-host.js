@@ -5,6 +5,7 @@ const vision = require('../engine/vision-backend');
 const { readCaptureOcr } = require('../engine/capture-ocr');
 const { isStopError } = require('../engine/primitives');
 const { templateKeys } = require('../engine/image-cache');
+const { isAssetName } = require('../shared/util');
 
 // Pixel operations shared by live execution, recorded frames and the read-only snippet host.
 // A fixed capture never permits sourcing another frame, another window or a registered source.
@@ -29,7 +30,10 @@ function createPerceptionHost({ storage, configStore, fixed, useShm = () => true
   }
   const call = (method, id, params) => wh.call(method, { ...params, captureId: checkId(id) }, 30000);
   return {
-    readAsset: name => storage.readAsset(name),
+    async readAsset(name) {
+      if (!isAssetName(name)) throw new Error('素材名称无效，请使用 list_assets 返回的文件名，不能传入路径或别名');
+      return storage.readAsset(name);
+    },
     findColor: (id, color, tolerance, region) => call('find_color', id, { color, tolerance, region }),
     colorRatio: (id, color, tolerance, region, minRatio, minCount) =>
       call('color_ratio', id, { color, tolerance, region, minRatio, minCount }),
