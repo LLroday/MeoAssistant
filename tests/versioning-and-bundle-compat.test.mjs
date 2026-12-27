@@ -20,6 +20,9 @@ const {
 test('Versioning: package.json uses SemVer and CHANGELOG.md documents the current release version', () => {
   assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
   assert.equal(ENGINE_VERSION, pkg.version);
+  const lock = require('../package-lock.json');
+  assert.equal(lock.version, pkg.version);
+  assert.equal(lock.packages[''].version, pkg.version);
   const changelogPath = path.resolve(process.cwd(), 'CHANGELOG.md');
   assert.ok(fs.existsSync(changelogPath), 'CHANGELOG.md must exist at repo root');
   const md = fs.readFileSync(changelogPath, 'utf8');
@@ -35,6 +38,50 @@ test('1.0 flow features raise the compatibility floor without changing older or 
   assert.equal(inferFlowMinEngineVersion({ nodes: [{ type: 'vision.ui_control' }] }), '1.0.0');
   assert.equal(inferFlowMinEngineVersion({ spec: { acceptance_rules: [] } }), '0.1.0');
   assert.equal(inferFlowMinEngineVersion({ spec, min_engine_version: '1.1.0' }), '1.1.0');
+});
+
+test('1.1 bridge features raise the minimum only for flows using the new contracts', () => {
+  const http = values => ({ nodes: [{ type: 'system.http', values }] });
+  const sidecar = { id: 'service', type: 'system.sidecar' };
+  for (const flow of [
+    { script: 'await meo.window.toScreen(1, 2)' },
+    { script: 'await meo.sidecar.onRunEnd("service", "/close")' },
+    { script: 'await meo.sidecar.ensure("service", { on_run_end_url: "/close" })' },
+    { nodes: [{ type: 'code.script', values: { code: 'await meo.http({url: endpoint})' } }] },
+    { nodes: [sidecar], edges: [{ source: 'service', sourceHandle: 'url' }] },
+    http({ silent: true }), http({ timeout: 0.25 }), http({ body: '{"x":{target_x}}' }),
+  ]) {
+    assert.equal(inferFlowMinEngineVersion(flow), '1.1.0');
+    assert.equal(inferFlowMinEngineVersion({ ...flow, min_engine_version: '2.0.0' }), '2.0.0');
+  }
+  assert.equal(inferFlowMinEngineVersion({ nodes: [sidecar], script: 'await meo.http(endpoint, {method:"GET"})' }), '0.1.0');
+  assert.equal(inferFlowMinEngineVersion(http({ timeout: 15, silent: false, body: '{"x":1}' })), '0.1.0');
+});
+
+test('default sharing removes private sidecar fields from referenced and project services without mutating either', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meo-bridge-export-'));
+  try {
+    const storage = createStorage(dir);
+    const flow = newFlow({ name: 'bridge', mode: 'script', script: 'await meo.sidecar.ensure("one")' });
+    flow.project = 'test';
+    await storage.saveFlow(flow, { snapshot: false });
+    const services = ['one', 'two'].map(id => ({
+      id, project: flow.project, base_url: 'http://127.0.0.1:8060', env: { KEY: 'private-value' },
+      health_headers: { Authorization: 'private-header' }, health_url: 'https://user:private-password@example.com/health',
+      runtime: { logs: ['private-log'] }, url: 'http://localhost/?key=private-alias', on_run_end_url: '/close?key=private-query',
+    }));
+    const sidecarStore = { get: id => services.find(s => s.id === id), list: () => services };
+    const bundle = await exportBundle({ storage, sidecarStore, dataDir: dir }, { projectId: flow.project });
+    assert.equal(bundle.min_engine_version, '1.1.0');
+    assert.equal(bundle.summary.sidecars, 2);
+    assert.equal(bundle.sanitized.stripped_sidecar_fields.length, 2);
+    assert.doesNotMatch(JSON.stringify(bundle), /private-/);
+    assert.equal(services[0].env.KEY, 'private-value');
+    const full = await exportBundle({ storage, sidecarStore, dataDir: dir }, { flowIds: [flow.id], sanitize: false });
+    assert.equal(full.sidecars[0].env.KEY, 'private-value');
+    assert.equal(full.sidecars[0].on_run_end_url, services[0].on_run_end_url);
+    assert.equal(full.sidecars[0].runtime, undefined);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('Bundle forward-compatibility: exportBundle auto-infers min_engine_version and importBundle warns on older engines', async () => {

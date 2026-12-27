@@ -2,7 +2,8 @@
 
 const { lintRealtimeCalls } = require('./realtime-lint');
 const { NODE_TYPES } = require('./nodes');
-const { text } = require('./util');
+const { text, isAssetName } = require('./util');
+const { inspectChecks } = require('./scan-contract');
 const { compile, isExpr, exprSource, referencedOptions, referencedParams } = require('./expr');
 const { hasFlowSpec } = require('./flow');
 const { validateUserCode } = require('./script-syntax');
@@ -201,6 +202,17 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
       `${label}在实时控制器脚本中调用了阻塞式 meo.moveRelative(...)，若位于 onTick 内会拖慢主感知循环频率；建议改用 track: "camera" 的非阻塞微步 move_relative 动作`,
       nodeId,
     ));
+  }
+
+  // 3b4. Empty argument calls for meo.http() / meo.window.toScreen() / meo.sidecar.onRunEnd()
+  if (/\bmeo\s*\.\s*http\s*\(\s*\)/.test(cleaned)) {
+    issues.push(issue('error', `${label}调用了 meo.http() 但未提供 URL 或请求配置对象`, nodeId));
+  }
+  if (/\bmeo\s*\.\s*window\s*\.\s*toScreen\s*\(\s*\)/.test(cleaned)) {
+    issues.push(issue('error', `${label}调用了 meo.window.toScreen() 但未提供逻辑坐标 x、y`, nodeId));
+  }
+  if (/\bmeo\s*\.\s*sidecar\s*\.\s*onRunEnd\s*\(\s*\)/.test(cleaned)) {
+    issues.push(issue('error', `${label}调用了 meo.sidecar.onRunEnd() 但未提供本地服务 ID 或配置`, nodeId));
   }
 
   // Reuse the AST walk for literal input routes and realtime controllers.
@@ -1067,8 +1079,9 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
       if (typeof checks === 'string' && !isExpr(checks)) {
         try { checks = JSON.parse(checks); } catch { issues.push(issue('error', field + ' 需要合法 JSON', n.id)); }
       }
-      if (Array.isArray(checks)) {
-        for (const msg of require('./scan-contract').inspectChecks(checks, { cdp: flow.settings?.input_mode === 'cdp' })) issues.push(issue('error', msg, n.id));
+      if (!isExpr(checks)) {
+        const problems = inspectChecks(checks, { cdp: flow.settings?.input_mode === 'cdp', assetExists: opts.assetExists });
+        for (const msg of problems) issues.push(issue('error', msg, n.id));
       }
     }
     if (n.type === 'vision.read_number') {
@@ -1108,6 +1121,7 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
       if (p.type === 'asset') {
         const name = String(rawVal ?? '').trim();
         if (!name) issues.push(issue('warn', `「${meta.title}」未选择素材图片`, n.id));
+        else if (!isAssetName(rawVal)) issues.push(issue('error', '素材名称无效，请用素材库原始文件名 ' + name, n.id));
         else if (opts.assetExists && !opts.assetExists(name)) {
           issues.push(issue('error', `素材图片不存在：${name}`, n.id));
         }

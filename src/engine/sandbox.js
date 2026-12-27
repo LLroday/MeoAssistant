@@ -1273,19 +1273,31 @@ function createMeoSdk(ctx, nodeId = null) {
         await guard();
         if (ctx.dryRun) return { ok: true, dryRun: true };
         if (!ctx.host.sidecar?.health) return { ok: false, error: 'Sidecar 管理器未启用' };
-        return ctx.host.sidecar.health(idOrSpec, overrides);
+        const res = await ctx.host.sidecar.health(idOrSpec, overrides);
+        if (res?.ok && typeof ctx.registerSidecarRunEnd === 'function') {
+          await ctx.registerSidecarRunEnd(idOrSpec, null, { optional: true, overrides });
+        }
+        return res;
       },
       ensure: async (idOrSpec, overrides = null) => {
         await guard();
-        if (ctx.dryRun) return { ok: true, dryRun: true, already_running: true };
+        if (ctx.dryRun) return { ok: true, url: '', dryRun: true, already_running: true };
         if (!ctx.host.sidecar?.ensure) return { ok: false, error: 'Sidecar 管理器未启用' };
-        return ctx.host.sidecar.ensure(idOrSpec, overrides);
+        const res = await ctx.host.sidecar.ensure(idOrSpec, overrides);
+        if (res?.ok && typeof ctx.registerSidecarRunEnd === 'function') {
+          await ctx.registerSidecarRunEnd(idOrSpec, null, { optional: true, overrides });
+        }
+        return res;
       },
       start: async (idOrSpec, overrides = null) => {
         await guard();
-        if (ctx.dryRun) return { ok: true, dryRun: true };
+        if (ctx.dryRun) return { ok: true, url: '', dryRun: true };
         if (!ctx.host.sidecar?.start) return { ok: false, error: 'Sidecar 管理器未启用' };
-        return ctx.host.sidecar.start(idOrSpec, overrides);
+        const res = await ctx.host.sidecar.start(idOrSpec, overrides);
+        if (res?.ok && typeof ctx.registerSidecarRunEnd === 'function') {
+          await ctx.registerSidecarRunEnd(idOrSpec, null, { optional: true, overrides });
+        }
+        return res;
       },
       stop: async (id) => {
         await guard();
@@ -1294,6 +1306,14 @@ function createMeoSdk(ctx, nodeId = null) {
         return ctx.host.sidecar.stop(text(id, ''));
       },
       logs: (id, limit = 100) => (ctx.host.sidecar?.logs ? ctx.host.sidecar.logs(text(id, ''), integer(limit, 100)) : []),
+      onRunEnd: async (idOrSpec, endpointOrOpts = null) => {
+        await guard();
+        if (typeof ctx.registerSidecarRunEnd === 'function') {
+          return ctx.registerSidecarRunEnd(idOrSpec, endpointOrOpts, { optional: false });
+        }
+        if (ctx.dryRun) return { ok: true, registered: false, dryRun: true };
+        throw new NodeError('当前宿主不支持 Sidecar 结束清理钩子');
+      },
     },
     ...require('../shared/catalog-extension').bindCatalogSdk(ctx),
     runProgram: async (command, opts = {}) => {
@@ -1423,17 +1443,55 @@ function createMeoSdk(ctx, nodeId = null) {
       if (typeof ctx.host.requestReview !== 'function') return { ok: false, error: 'AI 监督未启用' };
       return ctx.host.requestReview({ reason: String(reason || ''), node_id: nodeId });
     },
-    http: async (url, init = {}) => {
+    http: async (urlOrOpts, init = {}) => {
       await guard();
-      if (ctx.dryRun) return { status: 200, ok: true, text: '', json: null, dryRun: true };
+      const optsObj = (urlOrOpts && typeof urlOrOpts === 'object' && !Array.isArray(urlOrOpts) && !(urlOrOpts instanceof URL))
+        ? urlOrOpts
+        : null;
+      const targetUrl = optsObj ? text(optsObj.url, '').trim() : text(urlOrOpts, '').trim();
+      if (!targetUrl) throw new NodeError('meo.http 缺少有效的 url');
+      const rawInit = optsObj
+        ? { ...optsObj, ...(init && typeof init === 'object' ? init : {}) }
+        : ((init && typeof init === 'object') ? { ...init } : {});
+      if (ctx.dryRun) return { status: 200, ok: true, text: '', body: '', json: null, dryRun: true };
+      const timeoutMsRaw = Number(rawInit.timeoutMs);
+      const timeoutSecRaw = Number(rawInit.timeout);
+      const effectiveTimeoutMs = Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0
+        ? timeoutMsRaw
+        : (Number.isFinite(timeoutSecRaw) && timeoutSecRaw > 0 ? timeoutSecRaw * 1000 : 15000);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), Math.max(1000, num(init.timeoutMs, 15000)));
-      const maxBytes = Math.max(1024, Math.min(5 * 1024 * 1024, integer(init.maxBytes, 512 * 1024)));
+      const timer = setTimeout(() => controller.abort(), Math.max(50, Math.min(300000, effectiveTimeoutMs)));
+      const maxBytes = Math.max(1024, Math.min(5 * 1024 * 1024, integer(rawInit.maxBytes, 512 * 1024)));
+      const headers = (rawInit.headers && typeof rawInit.headers === 'object' && !Array.isArray(rawInit.headers))
+        ? { ...rawInit.headers }
+        : {};
+      const fetchInit = { ...rawInit, headers, signal: controller.signal };
+      delete fetchInit.url;
+      delete fetchInit.timeout;
+      delete fetchInit.timeoutMs;
+      delete fetchInit.maxBytes;
+      delete fetchInit.binary;
+      delete fetchInit.json;
+      const hasContentType = () => Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+      const isRawBinaryBody = (val) => (
+        val instanceof Uint8Array
+        || Buffer.isBuffer(val)
+        || val instanceof ArrayBuffer
+        || val instanceof URLSearchParams
+        || (typeof FormData !== 'undefined' && val instanceof FormData)
+      );
+      if (rawInit.json !== undefined && rawInit.body === undefined) {
+        fetchInit.body = JSON.stringify(rawInit.json);
+        if (!hasContentType()) headers['Content-Type'] = 'application/json';
+      } else if (rawInit.body !== undefined && rawInit.body !== null && typeof rawInit.body === 'object' && !isRawBinaryBody(rawInit.body)) {
+        fetchInit.body = JSON.stringify(rawInit.body);
+        if (!hasContentType()) headers['Content-Type'] = 'application/json';
+      }
       try {
-        const resp = await fetch(String(url), { ...init, signal: controller.signal });
+        const resp = await fetch(targetUrl, fetchInit);
         const buf = Buffer.from(await resp.arrayBuffer());
         const sliced = buf.length > maxBytes ? buf.subarray(0, maxBytes) : buf;
-        if (init.binary) {
+        if (rawInit.binary) {
           return {
             status: resp.status,
             ok: resp.ok,
@@ -1450,6 +1508,7 @@ function createMeoSdk(ctx, nodeId = null) {
           status: resp.status,
           ok: resp.ok,
           text: bodyText,
+          body: bodyText,
           json: parsed,
           bytes: sliced.length,
           truncated: buf.length > maxBytes,
@@ -2069,6 +2128,64 @@ function createMeoSdk(ctx, nodeId = null) {
     getCoordSpace: () => (
       typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(ctx.captureCache || ctx.window) : { active: false, sx: 1, sy: 1 }
     ),
+    toScreen: async (x, y) => {
+      await guard();
+      const nx = Number(x);
+      const ny = Number(y);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+        throw new NodeError('meo.window.toScreen 需要有效的数值坐标 x、y');
+      }
+      if (ctx.dryRun) {
+        const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(ctx.window) : null;
+        const mapped = (sc && sc.active) ? toPhysicalPoint(nx, ny, sc) : { x: Math.round(nx), y: Math.round(ny) };
+        const clientX = Math.round(mapped.x);
+        const clientY = Math.round(mapped.y);
+        const windowX = Math.round(Number(ctx.window?.client_x || 0));
+        const windowY = Math.round(Number(ctx.window?.client_y || 0));
+        const clientWidth = Math.max(0, Math.round(Number(ctx.window?.client_width || 0)));
+        const clientHeight = Math.max(0, Math.round(Number(ctx.window?.client_height || 0)));
+        return {
+          x: windowX + clientX,
+          y: windowY + clientY,
+          clientX,
+          clientY,
+          windowX,
+          windowY,
+          clientWidth,
+          clientHeight,
+          rx: clientWidth > 0 ? Math.round((clientX / clientWidth) * 1000000) / 1000000 : 0,
+          ry: clientHeight > 0 ? Math.round((clientY / clientHeight) * 1000000) / 1000000 : 0,
+          hwnd: Number(ctx.window?.hwnd || 0),
+          dryRun: true,
+        };
+      }
+      if (typeof ctx.resolveScreenPoint === 'function') {
+        return ctx.resolveScreenPoint(nx, ny);
+      }
+      const win = typeof ctx.requireWindow === 'function' ? await ctx.requireWindow() : ctx.window;
+      if (!win) throw new NodeError('找不到目标窗口，请先打开并绑定目标窗口');
+      const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(win) : null;
+      const mapped = (sc && sc.active) ? toPhysicalPoint(nx, ny, sc) : { x: Math.round(nx), y: Math.round(ny) };
+      const clientX = Math.round(mapped.x);
+      const clientY = Math.round(mapped.y);
+      const windowX = Math.round(Number(win.client_x || 0));
+      const windowY = Math.round(Number(win.client_y || 0));
+      const clientWidth = Math.max(0, Math.round(Number(win.client_width || 0)));
+      const clientHeight = Math.max(0, Math.round(Number(win.client_height || 0)));
+      return {
+        x: windowX + clientX,
+        y: windowY + clientY,
+        clientX,
+        clientY,
+        windowX,
+        windowY,
+        clientWidth,
+        clientHeight,
+        rx: clientWidth > 0 ? Math.round((clientX / clientWidth) * 1000000) / 1000000 : 0,
+        ry: clientHeight > 0 ? Math.round((clientY / clientHeight) * 1000000) / 1000000 : 0,
+        hwnd: Number(win.hwnd || 0),
+      };
+    },
   };
   sdk.nav = {
     dist2d,

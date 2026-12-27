@@ -16,6 +16,7 @@ const syncContext = [
 ];
 const asyncContext = [
   'gate', 'sleep', 'capture', 'captureFull', 'saveCapture', 'resolveWindow', 'requireWindow',
+  'resolveScreenPoint', 'registerSidecarRunEnd',
   'focusTarget', 'asset', 'ocr', 'runSubflow', 'dispatchClick', 'dispatchMove', 'dispatchMoveRelative',
   'dispatchDrag', 'dispatchMouseButton', 'dispatchKey', 'dispatchCombo', 'dispatchText', 'dispatchScroll',
 ];
@@ -24,7 +25,7 @@ const syncHost = new Set([
   'cancelSchedule', 'readCatalog', ...require('../shared/catalog-extension').sdkNames, 'sidecar.list', 'sidecar.get', 'sidecar.logs',
 ]);
 const changesContext = new Set([
-  'capture', 'captureFull', 'resolveWindow', 'requireWindow', 'focusTarget',
+  'capture', 'captureFull', 'resolveWindow', 'requireWindow', 'resolveScreenPoint', 'focusTarget',
   'setTargetWindow', 'setCoordReference', 'runSubflow', 'withSession', 'restoreCoord',
 ]);
 
@@ -176,8 +177,12 @@ async function runScriptWorker(ctx, code, opts) {
     port1.close();
     port2.close();
     const terminating = worker?.terminate();
-    try { await owner.cleanup(); }
-    finally {
+    try {
+      await owner.cleanup();
+      if (!ctx.runtime?._executorManaged && typeof ctx.runtime?.runCleanupHooks === 'function') {
+        await ctx.runtime.runCleanupHooks(ctx.runtime.abort ? 'stopped' : 'finished');
+      }
+    } finally {
       ctx.activeOcrProfile = previousProfile;
       await terminating;
     }

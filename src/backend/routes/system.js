@@ -23,7 +23,7 @@ function registerSystemRoutes(router) {
     sendJson(ctx.res, 200, {
       app: 'MeoAssistant',
       display_name: '妙妙助手',
-      version: pkg.version || '1.0.0',
+      version: pkg.version || '1.1.0',
       platform: `${os.platform()} ${os.release()}`,
       ocr: {
         installed: !!h.ocr,

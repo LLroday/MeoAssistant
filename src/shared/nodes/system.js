@@ -6,7 +6,7 @@ const { add, exec, pin, prop } = require('./_define');
 
 add({
   type: 'system.http', title: 'HTTP 请求', category: '文件与网络', icon: 'globe',
-  description: '发送 HTTP 请求并返回状态码与响应内容，可用于上报统计或读取远端配置。',
+  description: '发送 HTTP 请求并返回状态码与响应内容，支持 {变量名} 模板替换，可用于上报统计、读写配置或调用本地 Sidecar 服务。',
   execOutputs: [exec('then', '成功'), exec('failed', '失败')],
   dataInputs: [pin('url', 'URL', 'string', ''), pin('body', '请求体', 'string', '')],
   dataOutputs: [pin('status', '状态码', 'number'), pin('body', '响应体', 'string'), pin('json', 'JSON', 'json'), pin('error', '错误', 'string')],
@@ -15,13 +15,14 @@ add({
       { value: 'GET', label: 'GET' }, { value: 'POST', label: 'POST' },
       { value: 'PUT', label: 'PUT' }, { value: 'DELETE', label: 'DELETE' },
     ] }),
-    prop('url', 'URL', 'text', '', { placeholder: 'https://example.com/api' }),
-    prop('headers', '请求头 JSON', 'json', '{}'),
-    prop('body', '请求体', 'textarea', ''),
-    prop('timeout', '超时(秒)', 'number', 15, { min: 1, max: 120, step: 1 }),
+    prop('url', 'URL', 'text', '', { placeholder: 'http://127.0.0.1:8765/api 或支持 {变量名}' }),
+    prop('headers', '请求头 JSON', 'json', '{}', { help: '支持 {变量名} 模板替换' }),
+    prop('body', '请求体', 'textarea', '', { placeholder: '支持 {变量名}，如 {"x": {target_x}, "y": {target_y}}' }),
+    prop('timeout', '超时(秒)', 'number', 15, { min: 0.05, max: 120, step: 0.5 }),
     prop('maxBytes', '响应上限(字节)', 'number', 524288, { min: 1024, max: 5242880, step: 1024 }),
+    prop('silent', '静默日志', 'bool', false, { help: '开启后成功请求仅记录 debug 级别日志，避免高频调用刷屏（失败仍按 error 报错）' }),
   ],
-  keywords: 'http api web 请求 接口 上报',
+  keywords: 'http api web sidecar 请求 接口 上报 本地服务',
 });
 
 add({
@@ -103,12 +104,13 @@ add({
 
 add({
   type: 'system.sidecar', title: '受管本地服务 (Sidecar)', category: '文件与网络', icon: 'server',
-  description: '确保、启动、探活或停止已在「设置 → 本地服务」注册的外部辅助服务（如实时地图定位器、本地推理服务）。',
+  description: '确保、启动、探活或停止已在「设置 → 本地服务」注册的外部辅助服务，输出服务根地址 url，并在服务配置了 on_run_end_url 时自动登记任务结束/急停清理回调。',
   execOutputs: [exec('then', '就绪/成功'), exec('failed', '失败')],
   dataInputs: [pin('sidecarId', '服务 ID', 'string', '')],
   dataOutputs: [
     pin('ok', '成功', 'boolean'),
     pin('status', '状态', 'string'),
+    pin('url', '服务地址', 'string'),
     pin('pid', 'PID', 'number'),
     pin('health', '健康详情', 'json'),
     pin('error', '错误', 'string'),

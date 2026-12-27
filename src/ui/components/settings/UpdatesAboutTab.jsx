@@ -113,7 +113,7 @@ export default function UpdatesAboutTab({ health, settings, onChangeSetting, toa
     }
   };
 
-  const version = upd?.currentVersion || health?.version || '1.0.0';
+  const version = upd?.currentVersion || health?.version || '1.1.0';
   const status = upd?.status || (window.meoDesktop ? 'idle' : 'web');
   const isChecking = busy || status === 'checking';
   const isDownloading = status === 'downloading';

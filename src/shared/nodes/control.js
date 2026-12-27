@@ -192,7 +192,7 @@ add({
       { value: 'screen', label: '屏幕区域' },
     ] }),
     prop('region', '限定截图区域', 'region', '', { placeholder: '留空截全客户区，格式 x,y,w,h' }),
-    prop('rules', '反应规则列表', 'rules', [], { help: '按从上到下优先级评估，支持冷却与独占' }),
+    prop('rules', '反应规则列表', 'rules', [], { help: '按从上到下优先级评估，支持冷却与独占。为每条规则设置唯一 id，条件写在 when 中，模板用素材库原始文件名。' }),
   ],
   keywords: 'reactor combat fight fast fps 高速 战斗 自动战斗 反应器 高频 技能 闪避',
   doc: '适合需要 15-60Hz 实时响应的动作/格斗/弹幕/副本自动战斗场景。所有长按按键在退出或中止时都会自动释放。',

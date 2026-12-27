@@ -14,20 +14,25 @@ const HANDLERS = {};
 /* ───────────────────────── 文件与网络 ───────────────────────── */
 
 HANDLERS['system.http'] = async (ctx, node, p, inputs) => {
-  const url = text(inputs.url || p.url).trim();
+  const rawUrl = text(inputs.url !== null && inputs.url !== undefined && inputs.url !== '' ? inputs.url : p.url).trim();
+  const url = ctx.render(rawUrl).trim();
   if (!url) throw new NodeError('URL 不能为空');
   const method = text(p.method, 'GET').toUpperCase();
-  const body = inputs.body !== null && inputs.body !== undefined && inputs.body !== ''
-    ? text(inputs.body) : text(p.body);
+  const hasInputBody = inputs.body !== null && inputs.body !== undefined && inputs.body !== '';
+  const rawBody = hasInputBody ? inputs.body : p.body;
+  const body = (rawBody && typeof rawBody === 'object')
+    ? JSON.stringify(rawBody)
+    : ctx.render(text(rawBody));
+  const silent = boolean(p.silent, false);
   let headers = {};
   try {
-    const parsed = JSON.parse(text(p.headers, '{}') || '{}');
+    const parsed = JSON.parse(ctx.render(text(p.headers, '{}') || '{}'));
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) headers = parsed;
   } catch { headers = {}; }
   if (ctx.dryRun) return ok('then', { status: 200, body: '', json: null, error: '' });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(50, Math.round(Math.max(0.05, num(p.timeout, 15)) * 1000)));
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(1, num(p.timeout, 15)) * 1000);
     const init = { method, headers, signal: controller.signal, redirect: 'follow' };
     if (['POST', 'PUT', 'PATCH'].includes(method)) {
       init.body = body;
@@ -36,18 +41,19 @@ HANDLERS['system.http'] = async (ctx, node, p, inputs) => {
       }
     }
     const resp = await fetch(url, init);
-    clearTimeout(timer);
     const maxBytes = Math.max(1024, Math.min(5 * 1024 * 1024, integer(p.maxBytes, 512 * 1024)));
     const buf = Buffer.from(await resp.arrayBuffer());
     const respBody = (buf.length > maxBytes ? buf.subarray(0, maxBytes) : buf).toString('utf8');
     let parsed = null;
     try { parsed = JSON.parse(respBody); } catch { parsed = null; }
-    ctx.log(`HTTP ${method} ${url} -> ${resp.status}`, 'info', node.id);
+    ctx.log(`HTTP ${method} ${url} -> ${resp.status}`, silent ? 'debug' : 'info', node.id);
     return ok(resp.status < 400 ? 'then' : 'failed', { status: resp.status, body: respBody, json: parsed, error: '' });
   } catch (e) {
     if (isStopError(e)) throw e;
     ctx.log(`HTTP 请求失败: ${e.message}`, 'error', node.id);
     return ok('failed', { status: 0, body: '', json: null, error: e.message });
+  } finally {
+    clearTimeout(timer);
   }
 };
 
@@ -172,9 +178,9 @@ HANDLERS['system.sidecar'] = async (ctx, node, p, inputs) => {
   const id = ctx.render(text(inputs.sidecarId || p.sidecarId)).trim();
   const action = text(p.action, 'ensure').trim().toLowerCase();
   if (!id) throw new NodeError('服务 ID 不能为空');
-  if (ctx.dryRun) return ok('then', { ok: true, status: 'dry_run', pid: 0, health: { ok: true }, error: '' });
+  if (ctx.dryRun) return ok('then', { ok: true, status: 'dry_run', url: '', pid: 0, health: { ok: true }, error: '' });
   const sc = ctx.host.sidecar;
-  if (!sc) return ok('failed', { ok: false, status: 'unavailable', pid: 0, health: null, error: 'Sidecar 管理器未启用' });
+  if (!sc) return ok('failed', { ok: false, status: 'unavailable', url: '', pid: 0, health: null, error: 'Sidecar 管理器未启用' });
   try {
     let res;
     if (action === 'health') res = await sc.health(id);
@@ -182,9 +188,14 @@ HANDLERS['system.sidecar'] = async (ctx, node, p, inputs) => {
     else if (action === 'stop') res = await sc.stop(id);
     else res = await sc.ensure(id);
     const success = Boolean(res?.ok);
+    if (success && ['ensure', 'start', 'health'].includes(action) && typeof ctx.registerSidecarRunEnd === 'function') {
+      await ctx.registerSidecarRunEnd(id, null, { optional: true });
+    }
+    const url = String(res?.url || sc.get?.(id)?.url || '');
     return ok(success ? 'then' : 'failed', {
       ok: success,
       status: String(res?.status || (success ? 'running' : 'error')),
+      url,
       pid: Number(res?.pid || 0),
       health: res?.health || res || null,
       error: String(res?.error || ''),
@@ -192,7 +203,7 @@ HANDLERS['system.sidecar'] = async (ctx, node, p, inputs) => {
   } catch (e) {
     if (isStopError(e)) throw e;
     ctx.log(`Sidecar ${action}(${id}) 失败: ${e.message}`, 'error', node.id);
-    return ok('failed', { ok: false, status: 'error', pid: 0, health: null, error: e.message || String(e) });
+    return ok('failed', { ok: false, status: 'error', url: '', pid: 0, health: null, error: e.message || String(e) });
   }
 };
 

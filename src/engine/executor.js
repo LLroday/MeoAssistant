@@ -44,7 +44,14 @@ class RunRuntime {
     this.abort = false;
     this.stopController = new AbortController();
     this.inputOwners = new Set();
-    this.stopController.signal.addEventListener('abort', () => this.releaseInputs(), { once: true });
+    this.runEndHooks = new Map();
+    this._runEndPromise = null;
+    this._runEndFired = false;
+    this._executorManaged = false;
+    this.stopController.signal.addEventListener('abort', () => {
+      this.releaseInputs();
+      void this.runCleanupHooks('stopped');
+    }, { once: true });
     this.running = true;
     this.steps = 0;
     this.startedAt = Date.now();
@@ -75,6 +82,52 @@ class RunRuntime {
         else this.emit({ type: 'log', level: 'error', message: '释放输入失败：' + e.message });
       });
     }
+  }
+
+  registerRunEndHook(key, fn, label = '') {
+    const k = String(key || '').trim();
+    if (!k || typeof fn !== 'function') return;
+    // Stop can race an outstanding service activation. Only a previously
+    // unseen endpoint may need cleanup after the original snapshot was taken.
+    if (this._runEndFired && this.runEndHooks.has(k)) return;
+    const entry = { key: k, fn, label: String(label || k) };
+    this.runEndHooks.set(k, entry);
+    if (this._runEndFired) {
+      void Promise.resolve().then(() => entry.fn('stopped')).catch((e) => {
+        this.emit({ type: 'log', level: 'warn', message: `外部服务清理回调（${entry.label}）失败：${e?.message || e}` });
+      });
+    }
+  }
+
+  runCleanupHooks(reason = 'finished') {
+    if (this._runEndPromise) return this._runEndPromise;
+    this._runEndFired = true;
+    const entries = [...this.runEndHooks.values()];
+    if (!entries.length) {
+      this._runEndPromise = Promise.resolve([]);
+      return this._runEndPromise;
+    }
+    this._runEndPromise = Promise.allSettled(entries.map(async (entry) => {
+      try {
+        const res = await entry.fn(reason);
+        if (res && res.ok === false) {
+          this.emit({
+            type: 'log',
+            level: 'warn',
+            message: `外部服务结束清理回调（${entry.label}）未成功：${res.error || `HTTP ${res.status || 0}`}`,
+          });
+        }
+        return res;
+      } catch (e) {
+        this.emit({
+          type: 'log',
+          level: 'warn',
+          message: `外部服务结束清理回调（${entry.label}）异常：${e?.message || e}`,
+        });
+        return { ok: false, error: e?.message || String(e) };
+      }
+    }));
+    return this._runEndPromise;
   }
 
   setRunning(running) {
@@ -545,6 +598,138 @@ class ExecContext {
     const info = await this.requireWindow();
     this.checkStop();
     return [Math.round(info.client_x + Number(x || 0)), Math.round(info.client_y + Number(y || 0))];
+  }
+
+  async resolveScreenPoint(x, y) {
+    const nx = Number(x);
+    const ny = Number(y);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+      throw new NodeError('meo.window.toScreen 需要有效的数值坐标 x、y');
+    }
+    const info = await this.requireWindow();
+    this.checkStop();
+    const mapped = this.mapPointToPhysical(nx, ny, info);
+    const clientX = Math.round(mapped.x);
+    const clientY = Math.round(mapped.y);
+    const windowX = Math.round(Number(info.client_x || 0));
+    const windowY = Math.round(Number(info.client_y || 0));
+    const clientWidth = Math.max(0, Math.round(Number(info.client_width || 0)));
+    const clientHeight = Math.max(0, Math.round(Number(info.client_height || 0)));
+    return {
+      x: windowX + clientX,
+      y: windowY + clientY,
+      clientX,
+      clientY,
+      windowX,
+      windowY,
+      clientWidth,
+      clientHeight,
+      rx: clientWidth > 0 ? Math.round((clientX / clientWidth) * 1000000) / 1000000 : 0,
+      ry: clientHeight > 0 ? Math.round((clientY / clientHeight) * 1000000) / 1000000 : 0,
+      hwnd: Number(info.hwnd || 0),
+    };
+  }
+
+  async registerSidecarRunEnd(idOrSpec, hookSpec = null, opts = {}) {
+    const optional = Boolean(opts?.optional);
+    const overrides = opts?.overrides ?? null;
+    const sc = this.host?.sidecar;
+    let desc = null;
+    if (typeof sc?.resolveRunEndHook === 'function') {
+      try {
+        desc = sc.resolveRunEndHook(idOrSpec, hookSpec, { optional, overrides });
+      } catch (e) {
+        if (isStopError(e)) throw e;
+        if (optional) return { ok: false, registered: false, error: e.message };
+        throw new NodeError(e.message || String(e));
+      }
+    } else {
+      const { buildRunEndHookDescriptor } = require('../shared/sidecar-contract');
+      let spec = null;
+      if (typeof idOrSpec === 'string') {
+        const key = idOrSpec.trim();
+        spec = typeof sc?.get === 'function' ? sc.get(key) : null;
+        if (!spec) {
+          if (optional) return { ok: false, registered: false };
+          throw new NodeError(`找不到本地服务配置: ${key}`);
+        }
+      } else if (idOrSpec && typeof idOrSpec === 'object') {
+        spec = idOrSpec;
+      } else {
+        if (optional) return { ok: false, registered: false };
+        throw new NodeError('缺少本地服务 ID 或配置');
+      }
+      if (overrides && typeof overrides === 'object') spec = { ...spec, ...overrides, id: spec.id };
+      try {
+        desc = buildRunEndHookDescriptor(spec, hookSpec, { optional });
+      } catch (e) {
+        if (isStopError(e)) throw e;
+        if (optional) return { ok: false, registered: false, error: e.message };
+        throw new NodeError(e.message || String(e));
+      }
+    }
+    if (!desc) return { ok: false, registered: false };
+    if (this.dryRun) {
+      return {
+        ok: true,
+        registered: false,
+        dryRun: true,
+        sidecarId: desc.sidecarId,
+        url: desc.url,
+        method: desc.method,
+        timeoutMs: desc.timeoutMs,
+      };
+    }
+    this.runtime.registerRunEndHook(desc.key, async (reason) => {
+      const meta = {
+        runId: this.runtime.runId,
+        flowId: this.runtime.flowId,
+        reason,
+        status: reason === 'stopped' ? 'stopped' : this.runtime.status,
+      };
+      if (typeof sc?.triggerRunEnd === 'function') {
+        return sc.triggerRunEnd(desc, meta);
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), desc.timeoutMs);
+      try {
+        const headers = { ...(desc.headers || {}) };
+        const init = { method: desc.method, headers, signal: controller.signal };
+        if (!['GET', 'HEAD'].includes(desc.method) && desc.body !== null) {
+          const hasCt = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+          if (desc.hasBody) {
+            if (desc.body !== undefined && typeof desc.body === 'object') {
+              init.body = JSON.stringify(desc.body);
+              if (!hasCt) headers['Content-Type'] = 'application/json';
+            } else if (desc.body !== undefined) {
+              init.body = String(desc.body);
+            }
+          } else {
+            init.body = JSON.stringify({
+              event: 'run_end',
+              sidecar_id: desc.sidecarId,
+              run_id: meta.runId || '',
+              flow_id: meta.flowId || '',
+              reason: meta.reason || 'finished',
+              status: meta.status || '',
+            });
+            if (!hasCt) headers['Content-Type'] = 'application/json';
+          }
+        }
+        const resp = await fetch(desc.url, init);
+        return { ok: resp.status >= 200 && resp.status < 400, status: resp.status, url: desc.url };
+      } finally {
+        clearTimeout(timer);
+      }
+    }, desc.name || desc.sidecarId);
+    return {
+      ok: true,
+      registered: true,
+      sidecarId: desc.sidecarId,
+      url: desc.url,
+      method: desc.method,
+      timeoutMs: desc.timeoutMs,
+    };
   }
 
   async dispatchClick(cx, cy, { button = 'left', double = false, hold = 0.04, mode = '', jitterPx = -1, fromReactor = false, occlusionPolicy = '', restoreBackground = false, fast = false, settleMs = -1, doubleGapMs = 0 } = {}) {
@@ -1160,6 +1345,7 @@ class Executor {
     let error = null;
 
     if (top) {
+      this.runtime._executorManaged = true;
       this.runtime.emit({
         type: 'run_started', flow_name: flow.name || '',
         target: title || '当前前台窗口', dry_run: this.runtime.dryRun,
@@ -1212,6 +1398,7 @@ class Executor {
       const outcome = { status, error, steps, result: scriptResult, window: ctx.window, coordRef: ctx.coordRef };
       if (top) {
         this.runtime.status = status;
+        await this.runtime.runCleanupHooks(status);
         if (error) this.runtime.emit({ type: 'log', level: 'error', message: error });
         this.runtime.emit({
           type: 'run_finished', status, error, steps,
@@ -1463,6 +1650,7 @@ class Executor {
     const outcome = { status, error, steps };
     if (top) {
       this.runtime.status = status;
+      await this.runtime.runCleanupHooks(status);
       if (error) this.runtime.emit({ type: 'log', level: 'error', message: error });
       this.runtime.emit({
         type: 'run_finished', status, error, steps,

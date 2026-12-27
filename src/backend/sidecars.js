@@ -4,23 +4,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, execFile } = require('node:child_process');
 const { nowIso, newId } = require('../shared/util');
+const {
+  VALID_HOOK_METHOD_SET,
+  sanitizeHeaders,
+  deriveBaseUrl,
+  resolveSidecarUrl,
+  buildRunEndHookDescriptor,
+} = require('../shared/sidecar-contract');
 
 const MAX_LOG_LINES = 200;
 
 function normalizeId(raw) {
   const s = String(raw || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
   return s || newId('sidecar');
-}
-
-function sanitizeHeaders(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out = {};
-  for (const [k, v] of Object.entries(raw)) {
-    const kk = String(k || '').trim();
-    if (!kk) continue;
-    out[kk] = String(v ?? '');
-  }
-  return out;
 }
 
 function sanitizeEnv(raw) {
@@ -36,6 +32,7 @@ function sanitizeEnv(raw) {
 
 function sanitizeConfig(raw, existing = null) {
   const ts = nowIso();
+  const rawEndMethod = String(raw?.on_run_end_method ?? existing?.on_run_end_method ?? 'POST').trim().toUpperCase() || 'POST';
   return {
     id: normalizeId(raw?.id || existing?.id || ''),
     name: String(raw?.name || existing?.name || '本地服务').trim() || '本地服务',
@@ -44,11 +41,15 @@ function sanitizeConfig(raw, existing = null) {
     command: String(raw?.command ?? existing?.command ?? '').trim(),
     cwd: String(raw?.cwd ?? existing?.cwd ?? '').trim(),
     env: sanitizeEnv(raw?.env !== undefined ? raw.env : existing?.env),
+    base_url: String(raw?.base_url ?? existing?.base_url ?? '').trim(),
     health_url: String(raw?.health_url ?? existing?.health_url ?? '').trim(),
     health_method: String(raw?.health_method ?? existing?.health_method ?? 'GET').trim().toUpperCase() || 'GET',
     health_headers: sanitizeHeaders(raw?.health_headers !== undefined ? raw.health_headers : existing?.health_headers),
     health_timeout_ms: Math.max(300, Math.min(30000, Number(raw?.health_timeout_ms ?? existing?.health_timeout_ms ?? 3000) || 3000)),
     startup_timeout_ms: Math.max(1000, Math.min(120000, Number(raw?.startup_timeout_ms ?? existing?.startup_timeout_ms ?? 15000) || 15000)),
+    on_run_end_url: String(raw?.on_run_end_url ?? existing?.on_run_end_url ?? '').trim(),
+    on_run_end_method: VALID_HOOK_METHOD_SET.has(rawEndMethod) ? rawEndMethod : 'POST',
+    on_run_end_timeout_ms: Math.max(200, Math.min(10000, Number(raw?.on_run_end_timeout_ms ?? existing?.on_run_end_timeout_ms ?? 2000) || 2000)),
     stop_on_exit: raw?.stop_on_exit !== undefined ? Boolean(raw.stop_on_exit) : (existing?.stop_on_exit !== false),
     created_at: existing?.created_at || ts,
     updated_at: ts,
@@ -150,6 +151,7 @@ function createSidecarStore({ dataDir, broadcast = null } = {}) {
     const rt = ensureRuntime(cfg.id);
     return {
       ...cfg,
+      url: deriveBaseUrl(cfg),
       runtime: {
         status: rt.status,
         pid: rt.pid || 0,
@@ -265,16 +267,36 @@ function createSidecarStore({ dataDir, broadcast = null } = {}) {
   async function start(idOrSpec, overrides = null) {
     const spec = resolveSpec(idOrSpec, overrides);
     const rt = ensureRuntime(spec.id);
+    const baseUrl = deriveBaseUrl(spec);
 
     if (rt.child && !rt.child.killed) {
       const health = await checkHealth(spec);
-      return { ok: true, already_running: true, pid: rt.pid, status: rt.status, health };
+      return {
+        ok: true,
+        already_running: true,
+        url: baseUrl,
+        health_url: spec.health_url || '',
+        on_run_end_url: spec.on_run_end_url || '',
+        pid: rt.pid,
+        status: rt.status,
+        health,
+      };
     }
 
     if (!spec.command) {
       const health = await checkHealth(spec);
       if (health.ok) {
-        return { ok: true, already_running: true, external: true, pid: 0, status: 'external', health };
+        return {
+          ok: true,
+          already_running: true,
+          external: true,
+          url: baseUrl,
+          health_url: spec.health_url || '',
+          on_run_end_url: spec.on_run_end_url || '',
+          pid: 0,
+          status: 'external',
+          health,
+        };
       }
       throw new Error(`本地服务「${spec.name}」未运行，且未配置启动命令`);
     }
@@ -339,6 +361,9 @@ function createSidecarStore({ dataDir, broadcast = null } = {}) {
       notify();
       return {
         ok: alive,
+        url: baseUrl,
+        health_url: '',
+        on_run_end_url: spec.on_run_end_url || '',
         pid: rt.pid,
         status: rt.status,
         health: { ok: alive, status: 0, latency_ms: 0 },
@@ -356,7 +381,15 @@ function createSidecarStore({ dataDir, broadcast = null } = {}) {
       lastHealth = await checkHealth(spec);
       if (lastHealth.ok) {
         notify();
-        return { ok: true, pid: rt.pid, status: 'running', health: lastHealth };
+        return {
+          ok: true,
+          url: baseUrl,
+          health_url: spec.health_url || '',
+          on_run_end_url: spec.on_run_end_url || '',
+          pid: rt.pid,
+          status: 'running',
+          health: lastHealth,
+        };
       }
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -364,6 +397,9 @@ function createSidecarStore({ dataDir, broadcast = null } = {}) {
     notify();
     return {
       ok: false,
+      url: baseUrl,
+      health_url: spec.health_url || '',
+      on_run_end_url: spec.on_run_end_url || '',
       pid: rt.pid,
       status: rt.status,
       health: lastHealth,
@@ -373,6 +409,7 @@ function createSidecarStore({ dataDir, broadcast = null } = {}) {
 
   async function ensure(idOrSpec, overrides = null) {
     const spec = resolveSpec(idOrSpec, overrides);
+    const baseUrl = deriveBaseUrl(spec);
     if (spec.health_url) {
       const pre = await checkHealth(spec);
       if (pre.ok) {
@@ -381,6 +418,9 @@ function createSidecarStore({ dataDir, broadcast = null } = {}) {
           ok: true,
           already_running: true,
           external: !(rt.child && !rt.child.killed),
+          url: baseUrl,
+          health_url: spec.health_url || '',
+          on_run_end_url: spec.on_run_end_url || '',
           pid: rt.pid || 0,
           status: (rt.child && !rt.child.killed) ? 'running' : 'external',
           health: pre,
@@ -388,6 +428,67 @@ function createSidecarStore({ dataDir, broadcast = null } = {}) {
       }
     }
     return start(spec);
+  }
+
+  function resolveRunEndHook(idOrSpec, hookSpec = null, { optional = false, overrides = null } = {}) {
+    let spec;
+    try {
+      spec = resolveSpec(idOrSpec, overrides);
+    } catch (e) {
+      if (optional) return null;
+      throw e;
+    }
+    return buildRunEndHookDescriptor(spec, hookSpec, { optional });
+  }
+
+  async function triggerRunEnd(hookDesc, meta = {}) {
+    if (!hookDesc || !hookDesc.url) return { ok: false, status: 0, latency_ms: 0, error: '缺少结束清理回调描述' };
+    const t0 = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(50, Math.min(10000, Number(hookDesc.timeoutMs) || 2000)));
+    try {
+      const method = String(hookDesc.method || 'POST').toUpperCase();
+      const headers = { ...(hookDesc.headers || {}) };
+      const init = { method, headers, signal: controller.signal };
+      const allowsBody = !['GET', 'HEAD'].includes(method);
+      if (allowsBody && hookDesc.body !== null) {
+        const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+        if (hookDesc.hasBody) {
+          if (hookDesc.body !== undefined && typeof hookDesc.body === 'object') {
+            init.body = JSON.stringify(hookDesc.body);
+            if (!hasContentType) headers['Content-Type'] = 'application/json';
+          } else if (hookDesc.body !== undefined) {
+            init.body = String(hookDesc.body);
+          }
+        } else {
+          init.body = JSON.stringify({
+            event: 'run_end',
+            sidecar_id: hookDesc.sidecarId || '',
+            run_id: String(meta.runId || ''),
+            flow_id: String(meta.flowId || ''),
+            reason: String(meta.reason || 'finished'),
+            status: String(meta.status || ''),
+          });
+          if (!hasContentType) headers['Content-Type'] = 'application/json';
+        }
+      }
+      const resp = await fetch(hookDesc.url, init);
+      const ok = resp.status >= 200 && resp.status < 400;
+      const latency = Date.now() - t0;
+      if (hookDesc.sidecarId) {
+        appendLog(hookDesc.sidecarId, 'system', `结束清理回调 ${method} ${hookDesc.url} -> HTTP ${resp.status} (${latency}ms, reason=${meta.reason || 'finished'})`);
+      }
+      return { ok, status: resp.status, latency_ms: latency, url: hookDesc.url, error: ok ? '' : `HTTP ${resp.status}` };
+    } catch (e) {
+      const latency = Date.now() - t0;
+      const msg = e?.name === 'AbortError' ? '结束清理回调超时' : (e?.message || String(e));
+      if (hookDesc.sidecarId) {
+        appendLog(hookDesc.sidecarId, 'stderr', `结束清理回调失败 ${hookDesc.url}: ${msg}`);
+      }
+      return { ok: false, status: 0, latency_ms: latency, url: hookDesc.url, error: msg };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function stop(id) {
@@ -446,8 +547,10 @@ function createSidecarStore({ dataDir, broadcast = null } = {}) {
     stop,
     restart,
     logs,
+    resolveRunEndHook,
+    triggerRunEnd,
     shutdown,
   };
 }
 
-module.exports = { createSidecarStore };
+module.exports = { createSidecarStore, deriveBaseUrl, resolveSidecarUrl };

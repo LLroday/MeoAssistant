@@ -1,6 +1,6 @@
 'use strict';
 
-const { inspectChecks, assertCheckResults } = require('../shared/scan-contract');
+const { inspectChecks, inspectCompiledCheck, assertCheckResults } = require('../shared/scan-contract');
 const { isStopError } = require('./primitives');
 const { evaluate, isExpr, exprSource } = require('../shared/expr');
 const { num, integer, boolean, text } = require('../shared/util');
@@ -225,6 +225,7 @@ async function buildScanChecks(ctx, items, options = {}) {
     } else {
       throw new Error(id + ' 未实现 kind ' + kind);
     }
+    if (options.still) problems.push(...inspectCompiledCheck(when, chk));
     nativeChecks.push(chk);
     specList.push({ id, item, when, kind, isNative: true });
   }
@@ -290,8 +291,8 @@ async function scanFrame(ctx, nativeChecks, opts = {}) {
     if (!ctx.host?.scan) throw new Error('当前宿主未提供画面检测');
     result = await ctx.host.scan({ ...common, mode, hwnd: win?.hwnd || 0 });
   }
-  if (!result?.results || result.ok === false) throw new Error(result?.error || '画面检测未返回结果');
-  assertCheckResults(nativeChecks, result.results);
+  if (!result?.results || result.ok === false || result.error) throw new Error(result?.error || '画面检测未返回结果');
+  assertCheckResults(nativeChecks, result.results, { exact: true, requirePixelCount: opts.requirePixelCount });
   return {
     ...result, results: scaleScanResults(result.results, sc),
     width: Number(sc?.active ? sc.refW : result.width || win?.client_width || 0),

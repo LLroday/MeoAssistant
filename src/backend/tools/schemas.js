@@ -2,6 +2,20 @@
 
 const { taskFields, taskRunFields, tableFields } = require('../../shared/auto-task-contract');
 const { acceptanceRulesSchema } = require('../../shared/acceptance');
+const { STATIC_SCAN_KINDS } = require('../../shared/scan-contract');
+const staticChecks = {
+  type: 'array',
+  description: '每条规则须启用并有唯一 id，使用 {id,kind,...} 或 {id,when:{kind,...}}。静态类型 ' +
+    STATIC_SCAN_KINDS.join(' / ') + '。例如 {id:"btn",kind:"pixels",points:"10,20,#fff,25"}。模板用 asset 指定素材库原始文件名。漏项、未知参数、缺图或像素漏采均使评测无效。',
+  items: {
+    type: 'object', required: ['id'],
+    properties: {
+      id: { type: ['string', 'number'], description: '同批唯一标识' },
+      kind: { type: 'string', enum: STATIC_SCAN_KINDS },
+      when: { type: 'object', description: '嵌套条件，与外层 kind 互斥' },
+    },
+  },
+};
 const reviewEvidence = {
   dimension_results: { type: 'object', description: '四维审查含 intent_alignment、live_correctness、performance、robustness，各项为 {status, note}。' },
   criteria_checks: { type: 'array', description: '对应目标的逐条核验结果', items: {
@@ -472,10 +486,7 @@ const TOOL_SCHEMAS = [
     reference_height: { type: 'number', description: '可选：checks/grid 坐标所属参考高度（如 1017）' },
     coord_fit: { type: 'string', description: '可选：坐标适配方式 stretch（默认）或 contain' },
     coord_inset: { type: 'object', description: '可选非负物理边距 left / top / right / bottom' },
-    checks: {
-      type: 'array',
-      description: '可选：标准 meo.scan 规则数组，如 [{ id: "btn", kind: "hsv_ratio", region: "784,792,16,16", hsvSpace: "std", hMin: 22, hMax: 52, sMin: 60, vMin: 75, minRatio: 0.25 }]',
-    },
+    checks: staticChecks,
     grid: {
       type: 'object',
       description: '可选：声明式网格矩阵配置 { rows, cols, rect?: { x, y, w, h }, corners?: { topLeft, topRight, bottomRight, bottomLeft }, originX?, originY?, stepX?, stepY?, cellSampleSize?, cells?: [[r,c],...], predicates: { [tag]: { kind?: "hsv_ratio"|"color_ratio", subRect?: [u0,v0,uw,vh]|{ dx,dy,w,h }|{ offsetX,offsetY,w,h }, anchorX?, anchorY?, sampleSize?, hMin?, hMax?, sMin?, sMax?, vMin?, vMax?, color?, tolerance?, minRatio? } } }',
@@ -926,7 +937,7 @@ const TOOL_SCHEMAS = [
       description: '离线样本列表（1~16 项），每项支持 { label?, capture_name?, file_path?, image_base64?, ui_graph_ref?: { project?, graph_id?, screen_id, ref_id? }, expected_match?: boolean, grid_assertions?: array }',
       items: { type: 'object' },
     },
-    checks: { type: 'array', description: '带唯一 id 的静态 meo.scan 数组（template / hsv_ratio / color_ratio / pixels 等）。缺图、漏项、重复或未知 kind 均为无效', items: { type: 'object' } },
+    checks: staticChecks,
     grid: {
       type: 'object', description: '使用 evaluate_scan_on_capture 的 grid 设置。只提供统计时请另配 checks 或 ocr_regions。样本 grid_assertions 可覆盖全局 assertions。',
       properties: {
@@ -958,7 +969,7 @@ const TOOL_SCHEMAS = [
     capture_name: { type: 'string', description: '可选：绑定 data/captures/ 下的离线截屏文件名' },
     file_path: { type: 'string', description: '可选：绑定本地截图文件路径' },
     ui_graph_ref: { type: 'object', description: '可选：绑定 UI 路由图谱节点参考图 { project?, graph_id?, screen_id, ref_id? }' },
-    flow_id: { type: 'string', description: '可选：注入指定任务流的 meo.opt / meo.param 与基准分辨率' },
+    flow_id: { type: 'string', description: '注入指定任务流的 meo.opt / meo.param 与基准分辨率。capture_name 选截图，meo.findImage 用 list_assets 中的原始素材文件名。名称无效或素材缺失会报错，正常未命中返回 found=false。' },
     inputs: { type: 'object', description: '可选：传入片段的 inputs 对象' },
     timeout_ms: { type: 'number', description: '超时上限（毫秒，默认 8000，最大 15000）' },
   }, ['script']),

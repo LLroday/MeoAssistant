@@ -105,6 +105,7 @@ service('sidecar.health', spec, 'Promise<object>', '执行本地服务健康检�
 service('sidecar.start', spec, 'Promise<object>', '启动本地服务。如需等待可用请调用 meo.sidecar.ensure。', 'const state = await meo.sidecar.start("worker");');
 service('sidecar.stop', { id }, ok, '停止指定本地扩展服务。', 'await meo.sidecar.stop("worker");');
 service('sidecar.logs', { id, limit: ['number', '最多返回的日志条数', 100] }, 'array', '读取指定服务的近期日志。', 'const logs = meo.sidecar.logs("worker", 10);');
+service('sidecar.onRunEnd', { idOrSpec: ['string | object', '已登记的服务 ID 或服务配置'], endpointOrOpts: ['string | object | null', '相对路径（如 /release_all）、完整 HTTP URL 或 { path?, url?, method?, headers?, body?, timeoutMs? }；留空使用服务配置的 on_run_end_url', null] }, 'Promise<{ ok, registered, sidecarId, url, method, timeoutMs, dryRun? }>', '向父进程登记本地服务的运行结束与急停清理回调。任务正常结束、报错、超时或按停止热键中止脚本线程时，由父进程兜底可靠触发且每次运行仅触发一次。', 'await meo.sidecar.onRunEnd("worker", "/release_all");');
 
 const session = group('window_session');
 session('executionMode', null, '"local" | "child_session"', '当前脚本所处的执行会话，随临时会话切换而变化。', 'meo.log(meo.executionMode);');
@@ -117,6 +118,7 @@ session('resizeWindow', { w: ['number', '客户区宽度'], h: ['number', '客�
 session('window.ensureUnblocked', { pt: ['object | null', '可选逻辑检测点 { x, y }', null], opts: opt('dismissDialogs 默认开启、attempts 默认 3。若提供 hwnd，必须与绑定窗口一致') }, 'Promise<{ ok, unblocked, reason?, dryRun? }>', '检查并尝试解除系统窗口遮挡。会影响前台，CDP 页面不支持，预演无法证明无遮挡。', 'const state = await meo.window.ensureUnblocked({ x: 40, y: 40 }, { dismissDialogs: false });');
 session('window.setKeepAwake', { enabled: ['boolean', '是否阻止自动休眠', true] }, ok, '切换本机运行期间的防休眠请求。', 'await meo.window.setKeepAwake(true);');
 session('window.getCoordSpace', {}, '{ active, sx, sy, ox?, oy?, refW?, refH? }', '查询当前基准尺寸到实际帧的缩放与偏移。', 'meo.log(meo.window.getCoordSpace());');
+session('window.toScreen', point, 'Promise<{ x, y, clientX, clientY, windowX, windowY, clientWidth, clientHeight, rx, ry, hwnd, dryRun? }>', '将逻辑/客户区坐标按当前窗口最新位置与虚拟坐标空间换算为物理屏幕坐标及客户区归一化比例 rx/ry，适合对接本地扩展服务或外部定位。', 'const pt = await meo.window.toScreen(100, 200);\nmeo.log(pt.x + "," + pt.y);');
 session('device.createBackend', { kind: ['string', require('./input-contract').deviceBackends.join(' / '), 'auto'], opts: opt('按后端传 hwnd、images、adbPath、cdpPort 等。child_session 需要嵌入方提供 bridge') }, '{ kind, capture, input?, release }', '直接使用设备后端。干跑和离线环境禁止此入口，必须在 finally 释放。优先使用绑定目标的 meo.capture 和输入接口。', 'if (!meo.dryRun) { const d = meo.device.createBackend("mock"); try { meo.log(d.kind); } finally { await d.release(); } }');
 session('device.probeBackends', { opts: opt('adbPath、cdpHost、cdpPort，默认连接本机 9222 端口') }, 'Promise<{ win32, mock, adb, browser }>', '探测 ADB 和浏览器端点是否可用。干跑与离线环境禁止探测。', 'if (!meo.dryRun) meo.log(await meo.device.probeBackends());');
 

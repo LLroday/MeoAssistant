@@ -39,7 +39,7 @@ add({
     pin('score', '相似度', 'number'), pin('count', '数量', 'number'),
   ],
   props: [
-    prop('asset', '模板图片', 'asset', '', { help: '上传图片或从截图裁剪生成素材' }),
+    prop('asset', '模板图片', 'asset', '', { help: '选择上传或裁剪后的素材库原始文件名。路径、别名和缺失素材会报错，离线回放使用同一素材库。' }),
     prop('threshold', '相似度阈值', 'number', 0.8, { min: 0.1, max: 1, step: 0.01 }),
     { ...REGION_PROP },
     prop('scales', '缩放比例', 'text', '1.0', { placeholder: '1.0 或 0.9,1.0,1.1' }),
@@ -314,7 +314,7 @@ add({
       { value: 'any', label: '任意一条命中 (ANY)' },
       { value: 'all', label: '全部条件命中 (ALL)' },
     ] }),
-    prop('checks', '条件列表', 'rules', [], { help: '仅使用每条规则的 when 条件定义' }),
+    prop('checks', '条件列表', 'rules', [], { help: '每项使用唯一 id，条件写在 when 内或直接写 kind。像素点须完整采样，容差 0~255。离线评测只提交启用的静态视觉规则。' }),
   ],
   keywords: 'multi scan batch check fast 批量 多条件 快速检测',
   aiHint: '比串联多个视觉节点快得多，仅触发一次截图与一次原生 IPC。',

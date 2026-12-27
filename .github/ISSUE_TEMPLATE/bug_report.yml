@@ -6,7 +6,7 @@ body:
     id: version
     attributes:
       label: 软件版本
-      placeholder: 例如 v1.0.0（可在「设置 → 更新与关于」查看）
+      placeholder: 例如 v1.1.0（可在「设置 → 更新与关于」查看）
     validations:
       required: true
   - type: input

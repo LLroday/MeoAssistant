@@ -36,6 +36,8 @@ function maxSemver(a, b) {
 // Forward-compatibility feature floor: detect newer engine APIs/props so shared .meobundle
 // files warn early if imported into an older MeoAssistant desktop release.
 const FEATURE_MIN_VERSIONS = [
+  { version: '1.1.0', scriptRe: /\bmeo\s*\.\s*(?:window\s*\.\s*toScreen\b|sidecar\s*\.\s*onRunEnd\b|http\s*\(\s*\{)/ },
+  { version: '1.1.0', scriptRe: /\bmeo\s*\.\s*sidecar\s*\.\s*(?:start|ensure|health)\s*\([^;]*?\b(?:base_url|on_run_end_url)\s*:/ },
   { version: '0.2.0', scriptRe: /\b(meo\s*\.\s*withOcrProfile|meo\s*\.\s*vision\s*\.\s*(?:countSlots|readText))\b/ },
   { version: '0.2.0', scriptRe: /\b(fuzzyExpected|fallbackRegions|ocrProfile|strictProfile)\s*:/ },
   { version: '0.3.0', scriptRe: /\b(meo\s*\.\s*ui\s*\.\s*(?:navigateGraph|navigateTo|sweepGridShop|selectDropdown)|meo\s*\.\s*nav\s*\.\s*(?:planCoverageRoute|farmTargets|buildTerrainGrid|createElevationSampler|focusMapRegion)|meo\s*\.\s*vision\s*\.\s*readKeyHint)\b/ },
@@ -47,9 +49,15 @@ function inferFlowMinEngineVersion(flow) {
     req = maxSemver(req, '1.0.0');
   }
   const scripts = [];
+  const sidecarNodes = new Set();
   if (typeof flow?.script === 'string' && flow.script) scripts.push(flow.script);
   for (const n of (Array.isArray(flow?.nodes) ? flow.nodes : [])) {
     const v = n?.values || {};
+    if (n?.type === 'system.sidecar' && n.id) sidecarNodes.add(n.id);
+    if (n?.type === 'system.http' && (v.silent === true || (v.timeout > 0 && v.timeout < 1) ||
+        [v.url, v.headers, v.body].some(s => typeof s === 'string' && /\{(?:=|(?:opt\.|param\.)?[a-zA-Z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*\})/.test(s)))) {
+      req = maxSemver(req, '1.1.0');
+    }
     if (n?.type === 'vision.ui_control') req = maxSemver(req, '1.0.0');
     if ((n?.type === 'code.script' || n?.type === 'code.expr_node') && typeof v.code === 'string') {
       scripts.push(v.code);
@@ -65,6 +73,7 @@ function inferFlowMinEngineVersion(flow) {
     }
   }
   for (const e of (Array.isArray(flow?.edges) ? flow.edges : [])) {
+    if (e?.sourceHandle === 'url' && sidecarNodes.has(e.source)) req = maxSemver(req, '1.1.0');
     if (e?.sourceHandle === 'consecutiveCount') req = maxSemver(req, '0.2.0');
   }
   for (const opt of (Array.isArray(flow?.options) ? flow.options : [])) {
@@ -481,7 +490,7 @@ function collectFlowReferences(flow, assetNameSet, userDataRelSet = null, allFlo
       const p = normalizeRelDataPath(m[1]);
       if (p) dataFiles.add(p);
     }
-    const scRe = /sidecar\.(?:ensure|start|stop|status|health)\s*\(\s*['"]([^'"]+)['"]/g;
+    const scRe = /\bsidecar\s*\.\s*(?:ensure|start|stop|status|health|onRunEnd)\s*\(\s*['"]([^'"]+)['"]/g;
     while ((m = scRe.exec(code)) !== null) sidecarIds.add(m[1]);
     const imgRe = /(?:findImage|registerImage)\s*\(\s*['"]([^'"]+)['"]/g;
     while ((m = imgRe.exec(code)) !== null) {
@@ -838,25 +847,44 @@ async function exportBundle({
 
   // Sidecars
   const sidecars = [];
+  const strippedSidecarFields = [];
   if (includeSidecars && sidecarStore) {
     const seenSc = new Set();
-    for (const scId of allSidecarIds) {
-      const sc = sidecarStore.get(scId);
-      if (sc && !seenSc.has(sc.id)) {
-        seenSc.add(sc.id);
-        const copy = { ...sc };
-        delete copy.runtime;
-        sidecars.push(copy);
+    const include = sc => {
+      if (!sc || seenSc.has(sc.id)) return;
+      seenSc.add(sc.id);
+      const copy = { ...sc };
+      delete copy.runtime;
+      delete copy.url; // derived from base_url / health_url on the receiving host
+      if (sanitize) {
+        const removed = [];
+        for (const field of ['env', 'health_headers']) {
+          if (Object.keys(copy[field] || {}).length) removed.push(field);
+          delete copy[field];
+        }
+        // Never turn an authenticated endpoint into a different URL by
+        // truncating its query. Require local reconfiguration instead.
+        for (const field of ['base_url', 'health_url', 'on_run_end_url']) {
+          const value = copy[field];
+          if (!value) continue;
+          let omit = true;
+          try {
+            const url = new URL(value, 'http://localhost/');
+            omit = Boolean(url.username || url.password || url.search || url.hash);
+          } catch { /* invalid URLs cannot be shared safely */ }
+          if (omit) {
+            delete copy[field];
+            removed.push(field);
+          }
+        }
+        if (removed.length) strippedSidecarFields.push({ id: sc.id, fields: removed });
       }
-    }
+      sidecars.push(copy);
+    };
+    for (const scId of allSidecarIds) include(sidecarStore.get(scId));
     if (projectId) {
       for (const sc of sidecarStore.list(projectId)) {
-        if (sc.project === projectId && !seenSc.has(sc.id)) {
-          seenSc.add(sc.id);
-          const copy = { ...sc };
-          delete copy.runtime;
-          sidecars.push(copy);
-        }
+        if (sc.project === projectId) include(sc);
       }
     }
   }
@@ -885,7 +913,8 @@ async function exportBundle({
     } catch { /* ignore */ }
   }
 
-  const minEngineVer = inferBundleMinEngineVersion(flows, minEngineVersion);
+  const usesSidecarBridge = sidecars.some(sc => sc.base_url || sc.on_run_end_url);
+  const minEngineVer = inferBundleMinEngineVersion(flows, usesSidecarBridge ? maxSemver(minEngineVersion, '1.1.0') : minEngineVersion);
   const defaultTitle = requestedAutoTaskIds.length === 1 && autoTasks[0]?.name
     ? `${autoTasks[0].name} 完整资源包`
     : (projectId && project ? `${project.name} 资源包` : `${flows[0]?.name || flows[0]?.id || '任务流'} 资源包`);
@@ -925,6 +954,7 @@ async function exportBundle({
       strip_local_paths: Boolean(sanitize && stripLocalPaths),
       excluded_runtime_files: excludedRuntimeFiles,
       stripped_local_paths: strippedLocalPaths,
+      stripped_sidecar_fields: strippedSidecarFields,
       path_warnings: pathWarnings,
     },
     flows,
