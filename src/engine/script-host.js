@@ -45,9 +45,10 @@ function asError(e) {
 }
 
 async function runScriptWorker(ctx, code, opts) {
-  const { timeoutMs = 300000, nodeId = null, inputs = {}, props = {} } = opts;
-  const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
   const origin = currentStep() || ctx.activeStepCancel;
+  // A script node lives as long as its node may: node_timeout can be far above the fallback.
+  const { timeoutMs = origin?.timeoutMs ?? 300000, nodeId = null, inputs = {}, props = {} } = opts;
+  const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
   const token = createStep(origin, ctx.runtime);
   const owner = createInputOwner(ctx);
   const methods = new Map();

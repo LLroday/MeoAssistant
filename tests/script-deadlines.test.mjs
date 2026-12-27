@@ -7,6 +7,8 @@ const { runScriptBody } = require('../src/engine/sandbox');
 const { ExecContext, Executor, RunRuntime } = require('../src/engine/executor');
 const { createRunner } = require('../src/backend/runner');
 const { StopRun } = require('../src/engine/primitives');
+const { createStep, runInStep, currentStep } = require('../src/engine/step-scope');
+const { START_TYPE, newFlow, addNode, addEdge } = require('../src/shared/flow');
 const { compileBuilderDsl, compileBuilderDslAsync } = require('../src/shared/dsl');
 
 function context(host = {}) {
@@ -126,4 +128,24 @@ test('node deadlines cancel only the overdue step, preserve explicit stop, and c
   }
   assert.equal(completed.signal.aborted, false);
   ctx.checkStop();
+});
+
+test('a script without its own limit uses the limit of the step it runs in', async () => {
+  const ctx = context();
+  const step = Object.assign(createStep(null, ctx.runtime), { timeoutMs: 600 });
+  await assert.rejects(runInStep(step, () => runScriptBody(ctx, 'await meo.sleep(3);')), /超时|timed out/);
+});
+
+test('a script node inherits node_timeout instead of the five-minute fallback', async () => {
+  let limit;
+  const host = { async key() { limit = currentStep().parent.timeoutMs; } };
+  const flow = newFlow({ name: 'long script node' });
+  const start = flow.nodes.find((n) => n.type === START_TYPE) || addNode(flow, START_TYPE);
+  const code = addNode(flow, 'code.script');
+  code.values = { ...code.values, code: 'await meo.key("x", "down");' };
+  addEdge(flow, start.id, 'out', code.id, 'in');
+  const rt = new RunRuntime({ flow, runId: 'unit', host, settings: { node_timeout: 1200 } });
+  const outcome = await new Executor(rt, host).runTop(flow);
+  assert.equal(outcome.status, 'success', outcome.error);
+  assert.equal(limit, 1200000);
 });

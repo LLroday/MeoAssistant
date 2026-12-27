@@ -1334,6 +1334,7 @@ class Executor {
           timeoutSec = Math.max(this.nodeTimeout(), Number(node.values?.timeout || 0) + 30, 300);
         }
         let result;
+        stepCancel.timeoutMs = timeoutSec * 1000;
         try {
           result = await this.withTimeout(runInStep(stepCancel, () => this.executeNode(ctx, node)), timeoutSec, stepCancel);
           if (!(result instanceof Result)) result = new Result(meta.execOutputs[0]?.id || null);
