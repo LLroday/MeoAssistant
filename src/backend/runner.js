@@ -969,6 +969,10 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         if (cs) return cs.cursorState(opts);
         return winhelper.call('cursor_state', opts || {}, 4000);
       },
+      async lastInputInfo() {
+        if (cs && typeof cs.lastInputInfo === 'function') return cs.lastInputInfo();
+        return winhelper.call('last_input_info', {}, 2500);
+      },
       async audioStart(opts = {}) {
         return winhelper.call('audio_start', opts || {}, 8000);
       },
@@ -1791,6 +1795,31 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     run.record.status = 'running';
     queueBroadcastEvent({ type: 'resumed', run_id: run.record.run_id, flow_id: run.record.flow_id });
     return true;
+  }
+
+  function toggleSentinelTrigger(runId = '', triggerId = '', enabled = true) {
+    const tid = String(triggerId || '').trim();
+    if (!tid) return { ok: false, error: '缺少 trigger_id' };
+    const id = runId || activeRunId;
+    const run = id ? runs.get(id) : currentRun();
+    if (!run || !['running', 'paused'].includes(run.record.status)) {
+      return { ok: false, error: '目标运行不存在或未处于活跃状态' };
+    }
+    const key = `sentinel.${tid}.enabled`;
+    const val = Boolean(enabled);
+    run.runtime.variables[key] = val;
+    if (run.runtime._varPushListeners) {
+      for (const fn of run.runtime._varPushListeners) {
+        try { fn(key, val); } catch { /* ignore */ }
+      }
+    }
+    queueBroadcastEvent({
+      type: 'sentinel_toggle',
+      run_id: run.record.run_id,
+      trigger_id: tid,
+      enabled: val,
+    });
+    return { ok: true, run_id: run.record.run_id, trigger_id: tid, enabled: val };
   }
 
   async function triggerHotkeyAction(action, combo = '') {
@@ -3784,6 +3813,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     activeRuns,
     hasUnfinishedRuns: () => admission.pendingCount > 0 || [...runs.values()].some(run => !run.finalized),
     listRuns,
+    toggleSentinelTrigger,
     probeWindow,
     listCdpTargets: (endpoint = '') => cdp.listTargets(endpoint),
     captureScreenshot,

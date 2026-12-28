@@ -75,6 +75,10 @@ if (workerData.session) {
   };
 }
 parentPort.on('message', async packet => {
+  if (packet.statePush) {
+    update(packet.statePush);
+    return;
+  }
   if (packet.callback) {
     update(packet.state);
     try {

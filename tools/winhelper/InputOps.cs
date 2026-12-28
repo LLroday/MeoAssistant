@@ -72,6 +72,8 @@ internal static partial class Program
         0x6F, 0x90, 0x5B, 0x5C, 0x5D, 0xA3, 0xA5,
     };
 
+    private static volatile int _lastInjectedInputTick = 0;
+
     private static bool Send(INPUT[] inputs)
     {
         if (inputs == null || inputs.Length == 0) return false;
@@ -83,6 +85,7 @@ internal static partial class Program
                 int error = Marshal.GetLastWin32Error();
                 throw new Exception(String.Format("Windows accepted {0} of {1} input events (SendInput, last error {2})", sent, inputs.Length, error));
             }
+            _lastInjectedInputTick = Environment.TickCount;
             return true;
         }
     }

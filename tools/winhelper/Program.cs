@@ -148,6 +148,7 @@ internal static partial class Program
             case "roi_diff_reset": return RoiDiffReset(p);
             case "grid_stats": return GridStatsRpc(p);
             case "cursor_state": return CursorStateRpc(p);
+            case "last_input_info": return LastInputInfoRpc();
             case "audio_start": return AudioStartRpc(p);
             case "audio_stop": return AudioStopRpc(p);
             case "audio_status": return AudioStatusRpc(p);

@@ -74,6 +74,8 @@ advanced('vision.verticalMotionProbe', { opts: opt('slot、reset、regions、sca
 advanced('vision.createOutlierFilter', { opts: opt('数值范围、突变阈值及连续确认次数，见 meo.nav.createOutlierFilter') }, '{ update, reset, value, stats }', '过滤连续测量中的孤立异常值。每个时间序列应独立创建。', 'const f = meo.vision.createOutlierFilter();\nmeo.log(f.update(12));');
 
 const rt = group('realtime_control');
+rt('lastInputAgeMs', {}, 'Promise<{ ok, lastInputAgeMs, humanIdleMs, lastInjectedAgeMs?, humanActive }>', '查询系统最近物理输入距今毫秒数并自动过滤引擎自身注入的键鼠事件，供手动伴侣模式实现人工操作让权。', 'const idle = await meo.lastInputAgeMs();\nmeo.log(idle.humanIdleMs);');
+rt('rt.runSentinelGroup', { config: ['object', '含 hz、captureMode、humanYieldMs、maxDurationSec 与 triggers[]（id/priority/intervalMs/cooldownMs/exclusive/preemptible/yieldToHuman/sensors/shouldTrigger/run）的哨兵组配置'] }, 'Promise<{ ok, name, reason, ticks, elapsedMs, triggers }>', '常驻哨兵并行触发器组：单帧广播总线供多触发器并发只读感知，按优先级仲裁唯一输入租约（支持高优安全抢占并自动释放冲突按键），内置人工输入让权守卫与独立热开关。', 'await meo.rt.runSentinelGroup({ hz: 10, maxDurationSec: 5, triggers: [{ id: "watch", priority: 50, shouldTrigger: () => false, run: async () => {} }] });');
 rt('audio.status', {}, 'Promise<{ running, mode? }>', '读取音频采集状态。采集须先调用 meo.audio.start。', 'meo.log(await meo.audio.status());');
 rt('audio.reset', { slot }, ok, '清空音频检测历史，不启动采集。', 'await meo.audio.reset("signal");');
 rt('audio.rmsSpike', { opts: opt('slot、windowMs、minDelta、minSpikeRatio、warmupFrames') }, 'Promise<{ matched, rms }>', '在已启动的音频流中检测音量突变。', 'const spike = await meo.audio.rmsSpike({ slot: "signal", windowMs: 80 });');

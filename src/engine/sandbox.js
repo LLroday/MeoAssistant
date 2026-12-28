@@ -84,6 +84,7 @@ const { ensureYawCalibration, loadYawProfile, saveYawProfile, probeYawProfile } 
 const { createRealtimeController } = lazyFunctions(() => require('./realtime-controller'));
 const { createSlotTracker } = lazyFunctions(() => require('./realtime-slot-tracker'));
 const { runOnDemand } = lazyFunctions(() => require('./realtime-standby'));
+const { runSentinelGroup } = lazyFunctions(() => require('./sentinel'));
 const { Box, createBox, computeAssetScaleForFrame } = require('./box');
 const { createDeviceBackend, probeAvailableBackends } = lazyFunctions(() => require('./device-backends'));
 const {
@@ -1992,6 +1993,12 @@ function createMeoSdk(ctx, nodeId = null) {
     const win = o.hwnd || ctx.window?.hwnd ? ctx.window : await ctx.resolveWindow?.();
     return ctx.host.cursorState({ ...o, hwnd: Number(o.hwnd || win?.hwnd || 0) });
   };
+  sdk.lastInputAgeMs = async () => {
+    await guard();
+    if (ctx.dryRun) return { ok: true, lastInputAgeMs: 999999, humanIdleMs: 999999, humanActive: false, dryRun: true };
+    requireHost('lastInputInfo');
+    return ctx.host.lastInputInfo();
+  };
   sdk.audio = {
     start: async (opts = {}) => {
       await guard();
@@ -2059,6 +2066,16 @@ function createMeoSdk(ctx, nodeId = null) {
         onHeartbeat: (hb) => {
           if (typeof ctx.emit === 'function') {
             ctx.emit({ type: 'heartbeat', source: 'realtime_standby', ...hb });
+          }
+        },
+      });
+    },
+    runSentinelGroup: (config = {}) => {
+      const c = (config && typeof config === 'object') ? config : {};
+      return runSentinelGroup(sdk, (ctx.dryRun === true) ? { ...c, dryRun: true } : c, {
+        onHeartbeat: (hb) => {
+          if (typeof ctx.emit === 'function') {
+            ctx.emit({ type: 'heartbeat', source: 'sentinel_group', ...hb });
           }
         },
       });

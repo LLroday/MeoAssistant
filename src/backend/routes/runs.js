@@ -493,6 +493,13 @@ function registerRunRoutes(router) {
     sendJson(ctx.res, 200, res);
   });
 
+  router.add('POST', /^\/api\/runs\/([^/]+)\/sentinel-toggle$/, async (ctx, match) => {
+    const runId = decodeURIComponent(match[1]);
+    const body = await ctx.body();
+    const res = ctx.services.runner.toggleSentinelTrigger(runId, body?.trigger_id, body?.enabled);
+    sendJson(ctx.res, res.ok ? 200 : 400, res);
+  });
+
   router.add('POST', /^\/api\/runs\/([^/]+)\/(stop|pause|resume)$/, async (ctx, match) => {
     const { runner } = ctx.services;
     const runId = decodeURIComponent(match[1]);

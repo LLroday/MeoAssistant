@@ -109,6 +109,7 @@ export const api = {
   stopAllRuns: () => request('/api/runs/stop-all', { method: 'POST' }),
   pauseRun: (id) => request(`/api/runs/${encodeURIComponent(id)}/pause`, { method: 'POST' }),
   resumeRun: (id) => request(`/api/runs/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+  toggleSentinelTrigger: (id, triggerId, enabled) => request(`/api/runs/${encodeURIComponent(id)}/sentinel-toggle`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ trigger_id: triggerId, enabled: Boolean(enabled) }) }),
   triggerHotkey: (action, combo = '') => request('/api/runs/hotkey', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ action, combo }) }),
   runStatus: (id) => request(`/api/runs/${encodeURIComponent(id)}`),
   runArtifacts: (id) => request(`/api/runs/${encodeURIComponent(id)}/artifacts`),

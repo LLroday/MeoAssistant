@@ -19,6 +19,53 @@ internal static partial class Program
     [DllImport("user32.dll")]
     private static extern bool GetCursorInfo(ref CURSORINFO pci);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    private static uint _lastHumanInputTick = 0;
+    private static uint _lastObservedInputTick = 0;
+
+    private static Dictionary<string, object> LastInputInfoRpc()
+    {
+        var lii = new LASTINPUTINFO();
+        lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+        if (!GetLastInputInfo(ref lii))
+            return Ok("ok", false, "lastInputAgeMs", 999999L, "humanIdleMs", 999999L, "humanActive", false);
+
+        uint now = unchecked((uint)Environment.TickCount);
+        uint lastTick = lii.dwTime;
+        uint lastAge = unchecked(now - lastTick);
+        int injTick = _lastInjectedInputTick;
+        long injAge = injTick != 0 ? (long)unchecked(now - (uint)injTick) : 999999L;
+
+        if (lastTick != _lastObservedInputTick)
+        {
+            _lastObservedInputTick = lastTick;
+            bool nearInjection = injTick != 0 && Math.Abs(unchecked((int)(lastTick - (uint)injTick))) <= 75;
+            if (!nearInjection) _lastHumanInputTick = lastTick;
+        }
+        else if (_lastHumanInputTick == 0 && (injTick == 0 || Math.Abs(unchecked((int)(lastTick - (uint)injTick))) > 75))
+        {
+            _lastHumanInputTick = lastTick;
+        }
+
+        long humanIdleMs = _lastHumanInputTick == 0 ? 999999L : (long)unchecked(now - _lastHumanInputTick);
+        return Ok(
+            "ok", true,
+            "lastInputAgeMs", (long)lastAge,
+            "humanIdleMs", humanIdleMs,
+            "lastInjectedAgeMs", injAge,
+            "humanActive", humanIdleMs < 500
+        );
+    }
+
     private const int CURSOR_SHOWING = 0x00000001;
 
     private static Dictionary<string, object> CursorStateRpc(Dictionary<string, object> p)
