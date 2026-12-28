@@ -281,6 +281,19 @@ export default function AutoTaskEditor({
                     { value: 'follow_flow', label: '默认：按各流程配置' },
                   ]}
                 />
+                {Array.isArray(draft.profiles) && draft.profiles.length > 0 && (
+                  <Select
+                    className="tiny"
+                    style={{ width: 152 }}
+                    value={draft.active_profile || ''}
+                    onChange={(e) => patchDraft({ active_profile: e.target.value })}
+                    title="切换本自动任务的命名配置预设（Profile），同队列复用不同步骤开关与参数组合"
+                    options={[
+                      { value: '', label: '预设：基础默认' },
+                      ...draft.profiles.map((p) => ({ value: p.id, label: `预设：${p.name}`, description: p.description || '' })),
+                    ]}
+                  />
+                )}
               </div>
 
               <div className="row gap-6">

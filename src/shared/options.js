@@ -1,6 +1,12 @@
 'use strict';
 
-const { num, boolean, text } = require('./util');
+const { num, boolean, text, isAssetName } = require('./util');
+
+function assetThumbnailUrl(asset) {
+  const clean = String(asset || '').trim();
+  if (!clean || !isAssetName(clean)) return '';
+  return `/media/assets/${encodeURIComponent(clean)}`;
+}
 
 const { strategyValues } = require('./catalog-extension');
 
@@ -75,6 +81,7 @@ function normalizeStrategyList(raw, fallback) {
         name,
         enabled: item.enabled !== false,
         ...strategyValues(item),
+        ...(item.asset ? { asset: String(item.asset) } : {}),
         ...(item.category ? { category: String(item.category) } : {}),
       };
     })
@@ -237,6 +244,7 @@ const { rewriteConfigRef, reclassifyFlowConfig } = require('./config-tier');
 
 module.exports = {
   VALID_OPTION_TYPES,
+  assetThumbnailUrl,
   evalShowIf,
   normalizePriorityList,
   normalizeStrategyList,

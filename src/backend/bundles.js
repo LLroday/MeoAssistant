@@ -348,6 +348,28 @@ function sanitizeAutoTaskForExport(rawTask, { stripLocalPaths = true } = {}) {
       }
     }
   }
+  if (stripLocalPaths && Array.isArray(task.profiles)) {
+    for (const prof of task.profiles) {
+      if (!prof || !prof.step_overrides || typeof prof.step_overrides !== 'object') continue;
+      for (const [sid, ov] of Object.entries(prof.step_overrides)) {
+        if (!ov || !ov.options || typeof ov.options !== 'object') continue;
+        for (const [k, v] of Object.entries(ov.options)) {
+          if (containsLocalAbsolutePath(v)) {
+            stripped.push({
+              scope: 'auto_task_profile_option',
+              task_id: task.id,
+              task_name: task.name || task.id,
+              flow_id: '',
+              key: `${prof.name || prof.id}.${sid}.${k}`,
+              label: `${task.name || task.id} [${prof.name || prof.id}] · ${k}`,
+              redacted_path: redactPathForReport(v),
+            });
+            ov.options[k] = '';
+          }
+        }
+      }
+    }
+  }
   return { task, stripped };
 }
 
@@ -535,6 +557,29 @@ function collectFlowReferences(flow, assetNameSet, userDataRelSet = null, allFlo
   for (const w of (flow.watchers || [])) {
     if (w?.handlerFlowId) subflowIds.add(String(w.handlerFlowId));
     if (w?.asset && assetNameSet.has(w.asset)) assetNames.add(w.asset);
+  }
+
+  // Option/choice/list thumbnail assets (GAP-146)
+  for (const opt of (Array.isArray(flow.options) ? flow.options : [])) {
+    if (!opt || typeof opt !== 'object') continue;
+    if (opt.asset && assetNameSet.has(opt.asset)) assetNames.add(opt.asset);
+    if (Array.isArray(opt.choices)) {
+      for (const ch of opt.choices) {
+        if (ch?.asset && assetNameSet.has(ch.asset)) assetNames.add(ch.asset);
+      }
+    }
+    if (Array.isArray(opt.default)) {
+      for (const item of opt.default) {
+        if (item?.asset && assetNameSet.has(item.asset)) assetNames.add(item.asset);
+      }
+    }
+  }
+  for (const val of Object.values(flow.option_values || {})) {
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item?.asset && assetNameSet.has(item.asset)) assetNames.add(item.asset);
+      }
+    }
   }
 
   for (const n of (flow.nodes || [])) {

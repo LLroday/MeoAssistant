@@ -146,6 +146,7 @@ export const api = {
   deleteAutoTask: (id) => request(`/api/auto-tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   duplicateAutoTask: (id, name = '') => request(`/api/auto-tasks/${encodeURIComponent(id)}/duplicate`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ name }) }),
   runAutoTask: (id, payload = {}) => request(`/api/auto-tasks/${encodeURIComponent(id)}/run`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
+  setAutoTaskProfile: (id, profileId = '') => request(`/api/auto-tasks/${encodeURIComponent(id)}/profile`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ profile_id: profileId }) }),
   resetAutoTaskCheckpoint: (id) => request(`/api/auto-tasks/${encodeURIComponent(id)}/reset-checkpoint`, { method: 'POST' }),
   stopAutoTask: (id) => request(`/api/auto-tasks/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   stopAllAutoTasks: () => request('/api/auto-tasks/stop-all', { method: 'POST' }),

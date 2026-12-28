@@ -138,10 +138,109 @@ function normalizeState(raw = {}) {
   };
 }
 
+function normalizeProfile(raw = {}) {
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  const stepOverrides = {};
+  if (src.step_overrides && typeof src.step_overrides === 'object' && !Array.isArray(src.step_overrides)) {
+    for (const [sid, rawOv] of Object.entries(src.step_overrides)) {
+      const key = String(sid || '').trim();
+      if (!key || !rawOv || typeof rawOv !== 'object' || Array.isArray(rawOv)) continue;
+      const ov = {};
+      if (rawOv.enabled !== undefined) ov.enabled = Boolean(rawOv.enabled);
+      if (rawOv.execution_mode !== undefined && STEP_EXECUTION_MODES.has(rawOv.execution_mode)) {
+        ov.execution_mode = rawOv.execution_mode;
+      }
+      if (rawOv.input_mode !== undefined && ['', 'foreground', 'background_msg', 'cdp'].includes(rawOv.input_mode)) {
+        ov.input_mode = rawOv.input_mode;
+      }
+      if (rawOv.repeat_count !== undefined) {
+        ov.repeat_count = Math.floor(clampNum(rawOv.repeat_count, 1, 99, 1));
+      }
+      if (rawOv.use_custom_options !== undefined) {
+        ov.use_custom_options = Boolean(rawOv.use_custom_options);
+      }
+      if (rawOv.options && typeof rawOv.options === 'object' && !Array.isArray(rawOv.options)) {
+        ov.options = { ...rawOv.options };
+      }
+      stepOverrides[key] = ov;
+    }
+  }
+  const execMode = TASK_EXECUTION_MODES.has(src.execution_mode) ? src.execution_mode : '';
+  return {
+    id: String(src.id || '').trim() || uid('prof'),
+    name: String(src.name || '未命名方案').trim() || '未命名方案',
+    description: String(src.description || '').trim(),
+    execution_mode: execMode,
+    step_overrides: stepOverrides,
+  };
+}
+
+function normalizeProfiles(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const p = normalizeProfile(item);
+    if (seen.has(p.id)) p.id = uid('prof');
+    seen.add(p.id);
+    out.push(p);
+  }
+  return out;
+}
+
+function resolveTaskWithProfile(task, explicitProfile = '') {
+  if (!task || typeof task !== 'object') return { task, profile: null };
+  const profiles = Array.isArray(task.profiles) ? task.profiles : [];
+  const requested = String(explicitProfile || '').trim();
+  const activeKey = requested || String(task.active_profile || '').trim();
+  if (!activeKey) return { task, profile: null };
+  const prof = profiles.find((p) => p.id === activeKey || p.name === activeKey) || null;
+  if (!prof) {
+    if (requested) throw new Error(`找不到配置预设「${requested}」`);
+    return { task, profile: null };
+  }
+  const overrides = prof.step_overrides || {};
+  const mergedSteps = (Array.isArray(task.steps) ? task.steps : []).map((s) => {
+    const ov = overrides[s.id];
+    if (!ov) return { ...s, options: { ...(s.options || {}) } };
+    const nextOptions = ov.options ? { ...(s.options || {}), ...ov.options } : { ...(s.options || {}) };
+    const hasCustomOpts = ov.use_custom_options !== undefined
+      ? ov.use_custom_options
+      : (ov.options && Object.keys(ov.options).length > 0 ? true : s.use_custom_options);
+    return {
+      ...s,
+      ...(ov.enabled !== undefined ? { enabled: ov.enabled } : {}),
+      ...(ov.execution_mode !== undefined ? { execution_mode: ov.execution_mode } : {}),
+      ...(ov.input_mode !== undefined ? { input_mode: ov.input_mode } : {}),
+      ...(ov.repeat_count !== undefined ? { repeat_count: ov.repeat_count } : {}),
+      use_custom_options: hasCustomOpts,
+      options: nextOptions,
+    };
+  });
+  return {
+    task: {
+      ...task,
+      execution_mode: prof.execution_mode && TASK_EXECUTION_MODES.has(prof.execution_mode)
+        ? prof.execution_mode
+        : task.execution_mode,
+      active_profile: prof.id,
+      steps: mergedSteps,
+    },
+    profile: prof,
+  };
+}
+
 function normalizeTask(raw = {}, now = Date.now()) {
   const src = (raw && typeof raw === 'object') ? raw : {};
   const kind = src.kind === 'sub' ? 'sub' : 'main';
   const steps = Array.isArray(src.steps) ? src.steps.map(normalizeStep) : [];
+  const profiles = normalizeProfiles(src.profiles);
+  const rawActiveProfile = String(src.active_profile || '').trim();
+  const matchedProfile = rawActiveProfile
+    ? profiles.find((p) => p.id === rawActiveProfile || p.name === rawActiveProfile)
+    : null;
+  const active_profile = matchedProfile ? matchedProfile.id : '';
   const history = Array.isArray(src.history) ? src.history.slice(0, MAX_HISTORY) : [];
   let project = String(src.project || '').trim();
   if (!project) {
@@ -163,6 +262,8 @@ function normalizeTask(raw = {}, now = Date.now()) {
     ...(src.table_batch ? { table_batch: src.table_batch } : {}),
     checkpoint: normalizeCheckpoint(src.checkpoint),
     steps,
+    profiles,
+    active_profile,
     post_action: normalizePostAction(src.post_action),
     state: normalizeState(src.state),
     history,
@@ -417,7 +518,8 @@ function createAutoTaskManager({
     return taskDefaultMode === 'child_session' ? 'child_session' : 'local';
   }
 
-  function inspectExecutionPlanSync(task, overrideMode = '', visited = new Set(), metaCache = new Map()) {
+  function inspectExecutionPlanSync(rawTask, overrideMode = '', visited = new Set(), metaCache = new Map(), profileId = '') {
+    const task = rawTask ? resolveTaskWithProfile(rawTask, profileId).task : rawTask;
     const baseTaskMode = TASK_EXECUTION_MODES.has(overrideMode)
       ? overrideMode
       : (TASK_EXECUTION_MODES.has(task?.execution_mode) ? task.execution_mode : 'local');
@@ -507,9 +609,12 @@ function createAutoTaskManager({
   }
 
   async function preview(id, opts = {}) {
-    const task = tasks.get(id);
-    if (!task) throw new Error('自动任务不存在 ' + id);
+    const rawTask = tasks.get(id);
+    if (!rawTask) throw new Error('自动任务不存在 ' + id);
+    const { task, profile } = resolveTaskWithProfile(rawTask, opts.profile || opts.profile_id || opts.profileId || '');
     const plan = await buildPlan(task, opts.execution_mode || opts.executionMode || '');
+    plan.profile_id = profile?.id || '';
+    plan.profile_name = profile?.name || '';
     if (activeExecutions.has(id)) {
       plan.can_resume = false;
       plan.issues.push('自动任务仍在执行，请等待结束后重新预演');
@@ -532,6 +637,8 @@ function createAutoTaskManager({
       exec_id: exec.exec_id,
       task_id: exec.task_id,
       task_name: exec.task_name,
+      profile_id: exec.profile_id || '',
+      profile_name: exec.profile_name || '',
       trigger_source: exec.trigger_source,
       execution_mode: exec.execution_mode || 'local',
       status: exec.status,
@@ -637,6 +744,24 @@ function createAutoTaskManager({
     return get(id);
   }
 
+  function setActiveProfile(id, profileId = '') {
+    const t = tasks.get(id);
+    if (!t) return null;
+    if (activeExecutions.has(id)) throw new Error('自动任务运行中，请先停止再切换配置预设');
+    const target = String(profileId || '').trim();
+    if (!target) {
+      t.active_profile = '';
+    } else {
+      const hit = (t.profiles || []).find((p) => p.id === target || p.name === target);
+      if (!hit) throw new Error(`找不到配置预设「${target}」`);
+      t.active_profile = hit.id;
+    }
+    t.updated_at = nowFn();
+    save();
+    emitUpdate();
+    return get(id);
+  }
+
   function hasParentCycle(taskId, candidateParentId) {
     if (!candidateParentId) return false;
     if (candidateParentId === taskId) return true;
@@ -731,12 +856,31 @@ function createAutoTaskManager({
     const src = tasks.get(id);
     if (!src) throw new Error(`自动任务不存在: ${id}`);
     const now = nowFn();
+    const stepIdMap = new Map();
+    const clonedSteps = src.steps.map((s) => {
+      const nid = uid('step');
+      stepIdMap.set(s.id, nid);
+      return { ...s, id: nid, options: { ...(s.options || {}) } };
+    });
+    const profIdMap = new Map();
+    const clonedProfiles = (src.profiles || []).map((p) => {
+      const npid = uid('prof');
+      profIdMap.set(p.id, npid);
+      const remappedOv = {};
+      for (const [oldSid, ov] of Object.entries(p.step_overrides || {})) {
+        const mappedSid = stepIdMap.get(oldSid) || oldSid;
+        remappedOv[mappedSid] = { ...ov, ...(ov.options ? { options: { ...ov.options } } : {}) };
+      }
+      return { ...p, id: npid, step_overrides: remappedOv };
+    });
     const cloned = normalizeTask({
       ...src,
       id: uid('autotask'),
       name: String(customName || '').trim() || `${src.name} (副本)`,
       enabled: false,
-      steps: src.steps.map((s) => ({ ...s, id: uid('step'), options: { ...(s.options || {}) } })),
+      steps: clonedSteps,
+      profiles: clonedProfiles,
+      active_profile: src.active_profile ? (profIdMap.get(src.active_profile) || '') : '',
       state: { run_count: 0, next_run_at: null, last_run_at: null, last_finished_at: null, last_status: '', last_error: '' },
       history: [],
       created_at: now,
@@ -1152,6 +1296,7 @@ function createAutoTaskManager({
     source = 'manual',
     dryRun = false,
     executionMode = '',
+    profile = '',
     ignoreCheckpoint = false,
     visited = new Set(),
     depth = 0,
@@ -1161,9 +1306,10 @@ function createAutoTaskManager({
   } = {}) {
     const live = tasks.get(taskId);
     // Keep the accepted plan stable. UI edits apply to the next invocation only.
-    const task = live && structuredClone({ ...live, history: [], state: undefined });
+    const rawSnapshot = live && structuredClone({ ...live, history: [], state: undefined });
     if (closed) throw new Error('自动任务管理器已关闭');
-    if (!task) throw new Error(`自动任务不存在: ${taskId}`);
+    if (!rawSnapshot) throw new Error(`自动任务不存在: ${taskId}`);
+    const { task, profile: resolvedProfile } = resolveTaskWithProfile(rawSnapshot, profile);
     if (visited.has(taskId)) {
       throw new Error(`检测到自动任务循环调用：${task.name} (${taskId})`);
     }
@@ -1190,6 +1336,8 @@ function createAutoTaskManager({
       exec_id: uid('atexec'),
       task_id: task.id,
       task_name: task.name,
+      profile_id: resolvedProfile?.id || '',
+      profile_name: resolvedProfile?.name || '',
       trigger_source: source,
       policy: inheritedPolicy || (['schedule', 'startup'].includes(source) ? conflictSettings(task) : { conflict_policy: 'fail' }),
       execution_mode: syncPlan.effective_execution_mode,
@@ -1484,6 +1632,8 @@ function createAutoTaskManager({
 
     const record = {
       exec_id: exec.exec_id,
+      profile_id: exec.profile_id || '',
+      profile_name: exec.profile_name || '',
       cycle_key: activeCycleKey,
       fingerprint: plan?.fingerprint || '',
       resume_of: choices ? plan.previous_exec_id : '',
@@ -1597,7 +1747,8 @@ function createAutoTaskManager({
     const rawOverride = parsed.execution_mode || '';
     if (rawOverride && !TASK_EXECUTION_MODES.has(rawOverride)) throw new Error('无效的 execution_mode: ' + rawOverride);
     const overrideMode = rawOverride;
-    const plan = inspectExecutionPlanSync(task, overrideMode);
+    const reqProfile = String(parsed.profile || '').trim();
+    const plan = inspectExecutionPlanSync(task, overrideMode, new Set(), new Map(), reqProfile);
     if (plan.invalid_child_session_steps.length > 0) {
       throw new Error(`自动任务「${task.name}」包含不支持子会话的任务流（${plan.invalid_child_session_steps.join('、')}），请将对应步骤设为「本机运行」或使用本机运行模式`);
     }
@@ -1605,6 +1756,7 @@ function createAutoTaskManager({
       source: source || 'manual',
       dryRun: parsed.dry_run === true,
       executionMode: overrideMode,
+      profile: reqProfile,
       ignoreCheckpoint: parsed.ignore_checkpoint === true,
       resumePlanId: parsed.resume_plan_id,
       decisions: parsed.decisions,
@@ -1777,6 +1929,7 @@ function createAutoTaskManager({
     schedulePreview,
     tableBatch: args => tableBatch({ args, storage, runner, get, create }),
     resetCheckpoint,
+    setActiveProfile,
     stop,
     stopAll,
     cancelSystemShutdown,
@@ -1791,6 +1944,9 @@ module.exports = {
   FORMAT_SINGLE,
   SCHEMA_VERSION,
   normalizeTask,
+  normalizeProfile,
+  normalizeProfiles,
+  resolveTaskWithProfile,
   normalizeStep,
   normalizeTrigger,
   normalizePostAction,

@@ -58,6 +58,19 @@ test('1.1 bridge features raise the minimum only for flows using the new contrac
   assert.equal(inferFlowMinEngineVersion(http({ timeout: 15, silent: false, body: '{"x":1}' })), '0.1.0');
 });
 
+test('1.2 universal parity features raise the minimum engine floor to 1.2.0', () => {
+  for (const script of [
+    'await meo.vision.runPipeline({ ops: [], output: { kind: "mask_ratio" } })',
+    'await meo.vision.matchTemplates([{ asset: "a.png" }])',
+    'const mod = meo.require("shared/helper");',
+    'await meo.rt.runSentinelGroup({ triggers: [] })',
+    'await meo.audio.setProcessMute(true)',
+    'await meo.ui.controlAction({ action: "invoke", name: "OK" })',
+  ]) {
+    assert.equal(inferFlowMinEngineVersion({ script }), '1.2.0', script);
+  }
+});
+
 test('default sharing removes private sidecar fields from referenced and project services without mutating either', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meo-bridge-export-'));
   try {
