@@ -84,7 +84,16 @@ internal static partial class Program
         {
             var enumType = Type.GetTypeFromCLSID(CLSID_MMDeviceEnumerator);
             enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumType);
-            int hr = enumerator.GetDefaultAudioEndpoint(0 /* eRender */, 1 /* eMultimedia */, out device);
+            int hr = 0;
+            try
+            {
+                hr = enumerator.GetDefaultAudioEndpoint(0 /* eRender */, 1 /* eMultimedia */, out device);
+            }
+            catch (COMException cex)
+            {
+                hr = cex.ErrorCode;
+                device = null;
+            }
             if (hr < 0 || device == null)
             {
                 return Ok("ok", true, "found", false, "pid", (long)targetPid, "matchedSessions", 0, "muted", false, "reason", "no_render_device");
