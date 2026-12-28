@@ -1,0 +1,102 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const winhelper = require('../src/engine/winhelper');
+const { createMeoSdk } = require('../src/engine/sandbox');
+const { RunRuntime } = require('../src/engine/executor');
+
+test('GAP-144 WGC native window capture, scan mode:"wgc", and idle trim_memory release', async () => {
+  if (process.platform !== 'win32') return;
+  let capId = 0;
+  try {
+    const status = await winhelper.call('wgc_status', {}, 5000);
+    assert.equal(status.ok, true);
+    assert.equal(typeof status.supported, 'boolean');
+
+    if (status.supported) {
+      const wins = await winhelper.call('list_windows', {}, 8000);
+      const list = Array.isArray(wins) ? wins : (Array.isArray(wins?.windows) ? wins.windows : []);
+      const target = list.find((w) => w && w.hwnd && !w.minimized && w.client_width >= 120 && w.client_height >= 120);
+      if (target) {
+        const cap = await winhelper.call('capture_client', { hwnd: target.hwnd, mode: 'wgc' }, 10000);
+        assert.ok(cap && cap.captureId > 0, 'WGC capture_client must return a valid captureId');
+        assert.ok(cap.width > 0 && cap.height > 0);
+        capId = cap.captureId;
+
+        const sc = await winhelper.call('scan', {
+          hwnd: target.hwnd,
+          mode: 'wgc',
+          ephemeral: true,
+          checks: [{ id: 'c0', kind: 'color_ratio', color: '#000000', region: '0,0,40,40', tolerance: 30 }],
+        }, 10000);
+        assert.equal(typeof sc.results?.c0?.ratio, 'number');
+
+        const memBefore = await winhelper.call('memory_stats', {}, 5000);
+        assert.equal(memBefore.wgcActive, true, 'WGC session should be active after capture');
+
+        const trimmed = await winhelper.call('trim_memory', { releaseCaptureDevices: true, keepCaptures: 0 }, 8000);
+        assert.equal(trimmed.ok, true);
+        assert.equal(trimmed.releasedWgc, true, 'trim_memory must release WGC D3D11/WinRT resources');
+        const memAfter = await winhelper.call('memory_stats', {}, 5000);
+        assert.equal(memAfter.wgcActive, false);
+        capId = 0;
+      }
+    }
+  } finally {
+    if (capId > 0) await winhelper.call('release_capture', { captureId: capId }, 3000).catch(() => {});
+    winhelper.shutdown();
+  }
+});
+
+test('GAP-144 WASAPI process mute RPC and RunRuntime auto-restore hook', async () => {
+  if (process.platform === 'win32') {
+    try {
+      const res = await winhelper.call('audio_get_process_mute', { pid: process.pid }, 5000);
+      assert.equal(res.ok, true);
+      assert.equal(res.pid, process.pid);
+      assert.equal(typeof res.found, 'boolean');
+      assert.equal(typeof res.muted, 'boolean');
+      await assert.rejects(() => winhelper.call('audio_set_process_mute', { muted: true }, 5000), /pid|hwnd/i);
+    } finally {
+      winhelper.shutdown();
+    }
+  }
+
+  // Verify RunRuntime cleanup hook auto-restores previous mute state on exit/stop
+  const calls = [];
+  const runtime = new RunRuntime({ runId: 'run_mute_test', flow: { id: 'f1' }, host: {}, dryRun: false });
+  const host = {
+    audioSetProcessMute: async (opts) => {
+      calls.push({ ...opts });
+      if (opts.autoRestore !== false) {
+        runtime.registerRunEndHook(`process_mute:${opts.pid}`, async () => {
+          calls.push({ pid: opts.pid, muted: false, volume: 0.8, restored: true });
+          return { ok: true };
+        }, 'restore');
+      }
+      return { ok: true, found: true, pid: opts.pid, muted: opts.muted, previousMuted: false, previousVolume: 0.8 };
+    },
+    audioGetProcessMute: async (opts) => ({ ok: true, found: true, pid: opts.pid, muted: true, volume: 0.8 }),
+  };
+  const { sdk } = createMeoSdk({
+    dryRun: false,
+    settings: {},
+    window: { hwnd: 1234 },
+    checkStop: () => {},
+    gate: async () => {},
+    host,
+  });
+
+  const setRes = await sdk.audio.setProcessMute(true, { pid: 4242 });
+  assert.equal(setRes.ok, true);
+  assert.equal(setRes.muted, true);
+  const getRes = await sdk.audio.getProcessMute({ pid: 4242 });
+  assert.equal(getRes.muted, true);
+
+  await runtime.runCleanupHooks('stopped');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].restored, true);
+  assert.equal(calls[1].muted, false);
+});

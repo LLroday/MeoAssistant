@@ -576,7 +576,7 @@ const SDK_CATALOG = [
     summary: '单帧并发批量评估多条实时视觉传感器（支持 pixels/color_ratio/find_color/template/diff/bar_fill/radial_fill/hsv_ratio/hsv_blobs/flash_spike），配合 mode:"fast_screen" + ephemeral:true 实现毫秒级 ROI 零拷贝感知。',
     params: [
       { name: 'rules', type: 'Array<{ id, kind, ... } | { id, when: { kind, ... } }>', desc: 'id 唯一，外层 kind 与 when 互斥。模板用 asset 原始文件名。像素点须完整采样，容差 0~255。缺模板、缺项或检测异常会报错。roi_diff 按运行、目标和采样参数隔离，切换区域重新预热。test_vision_offline 仅接受启用的静态图像条件，网格需 grid.assertions，invalid_samples 不计误报漏报。' },
-      { name: 'opts', type: '{ mode?: "auto"|"fast_screen"|"dxgi"|"screen"|"printwindow", ephemeral?: boolean, region?: string }', desc: '高频实时循环推荐 { mode: "fast_screen", ephemeral: true }（优先 DXGI 1–5ms，自动回退 DIBSection）' },
+      { name: 'opts', type: '{ mode?: "auto"|"fast_screen"|"wgc"|"wgc_hdr"|"dxgi"|"screen"|"printwindow", ephemeral?: boolean, region?: string }', desc: '高频前台循环推荐 { mode: "fast_screen", ephemeral: true }（1–5ms）；主桌面遮挡窗口高频后台推荐 { mode: "wgc", ephemeral: true }（Windows.Graphics.Capture）' },
     ],
     returns: 'Promise<{ results, capture_ms, total_ms, width, height, roi_width, roi_height }>',
     example: 'const { results, capture_ms } = await meo.scan([\n  { id: "bar", kind: "bar_fill", region: "800,1010,320,14", color: "#ffffff", tolerance: 45 },\n  { id: "ring", kind: "radial_fill", cx: 1665, cy: 1007, rInner: 30, rOuter: 38, hMin: 185, hMax: 230, sMin: 35, vMin: 55 },\n  { id: "targets", kind: "hsv_blobs", region: "260,120,1400,620", hMin: 345, hMax: 15, sMin: 55, vMin: 55, minArea: 120, minAspect: 2.2 },\n  { id: "spike", kind: "flash_spike", slot: "alert", region: "360,180,1200,660", hMin: 32, hMax: 58, sMin: 35, vMin: 78 },\n], { mode: "fast_screen", ephemeral: true });',

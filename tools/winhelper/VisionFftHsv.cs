@@ -1347,9 +1347,47 @@ internal static partial class Program
 
             bool hasOuterRegion = p.ContainsKey("region") && p["region"] != null && Convert.ToString(p["region"]).Trim().Length > 0;
             bool useDxgi = (mode == "dxgi");
+            bool useWgc = (mode == "wgc" || mode == "wgc_hdr");
             bool useFastScreen = (mode == "fast_screen" || mode == "fast" || useDxgi);
 
-            if (useFastScreen)
+            if (useWgc)
+            {
+                var info = WindowInfoOf(hwnd);
+                if (info == null) throw new Exception("目标窗口已失效");
+                int cw = Convert.ToInt32(info["client_width"]);
+                int ch = Convert.ToInt32(info["client_height"]);
+                fullW = cw;
+                fullH = ch;
+                Rectangle capRect = new Rectangle(0, 0, cw, ch);
+                if (hasOuterRegion)
+                {
+                    capRect = RegionOf(p, cw, ch);
+                    ox = 0; oy = 0;
+                }
+                else if (ephemeral && TryComputeChecksBoundingBox(rawChecks, cw, ch, out capRect))
+                {
+                    ox = capRect.X;
+                    oy = capRect.Y;
+                }
+                data = CaptureWgcRegionData(hwnd, capRect.X, capRect.Y, capRect.Width, capRect.Height, !ephemeral, true);
+                if (data == null) throw new Exception("WGC 窗口区域捕获失败: " + _wgcLastError);
+                if (!ephemeral)
+                {
+                    var bmp = new Bitmap(data.W, data.H, PixelFormat.Format32bppArgb);
+                    var bd = bmp.LockBits(new Rectangle(0, 0, data.W, data.H), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                    try
+                    {
+                        int rowBytes = data.W * 4;
+                        long dstBase = bd.Scan0.ToInt64();
+                        for (int y = 0; y < data.H; y++)
+                            Marshal.Copy(data.Bgra, y * rowBytes, new IntPtr(dstBase + (long)y * bd.Stride), rowBytes);
+                    }
+                    finally { bmp.UnlockBits(bd); }
+                    captureId = StoreCapture(bmp);
+                    lock (CaptureLock) { AttachCaptureBgraLocked(captureId, data); }
+                }
+            }
+            else if (useFastScreen)
             {
                 var info = WindowInfoOf(hwnd);
                 if (info == null) throw new Exception("目标窗口已失效");

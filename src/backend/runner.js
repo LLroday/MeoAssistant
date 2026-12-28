@@ -991,6 +991,29 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
       async audioCheck(method, opts = {}) {
         return winhelper.call(String(method || 'audio_rms_spike'), opts || {}, 5000);
       },
+      async audioSetProcessMute(opts = {}) {
+        const res = await winhelper.call('audio_set_process_mute', opts || {}, 5000);
+        if (res?.ok && res.found && res.pid > 0 && opts?.autoRestore !== false) {
+          const pid = Number(res.pid);
+          const prevMuted = Boolean(res.previousMuted);
+          const prevVolume = typeof res.previousVolume === 'number' ? res.previousVolume : undefined;
+          run.runtime.registerRunEndHook(`process_mute:${pid}`, async () => {
+            try {
+              return await winhelper.call('audio_set_process_mute', {
+                pid,
+                muted: prevMuted,
+                ...(prevVolume !== undefined ? { volume: prevVolume } : {}),
+              }, 4000);
+            } catch (e) {
+              return { ok: false, error: e?.message || String(e) };
+            }
+          }, `恢复进程 ${pid} 音量`);
+        }
+        return res;
+      },
+      async audioGetProcessMute(opts = {}) {
+        return winhelper.call('audio_get_process_mute', opts || {}, 5000);
+      },
       async drag(x1, y1, x2, y2, duration, button, meta = null) {
         const params = { x1, y1, x2, y2, duration, button };
         if (meta && meta.hwnd) params.hwnd = meta.hwnd;

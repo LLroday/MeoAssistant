@@ -81,6 +81,8 @@ rt('audio.reset', { slot }, ok, '清空音频检测历史，不启动采集。',
 rt('audio.rmsSpike', { opts: opt('slot、windowMs、minDelta、minSpikeRatio、warmupFrames') }, 'Promise<{ matched, rms }>', '在已启动的音频流中检测音量突变。', 'const spike = await meo.audio.rmsSpike({ slot: "signal", windowMs: 80 });');
 rt('audio.bandEnergy', { opts: opt('slot、freqMinHz、freqMaxHz、minBandEnergy、minBandRatio') }, 'Promise<{ matched, bandEnergy }>', '在已启动的音频流中测量指定频段能量。', 'const band = await meo.audio.bandEnergy({ freqMinHz: 500, freqMaxHz: 2500 });');
 rt('audio.templateMatch', { opts: opt('已注册的 templateKey，以及 windowMs、threshold、minRms') }, 'Promise<{ matched, score }>', '用 meo.audio.registerTemplate 登记的模板匹配当前音频窗口。', 'const sound = await meo.audio.templateMatch({ templateKey: "cue", threshold: 0.9 });');
+rt('audio.setProcessMute', { muted: ['boolean', 'true 静音，false 取消静音', true], opts: opt('可选 pid、hwnd、volume（0~1）、autoRestore（默认 true，运行结束或急停自动恢复原静音状态）') }, 'Promise<{ ok, found, pid, muted, previousMuted, volume }>', '通过 WASAPI 静音或恢复目标窗口所属进程音量，默认登记父进程清理钩子在结束或急停时自动恢复。', 'await meo.audio.setProcessMute(true);');
+rt('audio.getProcessMute', { opts: opt('可选 pid 或 hwnd，默认使用当前绑定目标窗口') }, 'Promise<{ ok, found, pid, muted, volume }>', '查询目标窗口所属进程当前的 WASAPI 音频静音状态与音量。', 'const st = await meo.audio.getProcessMute();\nmeo.log(st.muted);');
 
 const data = group('data_files');
 data('require', { modulePath: ['string', '相对于 user-data/scripts/ 的 .js 或 .json 模块路径（支持省略扩展名及模块内相对路径 ./ 或 ../）'] }, 'any', '在沙箱内同步加载项目共享脚本或配置模块（支持 CommonJS exports/module.exports、循环依赖与运行内缓存），严禁目录穿越或加载系统模块。', 'if (meo.getOpt("useModule", false)) { const mod = meo.require("common/helper"); meo.log(typeof mod); }');

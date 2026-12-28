@@ -2049,6 +2049,31 @@ function createMeoSdk(ctx, nodeId = null) {
       requireHost('audioCheck');
       return ctx.host.audioCheck('audio_template_match', opts || {});
     },
+    setProcessMute: async (muted = true, opts = {}) => {
+      await guard();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      if (ctx.dryRun) return { ok: true, dryRun: true, found: false, muted: Boolean(muted) };
+      requireHost('audioSetProcessMute');
+      const payload = {
+        muted: Boolean(muted),
+        hwnd: Number(o.hwnd || ctx.window?.hwnd || 0),
+        ...(o.pid ? { pid: integer(o.pid, 0) } : {}),
+        ...(o.volume !== undefined ? { volume: num(o.volume, 1) } : {}),
+        autoRestore: o.autoRestore !== false,
+      };
+      return ctx.host.audioSetProcessMute(payload);
+    },
+    getProcessMute: async (opts = {}) => {
+      await guard();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      if (ctx.dryRun) return { ok: true, dryRun: true, found: false, muted: false };
+      requireHost('audioGetProcessMute');
+      const payload = {
+        hwnd: Number(o.hwnd || ctx.window?.hwnd || 0),
+        ...(o.pid ? { pid: integer(o.pid, 0) } : {}),
+      };
+      return ctx.host.audioGetProcessMute(payload);
+    },
   };
   sdk.rt = {
     createController: (config = {}) => createRealtimeController(sdk, config, {
