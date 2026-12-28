@@ -16,6 +16,7 @@ const { runProgramCommand } = lazyFunctions(() => require('./program'));
 const { NodeError, StopRun, isStopError } = require('./primitives');
 const { num, integer, boolean, text } = require('../shared/util');
 const { buildScanChecks, evalWhen, scanFrame } = lazyFunctions(() => require('./scan-utils'));
+const { validatePipelineSpec, validateMatchTemplatesSpec } = require('../shared/vision-pipeline-contract');
 const {
   normalizeOcrProfile,
   extractNumber,
@@ -1569,6 +1570,141 @@ function createMeoSdk(ctx, nodeId = null) {
   sdk.vision = {
     createMapTracker: (cfg = {}) => createMapTracker(sdk, cfg),
     findEmptyRegion: (opts = {}) => findEmptyRegion(sdk, opts),
+    runPipeline: async (spec = {}, opts = {}) => {
+      await guard();
+      const s = (spec && typeof spec === 'object') ? spec : {};
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const errs = validatePipelineSpec(s);
+      if (errs.length) throw new NodeError(`vision.runPipeline 配置无效：${errs.join('；')}`);
+      if (ctx.dryRun) {
+        return {
+          ok: true, dryRun: true, kind: String(s.head.kind || s.head.type || '').toLowerCase(),
+          found: false, matched: false,
+        };
+      }
+      requireHost('visionPipeline');
+      const params = {
+        region: text(s.region !== undefined ? s.region : o.region, ''),
+        ops: Array.isArray(s.ops) ? s.ops : [],
+        head: { ...s.head },
+      };
+      let sc = null;
+      const sourceKey = text(o.sourceKey || s.sourceKey, '');
+      if (sourceKey) {
+        params.sourceKey = sourceKey;
+      } else if (o.captureId) {
+        params.captureId = integer(o.captureId, 0);
+      } else {
+        const cap = await ctx.capture(o.fresh !== false);
+        if (!cap || !cap.captureId) {
+          return { ok: false, kind: String(params.head.kind || params.head.type || '').toLowerCase(), found: false, matched: false };
+        }
+        params.captureId = cap.captureId;
+        sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+        if (sc?.active) {
+          params.region = toPhysicalRegion(params.region, sc);
+          if (params.head.scales) params.head.scales = adaptScalesParam(text(params.head.scales, '1.0'), sc);
+        }
+      }
+      const resolveTplEntry = async (entry, idx) => {
+        if (typeof entry === 'string') entry = { id: entry, name: entry, asset: entry };
+        const out = { ...entry };
+        if (out.asset) {
+          const a = await ctx.asset(String(out.asset));
+          if (!a || !a.base64) throw new NodeError(`找不到模板素材: ${out.asset}`);
+          out.image = a.base64;
+          out.templateKey = `${a.name}:${a.mtime || 0}`;
+          if (!out.id) out.id = a.name;
+          if (!out.name) out.name = a.name;
+          delete out.asset;
+        }
+        if (out.maskAsset) {
+          const ma = await ctx.asset(String(out.maskAsset));
+          if (!ma || !ma.base64) throw new NodeError(`找不到掩膜素材: ${out.maskAsset}`);
+          out.mask = ma.base64;
+          out.maskKey = `${ma.name}:${ma.mtime || 0}`;
+          delete out.maskAsset;
+        }
+        if (!out.id) out.id = `tpl_${idx}`;
+        return out;
+      };
+      if (Array.isArray(params.head.templates)) {
+        const resolvedList = [];
+        for (let i = 0; i < params.head.templates.length; i += 1) {
+          resolvedList.push(await resolveTplEntry(params.head.templates[i], i));
+        }
+        params.head.templates = resolvedList;
+      } else if (params.head.asset || params.head.maskAsset) {
+        const one = await resolveTplEntry(params.head, 0);
+        Object.assign(params.head, one);
+      }
+      const raw = await ctx.host.visionPipeline(params);
+      return toLogicalBoxResult(raw, sc);
+    },
+    matchTemplates: async (templates = [], opts = {}) => {
+      await guard();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const errs = validateMatchTemplatesSpec(templates, o);
+      if (errs.length) throw new NodeError(`vision.matchTemplates 配置无效：${errs.join('；')}`);
+      if (ctx.dryRun) {
+        return { ok: true, dryRun: true, found: false, matched: false, count: 0, evaluated: 0, best: null, matches: [] };
+      }
+      requireHost('matchTemplates');
+      const params = {
+        region: text(o.region, ''),
+        ops: Array.isArray(o.ops) ? o.ops : [],
+        applyOpsToTemplates: Boolean(o.applyOpsToTemplates),
+        feature: text(o.feature, ''),
+        grayscale: Boolean(o.grayscale),
+        threshold: num(o.threshold, 0.72),
+        scales: text(o.scales, '1.0'),
+        topK: integer(o.topK, 5),
+        earlyStopScore: num(o.earlyStopScore, 0),
+        templates: [],
+      };
+      let sc = null;
+      if (o.sourceKey) {
+        params.sourceKey = text(o.sourceKey, '');
+      } else if (o.captureId) {
+        params.captureId = integer(o.captureId, 0);
+      } else {
+        const cap = await ctx.capture(o.fresh !== false);
+        if (!cap || !cap.captureId) {
+          return { ok: false, found: false, matched: false, count: 0, evaluated: 0, best: null, matches: [] };
+        }
+        params.captureId = cap.captureId;
+        sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+        if (sc?.active) {
+          params.region = toPhysicalRegion(params.region, sc);
+          params.scales = adaptScalesParam(params.scales, sc);
+        }
+      }
+      for (let i = 0; i < templates.length; i += 1) {
+        const rawItem = typeof templates[i] === 'string'
+          ? { id: templates[i], name: templates[i], asset: templates[i] }
+          : { ...templates[i] };
+        if (rawItem.asset) {
+          const a = await ctx.asset(String(rawItem.asset));
+          if (!a || !a.base64) throw new NodeError(`找不到模板素材: ${rawItem.asset}`);
+          rawItem.image = a.base64;
+          rawItem.templateKey = `${a.name}:${a.mtime || 0}`;
+          if (!rawItem.id) rawItem.id = a.name;
+          if (!rawItem.name) rawItem.name = a.name;
+          delete rawItem.asset;
+        }
+        if (rawItem.maskAsset) {
+          const ma = await ctx.asset(String(rawItem.maskAsset));
+          if (!ma || !ma.base64) throw new NodeError(`找不到掩膜素材: ${rawItem.maskAsset}`);
+          rawItem.mask = ma.base64;
+          rawItem.maskKey = `${ma.name}:${ma.mtime || 0}`;
+          delete rawItem.maskAsset;
+        }
+        if (!rawItem.id) rawItem.id = `tpl_${i}`;
+        params.templates.push(rawItem);
+      }
+      const raw = await ctx.host.matchTemplates(params);
+      return toLogicalBoxResult(raw, sc);
+    },
     readKeyHint: (labelPattern, opts = {}) => {
       const o = (opts && typeof opts === 'object') ? opts : {};
       return readKeyHint(sdk, labelPattern, (ctx.dryRun === true) ? { ...o, dryRun: true } : o);

@@ -76,7 +76,7 @@ namespace MeoVisionPro
 
         private const int MaxSourceCount = 8;
         private const long MaxSourceBudgetBytes = 192L * 1024L * 1024L;
-        private const int MaxTemplateCount = 64;
+        private const int MaxTemplateCount = 256;
         private const long MaxTemplateBudgetBytes = 64L * 1024L * 1024L;
 
         private static readonly Dictionary<string, CachedImage> SourceCache = new Dictionary<string, CachedImage>();
@@ -153,10 +153,12 @@ namespace MeoVisionPro
                         { "onnx_directml_compiled", true },
                         { "onnx_provider_preference", GetOnnxEpPreference() },
                         { "active_onnx_providers", GetActiveOnnxProvidersSnapshot() },
-                        { "capabilities", new[] { "register_image", "match_template", "hsv_blob_analyze", "feature_match", "detect_onnx", "ocr_onnx", "ocr_onnx_status", "build_pyramid", "forward_probe", "estimate_ground_height", "vertical_motion_probe", "shm_frame", "shm_ocr", "directml_gpu", "trim_memory", "memory_stats" } },
+                        { "capabilities", new[] { "register_image", "match_template", "match_templates", "vision_pipeline", "hsv_blob_analyze", "feature_match", "detect_onnx", "ocr_onnx", "ocr_onnx_status", "build_pyramid", "forward_probe", "estimate_ground_height", "vertical_motion_probe", "shm_frame", "shm_ocr", "directml_gpu", "trim_memory", "memory_stats" } },
                     };
                 case "register_image": return RegisterImage(p);
                 case "match_template": return MatchTemplate(p);
+                case "match_templates": return MatchTemplates(p);
+                case "vision_pipeline": return VisionPipeline(p);
                 case "hsv_blob_analyze": return HsvBlobAnalyze(p);
                 case "feature_match": return FeatureMatch(p);
                 case "detect_onnx": return DetectOnnx(p);
