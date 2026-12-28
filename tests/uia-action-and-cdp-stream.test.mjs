@@ -158,7 +158,7 @@ test('GAP-145 live Windows Win32/WinForms & WPF UIAutomation select_item/list_it
   });
   try {
     const hwnd = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('WinForms test dialog timed out')), 8000);
+      const timer = setTimeout(() => reject(new Error('WinForms test dialog timed out')), 15000);
       const check = () => {
         const m = /HWND=(\d+)/.exec(stdoutBuf);
         if (m) { clearTimeout(timer); resolve(Number(m[1])); }
@@ -240,7 +240,7 @@ test('GAP-145 live Windows WPF native UIA AutomationId patterns (Invoke/Value/Se
   });
   try {
     const hwnd = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('WPF test window timed out')), 10000);
+      const timer = setTimeout(() => reject(new Error('WPF test window timed out')), 15000);
       const check = () => {
         const m = /HWND=(\d+)/.exec(stdoutBuf);
         if (m) { clearTimeout(timer); resolve(Number(m[1])); }

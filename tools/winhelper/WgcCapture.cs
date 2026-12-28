@@ -176,6 +176,15 @@ internal static partial class Program
                 out _wgcD3dDevice, out featureLevel, out _wgcD3dContext);
             if (hr < 0 || _wgcD3dDevice == IntPtr.Zero)
             {
+                // Fallback to WARP software rasterizer on headless/VM Windows machines without hardware GPU
+                const int D3D_DRIVER_TYPE_WARP = 5;
+                hr = D3D11CreateDevice(
+                    IntPtr.Zero, D3D_DRIVER_TYPE_WARP, IntPtr.Zero, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    IntPtr.Zero, 0, D3D11_SDK_VERSION,
+                    out _wgcD3dDevice, out featureLevel, out _wgcD3dContext);
+            }
+            if (hr < 0 || _wgcD3dDevice == IntPtr.Zero)
+            {
                 _wgcLastError = "WGC D3D11CreateDevice 失败: 0x" + hr.ToString("X8");
                 DisposeWgcAllLocked();
                 return false;
