@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { exec, spawn } = require('node:child_process');
+const { runProgramCommand } = require('../engine/program');
 const winhelper = require('../engine/winhelper');
 const { createScanScope } = require('../engine/scan-scope');
 const visionBackend = require('../engine/vision-backend');
@@ -1236,23 +1236,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         if (cs && typeof cs.runProgram === 'function') {
           return cs.runProgram({ command: cmd, cwd, wait, timeout });
         }
-        const env = { ...process.env, MEO_EXECUTION_MODE: 'local' };
-        if (!wait) {
-          const child = spawn(cmd, { shell: true, cwd, env, detached: true, stdio: 'ignore', windowsHide: true });
-          child.unref();
-          return { ok: true, exitCode: 0, stdout: '', stderr: '', session: 'local' };
-        }
-        return new Promise((resolve) => {
-          exec(cmd, { cwd, env, timeout: timeout * 1000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
-            resolve({
-              ok: !err,
-              exitCode: err && typeof err.code === 'number' ? err.code : (err ? -1 : 0),
-              stdout: String(stdout || '').slice(-10000),
-              stderr: String(stderr || '').slice(-5000),
-              session: 'local',
-            });
-          });
-        });
+        return runProgramCommand(cmd, { cwd, wait, timeout });
       },
       async hudUpdate(text, opts = null) {
         run.usedHud = true;

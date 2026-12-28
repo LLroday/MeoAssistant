@@ -1131,14 +1131,14 @@ const SDK_CATALOG = [
     name: 'meo.runProgram',
     category: 'window_session',
     signature: 'await meo.runProgram(command, opts = {})',
-    summary: '启动本地程序或快捷方式（在子会话模式下自动穿透到子会话内启动，不会弹到主桌面！）。',
+    summary: '在当前执行会话启动程序或快捷方式。直接调用 powershell.exe 时仅在子进程的 PSModulePath 中优先使用 Windows PowerShell 系统模块，保留自定义路径。pwsh 和其他程序照常继承环境。',
     params: [
       { name: 'command', type: 'string', desc: '可执行文件路径、快捷方式 .lnk 或命令行' },
-      { name: 'opts', type: '{ cwd?: string, wait?: boolean, timeout?: number }', desc: '默认 wait=false 异步拉起' },
+      { name: 'opts', type: '{ cwd?: string, wait?: boolean, timeout?: number }', desc: '默认 wait=false 只确认命令解释器已启动。脚本需核对退出码和输出时设 wait=true，timeout 单位秒，默认 30。' },
     ],
-    returns: 'Promise<{ ok, exitCode?, stdout? }>',
-    example: 'await meo.runProgram(meo.param.launch_cmd, { wait: false });',
-    tags: ['runProgram', '启动程序', '子会话启动'],
+    returns: 'Promise<{ ok, exitCode?, stdout?, stderr?, session?, dryRun? }>',
+    example: 'const result = await meo.runProgram(meo.param.launch_cmd, { wait: true, timeout: 30 }); if (!result.ok) throw new Error("启动或执行失败 " + result.exitCode);',
+    tags: ['runProgram', '启动程序', '子会话启动', 'PowerShell', 'PSModulePath', 'Get-FileHash'],
   },
 
   // ── nav_3d ──

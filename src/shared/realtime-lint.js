@@ -35,6 +35,16 @@ function lintRealtimeCalls(code, report) {
     if (node.type === 'CallExpression' && fn.type === 'MemberExpression') {
       const arg = node.arguments[0];
       const literal = arg?.type === 'Identifier' ? scope.get(arg.name) : arg;
+      if (fn.object?.name === 'meo' && fn.property?.name === 'runProgram') {
+        if (!arg || (literal?.type === 'Literal' && !String(literal.value ?? '').trim())) {
+          report('error', 'meo.runProgram 需要非空命令行');
+        }
+        const opts = node.arguments[1];
+        const object = opts?.type === 'Identifier' ? scope.get(opts.name) : opts;
+        if (object?.type === 'ObjectExpression' && object.properties.some(p => !p.computed && (p.key?.name || p.key?.value) === 'env')) {
+          report('warn', 'meo.runProgram 不支持 env 参数。直接启动 powershell.exe 时引擎会自动调整子进程的 PSModulePath');
+        }
+      }
       if (fn.object?.object?.name === 'meo' && fn.object.property?.name === 'audio'
           && ['registerTemplate', 'templateMatch'].includes(fn.property?.name)) {
         const props = literal?.type === 'ObjectExpression' ? literal.properties : [];

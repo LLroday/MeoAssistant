@@ -12,7 +12,7 @@ function lazyFunctions(load) {
   });
 }
 
-const { exec, spawn } = lazyFunctions(() => require('node:child_process'));
+const { runProgramCommand } = lazyFunctions(() => require('./program'));
 const { NodeError, StopRun, isStopError } = require('./primitives');
 const { num, integer, boolean, text } = require('../shared/util');
 const { buildScanChecks, evalWhen, scanFrame } = lazyFunctions(() => require('./scan-utils'));
@@ -1328,22 +1328,7 @@ function createMeoSdk(ctx, nodeId = null) {
       if (typeof ctx.host.runProgram === 'function') {
         return ctx.host.runProgram({ command: cmd, cwd, wait, timeout: timeoutSec });
       }
-      if (!wait) {
-        const child = spawn(cmd, { shell: true, cwd, detached: true, stdio: 'ignore', windowsHide: true });
-        child.unref();
-        return { ok: true, exitCode: 0, stdout: '', stderr: '' };
-      }
-      const timeout = timeoutSec * 1000;
-      return new Promise((resolve) => {
-        exec(cmd, { cwd, timeout, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
-          resolve({
-            ok: !err,
-            exitCode: err && typeof err.code === 'number' ? err.code : (err ? -1 : 0),
-            stdout: String(stdout || '').slice(-10000),
-            stderr: String(stderr || '').slice(-5000),
-          });
-        });
-      });
+      return runProgramCommand(cmd, { cwd, wait, timeout: timeoutSec });
     },
 
     // Subflow, Session, Window, AI & HTTP

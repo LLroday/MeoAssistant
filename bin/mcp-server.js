@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
+const { checkConnectionArg, createToolTransport } = require('./runtime-connection');
 const readline = require('node:readline');
 const { TOOL_SCHEMAS } = require('../src/backend/tools');
 const {
@@ -14,13 +12,12 @@ const {
 } = require('../src/shared/sdk-registry');
 const pkg = require('../package.json');
 
-const ROOT_DIR = path.resolve(__dirname, '..');
-
 function parseArgs(argv) {
   let api = process.env.MEO_ASSISTANT_API || '';
   let token = process.env.MEO_API_TOKEN || '';
   let dataDir = process.env.MEO_ASSISTANT_DATA || '';
   for (let i = 0; i < argv.length; i += 1) {
+    checkConnectionArg(argv[i], argv[i + 1]);
     if (argv[i] === '--api' && argv[i + 1]) {
       api = argv[i + 1];
       i += 1;
@@ -32,51 +29,10 @@ function parseArgs(argv) {
       i += 1;
     }
   }
-  return {
-    explicitApi: api ? api.replace(/\/+$/, '') : '',
-    explicitToken: token,
-    explicitDataDir: dataDir ? path.resolve(dataDir) : '',
-  };
+  return { api, token, dataDir };
 }
 
-const CLI_OPTS = parseArgs(process.argv.slice(2));
-
-function candidateSessionFiles() {
-  if (CLI_OPTS.explicitDataDir) {
-    return [path.join(CLI_OPTS.explicitDataDir, '.runtime-session.json')];
-  }
-  const files = [path.join(ROOT_DIR, 'data', '.runtime-session.json')];
-  const appData = process.env.APPDATA || (process.platform === 'win32' ? path.join(os.homedir(), 'AppData', 'Roaming') : '');
-  if (appData) {
-    files.push(path.join(appData, '妙妙助手', 'data', '.runtime-session.json'));
-    files.push(path.join(appData, 'meo-assistant', 'data', '.runtime-session.json'));
-  }
-  return files;
-}
-
-function discoverRuntimeSession() {
-  let best = null;
-  let bestMtime = 0;
-  for (const fp of candidateSessionFiles()) {
-    try {
-      if (!fs.existsSync(fp)) continue;
-      const st = fs.statSync(fp);
-      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      if (parsed && typeof parsed === 'object' && st.mtimeMs >= bestMtime) {
-        best = parsed;
-        bestMtime = st.mtimeMs;
-      }
-    } catch { /* ignore */ }
-  }
-  return best;
-}
-
-function resolveConnection() {
-  const session = discoverRuntimeSession();
-  const api = CLI_OPTS.explicitApi || (session?.baseUrl ? String(session.baseUrl).replace(/\/+$/, '') : 'http://127.0.0.1:8737');
-  const token = CLI_OPTS.explicitToken || (session?.token ? String(session.token) : '');
-  return { api, token };
-}
+let send;
 
 function writeJson(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
@@ -90,39 +46,24 @@ function errorReply(id, code, message) {
   return { jsonrpc: '2.0', id, error: { code, message } };
 }
 
-async function postToolOnce(conn, name, args) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (conn.token) headers['X-Meo-Token'] = conn.token;
-  // Share the desktop's bounded 140 MiB preview endpoint. All other tools
-  // retain the smaller general-purpose request limit.
-  const preview = name === 'preview_bundle';
-  return fetch(conn.api + (preview ? '/api/bundles/preview' : '/api/tools/execute'), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(preview ? {bundle: args?.bundle} : { name, args: args || {} }),
-    signal: AbortSignal.timeout(180000),
-  });
-}
-
 async function postTool(name, args) {
-  let conn = resolveConnection();
   try {
-    let resp = await postToolOnce(conn, name, args);
-    // If Electron desktop restarted with a new per-boot token, re-discover and retry once
-    if (resp.status === 401 && !CLI_OPTS.explicitToken) {
-      conn = resolveConnection();
-      resp = await postToolOnce(conn, name, args);
-    }
+    send ||= createToolTransport(parseArgs(process.argv.slice(2)));
+    // Only preview accepts the desktop's larger request limit.
+    const preview = name === 'preview_bundle';
+    const resp = await send(
+      preview ? '/api/bundles/preview' : '/api/tools/execute',
+      JSON.stringify(preview ? {bundle: args?.bundle} : { name, args: args || {} }),
+      AbortSignal.timeout(180000),
+    );
     const text = await resp.text();
     if (!resp.ok) {
       return { ok: false, error: `后端返回 HTTP ${resp.status}: ${text.slice(0, 500)}` };
     }
-    return JSON.parse(text);
+    try { return JSON.parse(text); }
+    catch { return { ok: false, error: '后端返回格式异常，请核对实例和操作记录。' }; }
   } catch (e) {
-    return {
-      ok: false,
-      error: `无法连接妙妙助手（Meo Assistant）后端 (${conn.api})：${e.message || e}。请先启动妙妙助手桌面端或后端服务。`,
-    };
+    return { ok: false, error: `妙妙助手后端请求失败，${e.message || e}` };
   }
 }
 
@@ -476,9 +417,6 @@ async function handleMessage(msg) {
   if (id === undefined || id === null) return null;
   return errorReply(id, -32601, `Unknown method: ${method}`);
 }
-
-const initConn = resolveConnection();
-process.stderr.write(`[meo-assistant-mcp] API = ${initConn.api}${initConn.token ? ' (authenticated)' : ''}\n`);
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {

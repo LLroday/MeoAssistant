@@ -4,6 +4,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
+const { windowsPowerShellEnv } = require('../shared/program-environment');
 const { app, BrowserWindow, Menu, Tray, nativeImage, shell, ipcMain, dialog, screen, session } = require('electron');
 const { startBackendServer } = require('../backend/server');
 const { createAppUpdater, REPO_URL } = require('./updater');
@@ -629,6 +630,7 @@ async function relaunchAsAdmin() {
 
   const ok = await new Promise((resolve) => {
     const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd], {
+      env: windowsPowerShellEnv(),
       windowsHide: true,
       stdio: 'ignore',
     });

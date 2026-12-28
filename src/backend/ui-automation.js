@@ -4,6 +4,7 @@ const { execFile } = require('node:child_process');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { promisify } = require('node:util');
+const { windowsPowerShellEnv } = require('../shared/program-environment');
 const wh = require('../engine/winhelper');
 const { isStopError, StopRun } = require('../engine/primitives');
 
@@ -19,7 +20,7 @@ async function readControlTree(hwnd, pid, limit, signal) {
   // block synchronously, so place it in a disposable process with a deadline.
   const { stdout } = await execute(program, ['-NoProfile', '-NonInteractive', '-MTA', '-Command', source], {
     timeout: 5500, signal, windowsHide: true, maxBuffer: 256 * 1024, encoding: 'utf8',
-    env: { ...process.env, MEO_UIA_HWND: String(hwnd), MEO_UIA_PID: String(pid), MEO_UIA_LIMIT: String(limit) },
+    env: { ...windowsPowerShellEnv(), MEO_UIA_HWND: String(hwnd), MEO_UIA_PID: String(pid), MEO_UIA_LIMIT: String(limit) },
   });
   return JSON.parse(stdout);
 }

@@ -209,7 +209,12 @@ const TOOL_SCHEMAS = [
     reason: { type: 'string', description: '本次修改原因说明（用于历史快照记录）' },
     ops: {
       type: 'array',
-      description: '操作列表，每项 op 可为 add_node / update_node / delete_node / connect / delete_edge / set_variable / delete_variable / set_options / set_params / reclassify_config / set_script / update_flow',
+      minItems: 1,
+      items: {
+        type: 'object', additionalProperties: true,
+        properties: { op: { type: 'string' }, type: { type: 'string', description: '兼容旧写法，优先使用 op' } },
+      },
+      description: '直接传操作对象数组，例如 [{"op":"set_script","script":"return 1"}]。不要把单条操作编码成字符串。op 可为 add_node / update_node / delete_node / connect / delete_edge / set_variable / delete_variable / set_options / set_params / reclassify_config / set_script / update_flow',
     },
   }, ['flow_id', 'ops']),
   schema('move_flow', '移动任务流到指定项目/文件夹，或修改其类型（main/sub/tool）与标签。', {

@@ -215,8 +215,8 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
     issues.push(issue('error', `${label}调用了 meo.sidecar.onRunEnd() 但未提供本地服务 ID 或配置`, nodeId));
   }
 
-  // Reuse the AST walk for literal input routes and realtime controllers.
-  if (/\bmeo\s*\.\s*(?:rt\s*\.\s*createController|device\s*\.\s*createBackend|audio\s*\.\s*(?:registerTemplate|templateMatch)|setInputMode)\s*\(/.test(cleaned)) {
+  // Reuse the AST walk for literal input routes, commands and realtime controllers.
+  if (/\bmeo\s*\.\s*(?:rt\s*\.\s*createController|device\s*\.\s*createBackend|audio\s*\.\s*(?:registerTemplate|templateMatch)|setInputMode|runProgram)\s*\(/.test(cleaned)) {
     lintRealtimeCalls(code, (level, message) => {
       issues.push(issue(level, label + '的 ' + (message.startsWith('meo.') ? '' : 'createController.') + message, nodeId));
     });
@@ -1060,6 +1060,9 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
           n.id,
         ));
       }
+    }
+    if (n.type === 'system.run_program' && !text(values.command).trim()) {
+      issues.push(issue('error', '运行程序需填写命令行，脚本需核对退出码时请开启等待结束', n.id));
     }
     if (n.type === 'system.schedule_run') {
       try { require('./auto-task-contract').conflictSettings(values); }
