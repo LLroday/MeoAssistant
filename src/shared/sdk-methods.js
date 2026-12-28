@@ -81,6 +81,7 @@ rt('audio.bandEnergy', { opts: opt('slot、freqMinHz、freqMaxHz、minBandEnergy
 rt('audio.templateMatch', { opts: opt('已注册的 templateKey，以及 windowMs、threshold、minRms') }, 'Promise<{ matched, score }>', '用 meo.audio.registerTemplate 登记的模板匹配当前音频窗口。', 'const sound = await meo.audio.templateMatch({ templateKey: "cue", threshold: 0.9 });');
 
 const data = group('data_files');
+data('require', { modulePath: ['string', '相对于 user-data/scripts/ 的 .js 或 .json 模块路径（支持省略扩展名及模块内相对路径 ./ 或 ../）'] }, 'any', '在沙箱内同步加载项目共享脚本或配置模块（支持 CommonJS exports/module.exports、循环依赖与运行内缓存），严禁目录穿越或加载系统模块。', 'if (meo.getOpt("useModule", false)) { const mod = meo.require("common/helper"); meo.log(typeof mod); }');
 data('readDataFile', { relPath: pathArg }, 'string | null', '读取 UTF-8 文本，文件不存在返回 null。JSON 文件需自行解析。', 'const raw = meo.readDataFile("records/daily.json");\nif (raw) meo.log(JSON.parse(raw));');
 data('writeDataFile', { relPath: pathArg, content, opts: opt('append 为 true 时追加') }, '{ ok, path, bytes }', '写入 user-data，非字符串内容按 JSON 序列化。预演不会落盘。', 'meo.writeDataFile("records/daily.json", { count: 1 });');
 data('appendDataFile', { relPath: pathArg, content }, '{ ok, path, bytes }', '在用户文件末尾追加，换行需显式传入。', 'meo.appendDataFile("records/events.txt", "done\\n");');

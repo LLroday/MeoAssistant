@@ -98,6 +98,9 @@ async function evaluate() {
     sdk.log(args.map(x => typeof x === 'object' ? JSON.stringify(x) : String(x)).join(' '), level === 'log' ? 'info' : level);
   }]));
   const sandbox = vm.createContext({ meo: sdk, inputs, props, console });
+  ctx.vmContext = sandbox;
+  ctx.scriptConsole = console;
+  ctx.scriptDeadline = deadline;
   const script = new vm.Script(
     require('../shared/script-syntax').wrapSource(source) + '(meo, inputs, props)',
     { filename: 'meoscript.js' },

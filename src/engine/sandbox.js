@@ -17,6 +17,7 @@ const { NodeError, StopRun, isStopError } = require('./primitives');
 const { num, integer, boolean, text } = require('../shared/util');
 const { buildScanChecks, evalWhen, scanFrame } = lazyFunctions(() => require('./scan-utils'));
 const { validatePipelineSpec, validateMatchTemplatesSpec } = require('../shared/vision-pipeline-contract');
+const { createModuleLoader } = lazyFunctions(() => require('./script-modules'));
 const {
   normalizeOcrProfile,
   extractNumber,
@@ -166,7 +167,26 @@ function createMeoSdk(ctx, nodeId = null) {
     set() { return false; },
   });
 
+  let moduleLoader = null;
+  const ensureModuleLoader = () => {
+    if (!moduleLoader) {
+      moduleLoader = createModuleLoader({
+        readModuleText: (relPath) => {
+          requireHost('readDataFile');
+          return ctx.host.readDataFile(relPath);
+        },
+        getSdk: () => sdk,
+        getVmContext: () => ctx.vmContext || null,
+        getConsole: () => ctx.scriptConsole || null,
+        getDeadline: () => ctx.scriptDeadline || 0,
+        checkStop: () => ctx.checkStop?.(),
+      });
+    }
+    return moduleLoader;
+  };
+
   const sdk = {
+    require: (specifier) => ensureModuleLoader().require(specifier),
     vars: varsProxy,
     opt: optProxy,
     param: paramProxy,

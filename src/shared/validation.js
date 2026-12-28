@@ -4,6 +4,7 @@ const { lintRealtimeCalls } = require('./realtime-lint');
 const { NODE_TYPES } = require('./nodes');
 const { text, isAssetName } = require('./util');
 const { inspectChecks } = require('./scan-contract');
+const { validateModuleSpecifier } = require('./script-module-contract');
 const { compile, isExpr, exprSource, referencedOptions, referencedParams } = require('./expr');
 const { hasFlowSpec } = require('./flow');
 const { validateUserCode } = require('./script-syntax');
@@ -144,6 +145,12 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
   }
 
   // 2. Classic millisecond vs second mistake: meo.sleep(500)
+  for (const m of code.matchAll(/\bmeo\s*\.\s*require\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g)) {
+    const check = validateModuleSpecifier(m[2]);
+    if (!check.ok) {
+      issues.push(issue('error', `${label}的 meo.require("${m[2]}") 无效：${check.error}`, nodeId));
+    }
+  }
   for (const m of cleaned.matchAll(/\bmeo\s*\.\s*sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)/g)) {
     const secs = Number(m[1]);
     if (secs >= 100) {
