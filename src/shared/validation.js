@@ -5,6 +5,18 @@ const { NODE_TYPES } = require('./nodes');
 const { text, isAssetName } = require('./util');
 const { inspectChecks } = require('./scan-contract');
 const { validateModuleSpecifier } = require('./script-module-contract');
+const { PIPELINE_OPS, PIPELINE_HEADS } = require('./vision-pipeline-contract');
+
+const VALID_CAPTURE_MODES = new Set([
+  'auto', 'fast_screen', 'fast', 'dxgi', 'wgc', 'wgc_hdr', 'screencast', 'background', 'bitblt', 'printwindow', 'screen',
+]);
+const VALID_UI_CONTROL_ACTIONS = new Set(['invoke', 'select_item', 'set_value', 'list_items']);
+const UI_ACTION_TYPO_HINTS = {
+  click: 'invoke', press: 'invoke', tap: 'invoke',
+  select: 'select_item', choose: 'select_item', pick: 'select_item',
+  type: 'set_value', write: 'set_value', input: 'set_value', text: 'set_value',
+  list: 'list_items', items: 'list_items', options: 'list_items',
+};
 const { compile, isExpr, exprSource, referencedOptions, referencedParams } = require('./expr');
 const { hasFlowSpec } = require('./flow');
 const { validateUserCode } = require('./script-syntax');
@@ -149,6 +161,81 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
     const check = validateModuleSpecifier(m[2]);
     if (!check.ok) {
       issues.push(issue('error', `${label}的 meo.require("${m[2]}") 无效：${check.error}`, nodeId));
+    }
+  }
+
+  // 2b. GAP-141 declarative vision pipeline & batch templates Fail-Loud static linting
+  if (/\bmeo\s*\.\s*vision\s*\.\s*runPipeline\s*\(\s*\)/.test(cleaned)) {
+    issues.push(issue('error', `${label}调用 meo.vision.runPipeline() 缺少配置对象（须含 head: { kind, ... }）`, nodeId));
+  } else if (/\bmeo\s*\.\s*vision\s*\.\s*runPipeline\s*\(\s*\{/.test(cleaned)) {
+    const pipeScope = cleaned.slice(cleaned.search(/\bmeo\s*\.\s*vision\s*\.\s*runPipeline\s*\(/));
+    if (!/\bhead\s*:/.test(pipeScope)) {
+      const hint = /\boutput\s*:\s*\{/.test(pipeScope) ? '（检测到顶层 output 对象，输出头字段名应为 head）' : '';
+      issues.push(issue('error', `${label}调用 meo.vision.runPipeline 缺少必填 head 输出头对象${hint}`, nodeId));
+    }
+    for (const om of code.matchAll(/\bop\s*:\s*['"]([^'"\r\n]+)['"]/g)) {
+      const opName = String(om[1] || '').trim().toLowerCase();
+      if (opName && !PIPELINE_OPS.includes(opName)) {
+        issues.push(issue('error', `${label}的 runPipeline 算子 op:"${om[1]}" 无效，支持：${PIPELINE_OPS.join(', ')}`, nodeId));
+      }
+    }
+    for (const hm of code.matchAll(/\bhead\s*:\s*\{[^{}]*?\b(?:kind|type)\s*:\s*['"]([^'"\r\n]+)['"]/g)) {
+      const headKind = String(hm[1] || '').trim().toLowerCase();
+      if (headKind && !PIPELINE_HEADS.includes(headKind)) {
+        issues.push(issue('error', `${label}的 runPipeline head.kind:"${hm[1]}" 无效，支持：${PIPELINE_HEADS.join(', ')}`, nodeId));
+      }
+    }
+  }
+  if (/\bmeo\s*\.\s*vision\s*\.\s*matchTemplates\s*\(\s*\)/.test(cleaned)) {
+    issues.push(issue('error', `${label}调用 meo.vision.matchTemplates() 缺少候选模板数组`, nodeId));
+  }
+
+  // 2c. GAP-143 sentinel parallel trigger group Fail-Loud static linting
+  if (/\bmeo\s*\.\s*rt\s*\.\s*runSentinelGroup\s*\(/.test(cleaned)) {
+    const inline = /\bmeo\s*\.\s*rt\s*\.\s*runSentinelGroup\s*\(\s*\{/.test(cleaned);
+    if (inline && !/\btriggers\s*:/.test(cleaned)) {
+      issues.push(issue('error', `${label}调用 meo.rt.runSentinelGroup 缺少必填 triggers 触发器数组`, nodeId));
+    }
+    if (/\bonTrigger\s*:/.test(cleaned) && !/\brun\s*:/.test(cleaned)) {
+      issues.push(issue('error', `${label}的 runSentinelGroup 触发器回调字段名应为 run（不是 onTrigger）`, nodeId));
+    }
+    if (!/\bmaxDurationSec\b/.test(cleaned) && !/\bmaxTicks\b/.test(cleaned) && !/\bctrl\s*\.\s*stop\b/.test(cleaned)) {
+      issues.push(issue('warn', `${label}调用 meo.rt.runSentinelGroup 未配置 maxDurationSec / maxTicks，哨兵将常驻直到手动停止`, nodeId));
+    }
+    for (const cm of code.matchAll(/\bcaptureMode\s*:\s*['"]([^'"\r\n]+)['"]/g)) {
+      const cap = String(cm[1] || '').trim().toLowerCase();
+      if (cap && !VALID_CAPTURE_MODES.has(cap)) {
+        issues.push(issue('error', `${label}的 captureMode:"${cm[1]}" 无效，支持：${[...VALID_CAPTURE_MODES].join(', ')}`, nodeId));
+      }
+    }
+  }
+
+  // 2d. GAP-145 native UIA/Win32 controlAction Fail-Loud static linting
+  if (/\bmeo\s*\.\s*ui\s*\.\s*controlAction\s*\(\s*\)/.test(cleaned)) {
+    issues.push(issue('error', `${label}调用 meo.ui.controlAction() 缺少参数对象（须含 action 与控件选择器）`, nodeId));
+  } else {
+    for (const cm of code.matchAll(/\bmeo\s*\.\s*ui\s*\.\s*controlAction\s*\(\s*\{([^{}]*)\}\s*\)/g)) {
+      const body = cm[1] || '';
+      const actM = body.match(/\baction\s*:\s*['"]([^'"\r\n]+)['"]/);
+      if (actM) {
+        const act = actM[1].trim().toLowerCase();
+        if (!VALID_UI_CONTROL_ACTIONS.has(act)) {
+          const sug = UI_ACTION_TYPO_HINTS[act];
+          issues.push(issue('error', `${label}的 meo.ui.controlAction action:"${actM[1]}" 无效${sug ? `（应改为 "${sug}"）` : ''}，仅支持：invoke / select_item / set_value / list_items`, nodeId));
+        } else {
+          if (act === 'select_item' && !/\b(index|value)\s*:/.test(body)) {
+            issues.push(issue('error', `${label}的 meo.ui.controlAction(select_item) 必须提供 index 或 value`, nodeId));
+          }
+          if (act === 'set_value' && !/\bvalue\s*:/.test(body)) {
+            issues.push(issue('error', `${label}的 meo.ui.controlAction(set_value) 必须提供 value`, nodeId));
+          }
+        }
+      } else if (!/\baction\b/.test(body)) {
+        issues.push(issue('error', `${label}调用 meo.ui.controlAction 缺少必填 action（invoke / select_item / set_value / list_items）`, nodeId));
+      }
+      if (!/\b(automationId|name|controlType|className)\b/.test(body)) {
+        issues.push(issue('error', `${label}调用 meo.ui.controlAction 至少需要提供 automationId / name / controlType / className 之一`, nodeId));
+      }
     }
   }
   for (const m of cleaned.matchAll(/\bmeo\s*\.\s*sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)/g)) {
@@ -940,6 +1027,11 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
     }
   };
 
+  const rawCapMode = String(flow.settings?.capture_mode || '').trim().toLowerCase();
+  if (rawCapMode && !VALID_CAPTURE_MODES.has(rawCapMode)) {
+    issues.push(issue('error', `流程设置 capture_mode="${flow.settings.capture_mode}" 无效，支持：${[...VALID_CAPTURE_MODES].join(', ')}`, null));
+  }
+
   // Script-mode flow validation
   if (flow.mode === 'script') {
     const code = String(flow.script || '');
@@ -1086,6 +1178,24 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
         if (values[key] != null && (typeof values[key] !== 'string' || values[key].length > 128)) {
           issues.push(issue('error', key + ' 应为不超过 128 字的字符串', n.id));
         }
+      }
+    }
+    if (n.type === 'vision.ui_control_action') {
+      if (!text(flow.target?.window_title).trim() || flow.settings?.execution_mode === 'child_session' || flow.settings?.input_mode === 'cdp') {
+        issues.push(issue('error', '控件操作必须明确 window_title 并使用非 CDP 本机会话', n.id));
+      }
+      const act = text(values.action).trim().toLowerCase();
+      if (!isExpr(values.action) && !VALID_UI_CONTROL_ACTIONS.has(act)) {
+        issues.push(issue('error', `控件操作 action="${values.action || ''}" 无效，仅支持 invoke / select_item / set_value / list_items`, n.id));
+      }
+      if (!text(values.automationId).trim() && !text(values.name).trim() && !text(values.controlType).trim() && !text(values.className).trim()) {
+        issues.push(issue('error', '控件操作至少填写 automationId、name、controlType 或 className 之一', n.id));
+      }
+      if (!isExpr(values.action) && act === 'select_item' && !text(values.value).trim() && (values.index === '' || values.index === null || values.index === undefined)) {
+        issues.push(issue('error', '控件操作 select_item 必须填写 value 或 index', n.id));
+      }
+      if (!isExpr(values.action) && act === 'set_value' && (values.value === undefined || values.value === null)) {
+        issues.push(issue('error', '控件操作 set_value 必须填写 value', n.id));
       }
     }
     if (n.type === 'vision.multi_check' || n.type === 'control.reactor') {

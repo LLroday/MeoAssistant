@@ -29,6 +29,44 @@ add({
 });
 
 add({
+  type: 'vision.ui_control_action', title: '操作窗口控件', category: '图像识别', icon: 'mouse-pointer-click',
+  description: '通过原生 UI Automation 与 Win32 控件消息对本机桌面窗口控件执行点击、读取下拉列表、选中项或写值（兼容现代 UIA 与传统 Win32/WinForms 及 #32770 模态子对话框）。',
+  execOutputs: [exec('done', '执行完成'), exec('not_found', '未找到/失败')],
+  dataInputs: [pin('value', '写入/选项值', 'string', null)],
+  dataOutputs: [
+    pin('ok', '成功', 'boolean'),
+    pin('found', '找到控件', 'boolean'),
+    pin('selectedIndex', '选中序号', 'number'),
+    pin('selectedValue', '选中文本', 'string'),
+    pin('items', '选项列表', 'json'),
+    pin('method', '执行通道', 'string'),
+    pin('matchCount', '匹配数', 'number'),
+  ],
+  props: [
+    prop('action', '控件动作', 'select', 'invoke', {
+      options: [
+        { value: 'invoke', label: '触发按钮 (invoke)' },
+        { value: 'list_items', label: '读取下拉/列表项 (list_items)' },
+        { value: 'select_item', label: '选中列表项 (select_item)' },
+        { value: 'set_value', label: '写入文本值 (set_value)' },
+      ],
+      help: '选择要对目标控件执行的原生动作类型',
+    }),
+    prop('automationId', '控件标识 (AutomationId)', 'text', '', { help: '优先填写稳定的 AutomationId（可先用 inspect_ui_controls 查看）' }),
+    prop('name', '控件名称 (Name)', 'text', '', { help: '控件显示名称或文本' }),
+    prop('controlType', '控件类型 (ControlType)', 'text', '', { placeholder: '如 Button / ComboBox / Edit', help: '可选，如 Button、ComboBox、Edit' }),
+    prop('className', '窗口类名 (ClassName)', 'text', '', { placeholder: '支持 * 通配符，如 WindowsForms*.COMBOBOX.*', help: '可选，支持 * 通配符匹配原生控件类名' }),
+    prop('value', '目标值 / 写入文本', 'text', '', { help: 'set_value 必填写入文本；select_item 按项文本选中时填写' }),
+    prop('index', '列表项序号 (0起)', 'text', '', { placeholder: '留空则按文本 value 匹配', help: 'select_item 按 0 基序号选中时填写（与 value 二选一）' }),
+    prop('matchIndex', '同名消歧序号 (-1=必须唯一)', 'number', -1, { min: -1, max: 31, step: 1, help: '默认 -1 要求唯一匹配；存在多个同类控件时可指定 0 基下标' }),
+    prop('includeChildDialogs', '扫描同进程子对话框 (#32770)', 'bool', false, { help: '开启后同步扫描同进程弹出的可见原生模态子对话框' }),
+  ],
+  keywords: 'Windows UI Automation UIA Win32 ComboBox invoke select_item set_value list_items 控件 下拉框 按钮 写入',
+  doc: '仅支持本机非 CDP 桌面窗口。试运行跳过实际操作并返回 dryRun。多匹配且 matchIndex=-1 时会走未找到/失败出口避免误操作。',
+  aiHint: '先用 inspect_ui_controls 探测目标窗口属性；优先用 automationId 或精确 controlType+name 定位。',
+});
+
+add({
   type: 'vision.find_image', title: '查找图片', category: '图像识别', icon: 'scan',
   description: '在目标窗口画面中查找模板图片，输出是否找到、坐标和相似度。',
   execInput: false,

@@ -64,6 +64,7 @@ function inferFlowMinEngineVersion(flow) {
       req = maxSemver(req, '1.1.0');
     }
     if (n?.type === 'vision.ui_control') req = maxSemver(req, '1.0.0');
+    if (n?.type === 'vision.ui_control_action') req = maxSemver(req, '1.2.0');
     if ((n?.type === 'code.script' || n?.type === 'code.expr_node') && typeof v.code === 'string') {
       scripts.push(v.code);
     }

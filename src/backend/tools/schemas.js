@@ -248,7 +248,7 @@ const TOOL_SCHEMAS = [
   schema('update_flow_settings', '更新任务流的运行设置（settings，含 execution_mode: local|child_session、input_mode、防遮挡穿透 occlusion_policy、拟人化 humanize、CDP 地址等）、supports_child_session、AI 监督配置或中断监视器。', {
     flow_id: { type: 'string', description: '任务流 ID' },
     supports_child_session: { type: 'boolean', description: '可选：是否支持 Windows 子会话后台运行' },
-    settings: { type: 'object', description: '运行设置（如 execution_mode: local|child_session, input_mode: foreground|cdp|background_msg, occlusion_policy: penetrate_msg|topmost_raise|skip_error|ignore, humanize: { mode: inherit|off|light|medium|heavy|custom, ... }, cdp_endpoint, step_delay_ms, capture_mode, node_timeout）' },
+    settings: { type: 'object', description: '运行设置（如 execution_mode: local|child_session, input_mode: foreground|cdp|background_msg, occlusion_policy: penetrate_msg|topmost_raise|skip_error|ignore, humanize: { mode: inherit|off|light|medium|heavy|custom, ... }, cdp_endpoint, step_delay_ms, capture_mode: auto|fast_screen|dxgi|wgc|wgc_hdr|screencast|background|bitblt|printwindow|screen, node_timeout）' },
     supervisor: { type: 'object', description: '流程级 AI 监督覆写配置' },
     watchers: { type: 'array', description: '中断监视器列表' },
   }, ['flow_id']),
@@ -661,6 +661,24 @@ const TOOL_SCHEMAS = [
     hwnd: { type: 'integer', minimum: 1 }, process_id: { type: 'integer', minimum: 1 },
     max_results: { type: 'integer', minimum: 1, maximum: 100 },
   }, ['hwnd']),
+  schema('ui_control_action', '对本机指定 HWND 的原生桌面控件执行操作（invoke 触发按钮 / list_items 枚举列表 / select_item 选中下拉项 / set_value 写输入框），双轨支持现代 UIA 与传统 Win32/WinForms 及 #32770 模态子对话框。', {
+    hwnd: { type: 'integer', minimum: 1, description: '目标窗口句柄 HWND（通过 list_windows 获取）' },
+    process_id: { type: 'integer', minimum: 1, description: '可选：目标进程 PID 二次校验' },
+    action: { type: 'string', enum: ['invoke', 'select_item', 'set_value', 'list_items'], description: '控件动作类型' },
+    automationId: { type: 'string', description: '可选：UIA AutomationId' },
+    name: { type: 'string', description: '可选：控件名称/显示文本' },
+    controlType: { type: 'string', description: '可选：Button / ComboBox / Edit 等' },
+    className: { type: 'string', description: '可选：原生窗口类名，支持 * 通配符' },
+    value: { type: 'string', description: 'set_value 写入文本，或 select_item 按文本匹配项' },
+    index: { type: 'integer', minimum: 0, description: 'select_item 按 0 基序号选中项' },
+    matchIndex: { type: 'integer', minimum: -1, description: '命中多个控件时显式消歧下标，默认 -1 拒绝歧义' },
+    includeChildDialogs: { type: 'boolean', description: '是否同步扫描同进程可见 #32770 子对话框（默认 false）' },
+  }, ['hwnd', 'action']),
+  schema('toggle_sentinel_trigger', '对正在运行中的哨兵并行触发器组（meo.rt.runSentinelGroup）实时热切换单个触发器的启停状态，不中断主运行。', {
+    run_id: { type: 'string', description: '运行中的任务流 run_id' },
+    trigger_id: { type: 'string', description: '哨兵组内触发器的唯一 id' },
+    enabled: { type: 'boolean', description: 'true 启用，false 暂停该触发器' },
+  }, ['run_id', 'trigger_id', 'enabled']),
   schema('review_bundle_export', '导出审查，恰选一个范围，返回去重图片和风险位置。指定 image_sha256 可查看单个原图，可能含个人信息，请先核实权限。', {
     ...bundleScope, image_sha256: {type:'string'},
   }),
@@ -693,10 +711,14 @@ const TOOL_SCHEMAS = [
   schema('delete_auto_task', '删除指定自动任务。', {
     task_id: { type: 'string', description: '自动任务 ID' },
   }, ['task_id']),
-  schema('run_auto_task', '建议先 plan_only=true 只读预演。补跑需使用预演返回的最新 plan_id 和逐项核实决定。实跑 wait=true 时等待完成。', {
+  schema('run_auto_task', '建议先 plan_only=true 只读预演。补跑需使用预演返回的最新 plan_id 和逐项核实决定。实跑 wait=true 时等待完成。支持通过 profile 指定本次使用的命名预设。', {
     task_id: { type: 'string', description: '自动任务 ID' },
     ...taskRunFields,
   }, ['task_id']),
+  schema('set_auto_task_profile', '切换指定自动任务队列当前激活的命名配置预设（active_profile）；传空字符串恢复基础默认配置。', {
+    task_id: { type: 'string', description: '自动任务 ID（autotask_xxxx）' },
+    profile_id: { type: 'string', description: '预设 ID 或名称；传空字符串 "" 恢复基础默认配置' },
+  }, ['task_id', 'profile_id']),
   schema('generate_flow_from_demo', '从已录制示教的动作和视觉信号生成可编辑蓝图。默认只预览，候选规则仍待验证。可另选独立示教复测。不会执行。', {
     demo_id: { type: 'string' }, name: { type: 'string' },
     steps: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'object', required: ['event_idx', 'sensor'], properties: {
@@ -1059,7 +1081,8 @@ const MUTATING = new Set([
   'complete_agent_task', 'submit_review_result', 'promote_collection_item', 'save_extracted_config',
   'start_live_debug', 'record_debug_round', 'complete_live_debug',
   'save_asset_from_capture', 'connect_child_session', 'start_demo_recording', 'stop_demo_recording', 'save_baseline_benchmark',
-  'create_auto_task', 'update_auto_task', 'delete_auto_task', 'run_auto_task',
+  'create_auto_task', 'update_auto_task', 'delete_auto_task', 'run_auto_task', 'set_auto_task_profile',
+  'ui_control_action', 'toggle_sentinel_trigger',
   'create_ui_graph', 'update_ui_graph', 'delete_ui_graph', 'upsert_ui_screen', 'save_ui_screen_ref', 'merge_ui_screens', 'delete_ui_screen', 'upsert_ui_edge', 'delete_ui_edge', 'start_ui_graph_recording', 'stop_ui_graph_recording',
 ]);
 

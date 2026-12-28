@@ -59,7 +59,7 @@ const TOOL_GROUPS = {
     label: '实机运行、盯屏与历史回滚',
     desc: '启动/暂停/停止任务流、watch_run 实时盯屏截图、性能画像、实机自愈会话与历史快照回滚',
     tools: [
-      'run_flow', 'watch_run', 'capture_run_screenshot', 'pause_run', 'resume_run', 'stop_run',
+      'run_flow', 'watch_run', 'capture_run_screenshot', 'pause_run', 'resume_run', 'stop_run', 'toggle_sentinel_trigger',
       'get_run', 'get_run_perf', 'get_run_report',
       'start_live_debug', 'get_live_debug_session', 'record_debug_round', 'complete_live_debug',
       'list_flow_history', 'restore_flow_history', 'request_review', 'list_reviews', 'apply_review',
@@ -71,7 +71,7 @@ const TOOL_GROUPS = {
     desc: 'explore_action 试探操作、probe_action_effect 因果测速、test_vision_offline 多图正负样本批测、eval_flow_snippet 只读脚本沙盒试跑、evaluate_scan_on_capture 单图校验、save_asset_from_capture 无损切图与素材袋读取',
     tools: [
       'explore_action', 'probe_action_effect', 'test_vision_offline', 'eval_flow_snippet', 'evaluate_scan_on_capture', 'save_asset_from_capture',
-      'probe_window_background', 'list_cdp_targets', 'inspect_ui_controls', 'compare_flow_offline',
+      'probe_window_background', 'list_cdp_targets', 'inspect_ui_controls', 'ui_control_action', 'compare_flow_offline',
       'list_collections', 'get_collection', 'promote_collection_item', 'save_extracted_config',
     ],
   },
@@ -114,7 +114,7 @@ const TOOL_GROUPS = {
     label: '自动任务队列与 Windows 子会话',
     desc: '创建/编排一条龙自动任务队列、触发运行与管理 Windows 隔离真后台子会话',
     tools: [
-      'list_auto_tasks', 'create_auto_task', 'update_auto_task', 'delete_auto_task', 'run_auto_task', 'table_batch',
+      'list_auto_tasks', 'create_auto_task', 'update_auto_task', 'delete_auto_task', 'run_auto_task', 'set_auto_task_profile', 'table_batch',
       'get_child_session_status', 'connect_child_session',
     ],
   },
@@ -173,8 +173,10 @@ const LIVE_EXEC_TOOLS = new Set([
   'pause_run',
   'resume_run',
   'stop_run',
+  'toggle_sentinel_trigger',
   'explore_action',
   'probe_action_effect',
+  'ui_control_action',
   'test_ui_route',
   'run_auto_task',
   'connect_child_session',

@@ -44,6 +44,46 @@ HANDLERS['vision.ui_control'] = async (ctx, node, p) => {
   return new Result(null, output);
 };
 
+HANDLERS['vision.ui_control_action'] = async (ctx, node, p, inputs) => {
+  if (!ctx.flow.target?.window_title?.trim() || !ctx.windowTitle() || ctx.isChildSession || ctx.effectiveInputMode() === 'cdp') {
+    throw new NodeError('控件操作需要明确绑定本机非 CDP 目标窗口');
+  }
+  const action = text(p.action, 'invoke').trim().toLowerCase();
+  const value = (inputs?.value !== undefined && inputs?.value !== null) ? String(inputs.value) : text(p.value, '');
+  const rawIdx = p.index !== undefined && p.index !== null && String(p.index).trim() !== '' ? Number(p.index) : undefined;
+  if (ctx.dryRun) {
+    return new Result('done', {
+      ok: true, found: true, dryRun: true, action, method: 'dry_run',
+      selectedIndex: -1, selectedValue: '', items: [], matchCount: 1,
+    });
+  }
+  const win = await ctx.requireWindow();
+  const res = await ctx.host.uiControlAction({
+    hwnd: win.hwnd,
+    process_id: win.pid,
+    action,
+    automationId: text(p.automationId, '').trim(),
+    name: text(p.name, '').trim(),
+    controlType: text(p.controlType, '').trim(),
+    className: text(p.className, '').trim(),
+    value,
+    ...(rawIdx !== undefined && Number.isInteger(rawIdx) && rawIdx >= 0 ? { index: rawIdx } : {}),
+    matchIndex: integer(p.matchIndex, -1),
+    includeChildDialogs: boolean(p.includeChildDialogs, false),
+  }, ctx.activeStepCancel?.signal);
+  ctx.checkStop();
+  const succeeded = Boolean(res?.ok && res?.found);
+  return new Result(succeeded ? 'done' : 'not_found', {
+    ok: Boolean(res?.ok),
+    found: Boolean(res?.found),
+    selectedIndex: Number.isInteger(res?.selectedIndex) ? res.selectedIndex : -1,
+    selectedValue: text(res?.selectedValue, ''),
+    items: Array.isArray(res?.items) ? res.items : [],
+    method: text(res?.method, ''),
+    matchCount: integer(res?.matchCount, 0),
+  });
+};
+
 HANDLERS['vision.find_image'] = async (ctx, node, p, inputs) => {
   if (ctx.dryRun && !ctx.window && !ctx.windowTitle()) return new Result(null, fmtImageResult({ found: false }));
   const cap = captureOrThrow(ctx, await ctx.capture());

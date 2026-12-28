@@ -215,6 +215,23 @@ async function runSentinelGroup(sdk, rawConfig = {}, hooks = {}) {
     return Boolean(t.enabledSpec);
   }
 
+  const hasSharedVars = typeof sdk?.setVar === 'function' && typeof sdk?.getVar === 'function';
+  if (hasSharedVars) {
+    try {
+      sdk.setVar('sentinel._triggers', cfg.triggers.map((t) => ({
+        id: t.id,
+        name: t.name,
+        priority: t.priority,
+        exclusive: t.exclusive,
+      })));
+      for (const t of cfg.triggers) {
+        if (typeof sdk.getVar(`sentinel.${t.id}.enabled`, null) !== 'boolean') {
+          sdk.setVar(`sentinel.${t.id}.enabled`, isTriggerEnabled(t));
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
   function snapshotTelemetry() {
     const out = {};
     for (const t of cfg.triggers) {
@@ -242,7 +259,12 @@ async function runSentinelGroup(sdk, rawConfig = {}, hooks = {}) {
     setEnabled(id, enabled) {
       if (!stateById.has(id)) throw new Error(`meo.rt.runSentinelGroup: 未知触发器 id「${id}」`);
       const next = Boolean(enabled);
-      enabledOverrides.set(id, next);
+      if (hasSharedVars) {
+        enabledOverrides.delete(id);
+        try { sdk.setVar(`sentinel.${id}.enabled`, next); } catch { enabledOverrides.set(id, next); }
+      } else {
+        enabledOverrides.set(id, next);
+      }
       if (cfg.onStateChange) {
         try { cfg.onStateChange({ type: 'toggle', triggerId: id, enabled: next, nowMs: Date.now() }); }
         catch (e) { if (isStopError(e)) throw e; }
@@ -567,6 +589,9 @@ async function runSentinelGroup(sdk, rawConfig = {}, hooks = {}) {
       await Promise.allSettled([...backgroundTasks]);
     }
     try { await sdk?.releaseAllKeys?.(); } catch { /* ignore */ }
+    if (hasSharedVars) {
+      try { sdk.setVar('sentinel._triggers', []); } catch { /* ignore */ }
+    }
   }
 
   if (fatalError) throw fatalError;

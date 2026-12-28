@@ -243,6 +243,30 @@ const ENGINE_GUIDE_SECTIONS = [
       'c. 三个零源码直查入口：`search_sdk({ query: "轮转" | "扫购" | "过场" | "全覆盖" | "传送" })` 查精确签名与示例；`list_recipes({ query: "" })` 列全部可直接 create_flow(recipe_id) 的配方；`get_recipe("resumable_daily_pipeline")` 拿完整可运行样板。',
     ].join('\n'),
   },
+  {
+    id: 'v1_2_universal_parity',
+    title: 'v1.2 通用高阶能力速查（声明式视觉管线 / 批量模板 / 模块化 / 哨兵伴侣 / WGC & 静音 / 原生控件写入 / 多预设）',
+    summary: '涵盖 GAP-141 ~ GAP-146 六大通用能力选型、精确参数结构与配方入口，不看源码即可开箱组合。',
+    content: [
+      '1. 【声明式可组合视觉预处理管线（meo.vision.runPipeline · GAP-141）】：',
+      '   - 面对环形仪表、暗底细字 OCR、颜色块定位、周期条纹/闪烁信号等特异 UI，无需改动引擎即可用 `{ region, ops: [...], head: { kind, ... } }` 在原生 OpenCV 进程一次执行完预处理 + 测量/识别：',
+      '   - 12 种预处理算子 `ops[]`：`rgb_range`（rMin/rMax/gMin/gMax/bMin/bMax/invert/output）、`hsv_range`（hsvSpace:"deg"|"opencv", hMin..vMax, output:"mask"|"binary"|"binary_inv"|"text_on_white"|"masked_bgr"）、`ring_mask`（cx/cy/rInner/rOuter 或 innerRatio/outerRatio）、`grayscale`、`invert`、`blur`（ksize/sigma）、`threshold`（value/maxValue/type:"binary"|"binary_inv"|"otsu"|"otsu_inv"|"tozero"）、`adaptive_threshold`（blockSize/c/method/invert）、`canny`（low/high）、`morphology`（mode:"erode"|"dilate"|"open"|"close"|"gradient", ksize, iterations, shape, applyToMask）、`scale`（factor/interp）、`pad`（size/color）。',
+      '   - 6 种输出头 `head.kind`：`mask_ratio`、`color_rects`、`profile_1d`（含 1D DFT 周期频谱分析）、`match_template`、`match_best_template`、`ocr`。',
+      '2. 【单次 IPC 批量多模板匹配（meo.vision.matchTemplates · GAP-141）】：',
+      '   - 单帧 ROI 一次跨进程调用比对最多 256 张模板（字节预算 64MB 受控），支持先执行 `ops` 预处理链与 `earlyStopScore` 早停。配方：`get_recipe("vision_pipeline_and_batch_match")`。',
+      '3. 【项目级受控模块化加载（meo.require · GAP-142）】：',
+      '   - 将大型多策略流程拆分为 `data/user-data/scripts/` 下的 `.js`/`.json` CommonJS 模块，用 `const helper = meo.require("common/helper")` 同步加载（模块内支持 `./`、`../` 相对导入，支持循环引用与运行内缓存，严格禁止越界与系统模块），分享 `.meobundle.json` 时自动递归收集全部传递依赖。',
+      '4. 【常驻哨兵并行触发器组（meo.rt.runSentinelGroup · GAP-143）】：',
+      '   - 适合手动操作目标应用期间后台常驻多个轻量伴侣规则：单帧共享采帧总线（Frame Hub）+ 批扫复用 + `frame.memo(key, fn)` 帧内缓存 + 优先级输入租约抢占（高优抢占时自动取消低优并释放键鼠）+ 基于 Win32 `GetLastInputInfo`（过滤引擎自注入）的 `humanYieldMs` 人工输入让权守卫（可单独查 `meo.lastInputAgeMs()`）+ 独立触发器运行时热开关（`ctrl.setEnabled(id, bool)` / 运行变量 `sentinel.<id>.enabled` / `POST /api/runs/:id/sentinel-toggle`）。配方：`get_recipe("sentinel_companion_group")`。',
+      '5. 【遮挡高帧率采集、进程静音、控件写入与网页高速流（GAP-144 · GAP-145）】：',
+      '   - `settings.capture_mode`（或 `scan`/`runSentinelGroup`/`createController` 的 `captureMode`）新增 `"wgc"` / `"wgc_hdr"`（纯 COM WinRT `Windows.Graphics.Capture`，支持被其他窗口遮挡的 DX11/DX12/浏览器窗口高帧率抓帧）与 `"screencast"`（CDP `Page.startScreencast` 30–60Hz 网页热帧流，运行结束自动停止）。',
+      '   - `await meo.audio.setProcessMute(true)` 按目标窗口 PID 执行 WASAPI 进程静音，默认登记父进程退出/急停自动恢复钩子（可用 `meo.audio.getProcessMute()` 查询）。',
+      '   - 原生控件主动操作：脚本用 `await meo.ui.controlAction({ action: "invoke"|"select_item"|"set_value"|"list_items", automationId|name|controlType|className, value?, index?, includeChildDialogs? })`，蓝图用 `vision.ui_control_action` 节点，双轨兼容现代 UIA Pattern 与传统 Win32/WinForms 控件（含 `#32770` 模态子对话框）。',
+      '6. 【选项缩略图与 AutoTask 多配置预设（GAP-146）】：',
+      '   - 流程 `options[]`、下拉 `choices[]` 及 `priority_list`/`strategy_list` 项可附带 `asset: "icon.png"` 安全渲染素材库缩略图，`.meobundle.json` 导出自动采集。',
+      '   - `create_auto_task` / `update_auto_task` 支持配置 `profiles: [{ id, name, description?, execution_mode?, step_overrides: { [stepId]: { enabled?, options?, execution_mode?, repeat_count? } } }]` 与 `active_profile`，同一条队列可一键切换或用 `run_auto_task({ task_id, profile: "prof_id_or_name" })` 按指定预设预演/运行。',
+    ].join('\n'),
+  },
 ];
 
 const SDK_CATEGORIES = [
@@ -1645,6 +1669,106 @@ const stats = await ctrl.run();`,
     example: 'const sc = await meo.sidecar.ensure("sidecar_local_helper");\nif (sc.ok && sc.url) await meo.http(sc.url + "/status");',
     tags: ['sidecar', '本地服务', '扩展', 'url'],
   },
+  // ── v1.2 universal parity rich entries (GAP-141 ~ GAP-145) ──
+  {
+    name: 'meo.vision.runPipeline',
+    category: 'vision_advanced',
+    signature: 'const res = await meo.vision.runPipeline({ region, ops, head }, opts = {})',
+    summary: '在原生 OpenCV 视觉内核中对单帧 ROI 执行声明式可组合图像预处理算子链与测量/识别输出头，零引擎硬编码适配任意环形仪表、暗底数字 OCR、颜色矩形与周期条纹信号。',
+    params: [
+      { name: 'spec.region', type: 'string', desc: '逻辑坐标 "x,y,w,h"（留空为全帧，自动经虚拟坐标空间缩放）' },
+      { name: 'spec.ops', type: 'Array<{ op, ... }>', desc: '有序预处理算子链（最多 32 步）：rgb_range({ rMin..bMax, invert?, output? }) | hsv_range({ hsvSpace?:"deg"|"opencv", hMin..vMax, invert?, output?:"mask"|"binary"|"binary_inv"|"text_on_white"|"masked_bgr" }) | ring_mask({ cx?, cy?, rInner?, rOuter?, innerRatio?, outerRatio?, invert? }) | grayscale | invert | blur({ ksize?, sigma? }) | threshold({ value?, maxValue?, type?:"binary"|"binary_inv"|"otsu"|"otsu_inv"|"tozero" }) | adaptive_threshold({ blockSize?, c?, method?:"gaussian"|"mean", invert? }) | canny({ low?, high? }) | morphology({ mode?:"erode"|"dilate"|"open"|"close"|"gradient", ksize?, iterations?, shape?:"rect"|"ellipse"|"cross", applyToMask? }) | scale({ factor, interp?:"cubic"|"linear"|"area"|"nearest" }) | pad({ size, color? })' },
+      { name: 'spec.head', type: '{ kind, ... }', desc: '必填输出头（注意字段名是 head 不是 output）：mask_ratio({ minRatio?, maxRatio?, minPixels? }) | color_rects({ minArea?, maxArea?, minWidth?, maxWidth?, minHeight?, maxHeight?, minAspect?, maxAspect?, minFillRatio?, maxResults?, sortBy?:"area"|"x"|"y" }) | profile_1d({ axis?:"x"|"y", smooth?, minPeakValue?, minPeakDistance?, minPeaks?, maxPeaks?, minFftPowerRatio?, minDominantBin?, maxDominantBin? }) | match_template({ asset, maskAsset?, threshold?, scales?, feature? }) | match_best_template({ templates, threshold?, scales?, feature?, topK?, earlyStopScore?, applyOpsToTemplates? }) | ocr({ profile?:"fast"|"accurate", singleLine?, scale? })' },
+      { name: 'opts', type: 'object', desc: '可选 { fresh?: true, captureId?, sourceKey? }' },
+    ],
+    returns: 'Promise<{ ok, kind, found, matched, elapsedMs, ...headSpecificFields（ratio/rects/peaks/fftPowerRatio/dominantBin/best/matches/text/lines）}>',
+    example: 'const res = await meo.vision.runPipeline({\n  region: "0,0,120,120",\n  ops: [\n    { op: "ring_mask", innerRatio: 0.35, outerRatio: 0.48 },\n    { op: "hsv_range", hsvSpace: "deg", hMin: 180, hMax: 240, sMin: 35, vMin: 50 },\n  ],\n  head: { kind: "mask_ratio", minRatio: 0.12 },\n});',
+    gotchas: '输出头字段名必须是 head（不要写成 output）；做暗底细字 OCR 时，推荐 rgb_range/hsv_range 配 output: "text_on_white" 再接 scale({ factor: 2 }) + pad({ size: 8 }) + head: { kind: "ocr", singleLine: true }。',
+    tags: ['pipeline', 'vision', 'ring_mask', 'hsv_range', 'rgb_range', 'color_rects', 'profile_1d', 'fft', 'ocr', '预处理', '管线', 'GAP-141'],
+  },
+  {
+    name: 'meo.vision.matchTemplates',
+    category: 'vision_template',
+    signature: 'const res = await meo.vision.matchTemplates(templates, opts = {})',
+    summary: '单帧单次 IPC 批量匹配最多 256 个候选模板并返回 Top-K 排名，支持先对 ROI 执行声明式 ops 预处理链与 earlyStopScore 早停，消除逐张 findImage 的 IPC 往返延迟。',
+    params: [
+      { name: 'templates', type: 'Array<string | { id?, asset, maskAsset?, threshold? }>', desc: '候选模板数组（素材库原始文件名字符串或配置对象）' },
+      { name: 'opts.region', type: 'string', desc: '逻辑坐标 "x,y,w,h"（强烈建议缩小到图标/目标区域提速）' },
+      { name: 'opts.ops', type: 'Array<{ op, ... }>', desc: '可选：与 runPipeline 同构的预处理算子链；可配 applyOpsToTemplates: true 同步处理模板' },
+      { name: 'opts.threshold', type: 'number', desc: '默认匹配阈值（默认 0.72），可被单模板 threshold 覆盖' },
+      { name: 'opts.topK', type: 'number', desc: '最多返回前 K 个命中结果（默认 5，上限 64）' },
+      { name: 'opts.earlyStopScore', type: 'number', desc: '早停分数（如 0.94），一旦某模板达到即刻提前返回' },
+      { name: 'opts.feature', type: '"color" | "gray" | "gradient"', desc: '特征模式，gradient（Sobel 梯度）抗明暗变化' },
+    ],
+    returns: 'Promise<{ ok, found, matched, count, evaluated, best, matches, id, name, score, x, y, centerX, centerY, elapsedMs }>',
+    example: 'const hit = await meo.vision.matchTemplates(\n  [{ id: "icon_a", asset: "icon_a.png" }, { id: "icon_b", asset: "icon_b.png" }],\n  { region: "0,0,160,160", threshold: 0.75, topK: 3, earlyStopScore: 0.95 },\n);',
+    gotchas: '模板须使用素材库原始文件名（不要传绝对路径）；Native 模板缓存维持 256 条与 64MB 双上限自动淘汰，高频循环无需手工释放。',
+    tags: ['template', 'batch', 'matchTemplates', '多模板', '批量找图', '分类', '图标', 'GAP-141'],
+  },
+  {
+    name: 'meo.require',
+    category: 'data_files',
+    signature: 'const mod = meo.require(modulePath)',
+    summary: '在隔离脚本 Worker 内同步加载项目级共享 CommonJS 模块（.js / .json），支持模块内嵌套相对路径、循环依赖安全防护与单次运行内缓存，`.meobundle.json` 导出自动递归打包依赖。',
+    params: [
+      { name: 'modulePath', type: 'string', desc: '相对于 data/user-data/scripts/ 的模块路径（可省略 .js/.json 扩展名；子模块内部支持 ./ 与 ../ 相对路径）' },
+    ],
+    returns: '模块导出的 module.exports（.json 文件返回解析后的对象）',
+    example: 'if (meo.getOpt("useModule", false)) {\n  const helper = meo.require("common/helper");\n  meo.log(typeof helper);\n}',
+    gotchas: '严禁使用 .. 逃逸 scripts/ 目录、绝对路径、URL 协议或 node:* 内置模块（validate_flow 与运行时均会 Fail-Loud 拦截）；单个模块上限 512 KiB，单次运行最多加载 128 个模块。',
+    tags: ['require', 'module', '模块', '复用', '脚本拆分', 'CommonJS', 'GAP-142'],
+  },
+  {
+    name: 'meo.rt.runSentinelGroup',
+    category: 'realtime_control',
+    signature: 'const stats = await meo.rt.runSentinelGroup({ name?, hz?, captureMode?, region?, humanYieldMs?, maxDurationSec?, maxTicks?, triggers, onStart?, onTick?, onStateChange? })',
+    summary: '常驻哨兵并行触发器组：单帧共享采帧总线（Frame Hub）供多个低耦合触发器并发只读观测，按 priority 仲裁唯一输入租约（高优安全抢占并自动释放冲突键鼠），内置人工输入让权守卫与独立运行期热开关。',
+    params: [
+      { name: 'config.hz', type: 'number', desc: '采帧巡检频率（默认 10，范围 0.5~60Hz）' },
+      { name: 'config.captureMode', type: '"fast_screen" | "wgc" | "wgc_hdr" | "screencast" | "auto"', desc: '抓帧通道（默认 "fast_screen"；窗口可能被遮挡时可选 "wgc"）' },
+      { name: 'config.humanYieldMs', type: 'number', desc: '人工输入让权静默窗（ms，默认 450，设为 0 关闭）；检测到物理键鼠活动时暂停派发 yieldToHuman 触发器' },
+      { name: 'config.maxDurationSec', type: 'number', desc: '最长运行时长保护（秒，0 表示常驻直到手动停止或 ctrl.stop()）' },
+      { name: 'config.triggers', type: 'Array<{ id, name?, enabled?, priority?, intervalMs?, cooldownMs?, sustainHits?, exclusive?, preemptible?, yieldToHuman?, needsCapture?, sensors?, shouldTrigger?(frame, ctrl), run(match, ctrl), onPreempt?, onFinish? }>', desc: '触发器数组：每个触发器须提供唯一 id、run(match, ctrl) 回调，以及 sensors[] 或 shouldTrigger(frame, ctrl) 之一。frame 含 { tick, nowMs, scan, capture, memo(key, fn) }；ctrl 含 { stop(reason), setEnabled(id, bool), isEnabled(id), signal, sdk }' },
+    ],
+    returns: 'Promise<{ ok, name, reason, ticks, elapsedMs, triggers: Record<id, { name, enabled, priority, exclusive, fires, successes, failures, preemptions, suppressed, yielded }> }>',
+    example: 'await meo.rt.runSentinelGroup({\n  name: "companion_watch",\n  hz: 10,\n  humanYieldMs: 500,\n  maxDurationSec: 10,\n  triggers: [\n    {\n      id: "popup_dismiss",\n      priority: 80,\n      cooldownMs: 800,\n      shouldTrigger: (frame) => Boolean(frame.memo("has_popup", () => false)),\n      run: async (_match, ctrl) => {\n        if (!ctrl.signal.aborted) await meo.key("esc");\n      },\n    },\n  ],\n});',
+    gotchas: '执行回调字段名是 run（不是 onTrigger）；高优触发器抢占低优触发器时会自动触发低优的 ctrl.signal.abort() 并调用 releaseAllKeys()；运行期间可通过运行台卡片、POST /api/runs/:id/sentinel-toggle 或变量 sentinel.<id>.enabled 实时热切换单个触发器开关。',
+    tags: ['sentinel', 'parallel', 'companion', 'trigger', '哨兵', '伴侣', '并行', '触发器', '人工让权', 'GAP-143'],
+  },
+  {
+    name: 'meo.audio.setProcessMute',
+    category: 'realtime_control',
+    signature: 'const res = await meo.audio.setProcessMute(muted = true, opts = {})',
+    summary: '通过原生 Windows WASAPI（IAudioSessionManager2 / ISimpleAudioVolume）静音或恢复目标窗口所属进程音频，默认自动挂载父进程运行结束/急停恢复钩子，防止任务异常退出后目标永久静音。',
+    params: [
+      { name: 'muted', type: 'boolean', desc: 'true 静音，false 取消静音（默认 true）' },
+      { name: 'opts.pid', type: 'number', desc: '可选目标进程 PID（缺省自动取当前绑定窗口所属进程 PID）' },
+      { name: 'opts.volume', type: 'number', desc: '可选设置 0~1 相对音量（留空不改音量仅改静音）' },
+      { name: 'opts.autoRestore', type: 'boolean', desc: '是否在运行结束或急停时自动恢复进入前原静音/音量状态（默认 true）' },
+    ],
+    returns: 'Promise<{ ok, found, pid, muted, previousMuted, volume }>',
+    example: 'await meo.audio.setProcessMute(true, { autoRestore: true });',
+    gotchas: '仅在目标进程已创建至少一个音频会话后 found 为 true；预演（dryRun）模式不会修改真实系统音量。',
+    tags: ['audio', 'mute', 'wasapi', '静音', '音量', '挂机', '进程静音', 'GAP-144'],
+  },
+  {
+    name: 'meo.ui.controlAction',
+    category: 'ui_automation',
+    signature: 'const res = await meo.ui.controlAction({ action, automationId?, name?, controlType?, className?, value?, index?, matchIndex?, includeChildDialogs? })',
+    summary: '通过原生 UI Automation 与 Win32 控件消息双轨对本机桌面窗口控件执行确定性点击、下拉列表读取/选择或文本写入（同时兼容现代 WPF/UIA Pattern 与传统 Win32/WinForms 控件及 #32770 模态子对话框）。',
+    params: [
+      { name: 'opts.action', type: '"invoke" | "select_item" | "set_value" | "list_items"', desc: '必填动作类型：invoke（触发按钮）、list_items（枚举下拉/列表项）、select_item（按 value 或 index 选中项）、set_value（向输入框写值）' },
+      { name: 'opts.automationId / name / controlType / className', type: 'string', desc: '至少提供一项定位控件（className 支持 * 通配符，如 WindowsForms*.COMBOBOX.*）；建议先用 inspect_ui_controls 查看属性' },
+      { name: 'opts.value', type: 'string', desc: 'set_value 必填写入文本；select_item 按项文本匹配时提供' },
+      { name: 'opts.index', type: 'number', desc: 'select_item 按 0 基序号选中时提供（与 value 二选一）' },
+      { name: 'opts.matchIndex', type: 'number', desc: '命中多个同类控件时显式消歧的 0 基下标（不填且多匹配时 Fail-Loud 报歧义）' },
+      { name: 'opts.includeChildDialogs', type: 'boolean', desc: '是否同时扫描同进程弹出的可见 #32770 模态对话框（默认 false）' },
+    ],
+    returns: 'Promise<{ ok, found, action, method, controlType?, name?, automationId?, items?, selectedIndex?, selectedValue?, value?, matchCount }>',
+    example: 'const list = await meo.ui.controlAction({\n  action: "list_items",\n  controlType: "ComboBox",\n  includeChildDialogs: true,\n});\nif (list.found && list.items?.length) {\n  await meo.ui.controlAction({ action: "select_item", controlType: "ComboBox", index: 0, includeChildDialogs: true });\n}',
+    gotchas: '仅支持本机非 CDP 桌面窗口（子会话与 CDP 模式会 Fail-Loud 拒绝）；不要把 action 误写成 "click" / "select" / "type"。蓝图编排可使用同名节点 vision.ui_control_action。',
+    tags: ['uia', 'ui_control', 'combobox', 'win32', '控件', '下拉框', '写值', '按钮', 'GAP-145'],
+  },
   ...require('./sdk-methods').entries,
   ...require('./catalog-extension').sdkEntries,
 ];
@@ -1708,6 +1832,16 @@ const SDK_HALLUCINATION_ALIASES = {
   pressMouse: 'meo.mouseButton("left", "tap")',
   readBar: 'meo.vision.measureBar(region, opts)',
   measureProgress: 'meo.vision.measureBar(region, opts)',
+  pipeline: 'meo.vision.runPipeline({ region, ops, head })',
+  runPipeline: 'meo.vision.runPipeline({ region, ops, head })',
+  matchBatch: 'meo.vision.matchTemplates(templates, opts)',
+  matchTemplates: 'meo.vision.matchTemplates(templates, opts)',
+  sentinel: 'meo.rt.runSentinelGroup({ hz, humanYieldMs, maxDurationSec, triggers })',
+  runSentinelGroup: 'meo.rt.runSentinelGroup({ hz, humanYieldMs, maxDurationSec, triggers })',
+  muteProcess: 'meo.audio.setProcessMute(true)',
+  setProcessMute: 'meo.audio.setProcessMute(true)',
+  controlAction: 'meo.ui.controlAction({ action, automationId, name, controlType })',
+  clickControl: 'meo.ui.controlAction({ action: "invoke", name: "..." })',
   createController: 'meo.rt.createController(config)',
   createTracker: 'meo.rt.createTargetTracker(opts)',
   mouseMove: 'meo.move(x, y, duration)',
@@ -2614,6 +2748,150 @@ const ctrl = meo.rt.createController({
 
 const stats = await ctrl.run();
 meo.log(\`运行结束(\${stats.reason})：\${stats.actualHz}Hz，抢占 \${stats.preemptions} 次\`, 'info');
+`,
+    },
+  },
+  {
+    id: 'vision_pipeline_and_batch_match',
+    title: '声明式视觉预处理管线与单次批量多模板识别',
+    mode: 'script',
+    category: 'vision_advanced',
+    tags: ['pipeline', 'ring_mask', 'ocr', 'matchTemplates', 'preprocess', 'GAP-141', '预处理', '批量模板'],
+    summary: '演示如何用 meo.vision.runPipeline 组合环形掩膜/暗底提纯 OCR/一维周期投影，并用 meo.vision.matchTemplates 单次 IPC 完成多候选图标识别。',
+    when_to_use: '需要适配特异 HUD（环形槽、暗底倒计时、彩色矩形块、周期条纹）或在单帧内高帧率识别数十张候选图标模板时。',
+    flow: {
+      name: '声明式视觉管线与批量模板示例',
+      kind: 'main',
+      mode: 'script',
+      supports_child_session: true,
+      target: { window_title: '=param.window_title', reference_width: 1920, reference_height: 1080 },
+      options: [
+        { key: 'check_ring', label: '检测环形充能槽', type: 'boolean', default: true },
+        { key: 'check_ocr', label: '暗底提纯 OCR 读数', type: 'boolean', default: true },
+      ],
+      params: [
+        { key: 'window_title', label: '目标窗口标题', type: 'string', default: '' },
+        { key: 'ring_region', label: '环形仪表区域', type: 'region', default: '1600,920,120,120' },
+        { key: 'ocr_region', label: '暗底数字区域', type: 'region', default: '1600,880,120,36' },
+        { key: 'icon_region', label: '候选项图标区域', type: 'region', default: '100,100,200,200' },
+      ],
+      variables: [],
+      script: `if (meo.param.window_title) await meo.focusWindow(meo.param.window_title);
+
+// 1. 环形掩膜 + HSV 色比测量（单次原生管线）
+if (meo.opt.check_ring) {
+  const ring = await meo.vision.runPipeline({
+    region: meo.param.ring_region,
+    ops: [
+      { op: 'ring_mask', innerRatio: 0.34, outerRatio: 0.48 },
+      { op: 'hsv_range', hsvSpace: 'deg', hMin: 35, hMax: 65, sMin: 40, vMin: 70 },
+    ],
+    head: { kind: 'mask_ratio', minRatio: 0.6 },
+  });
+  meo.log(\`环形占比=\${(ring.ratio * 100).toFixed(1)}% matched=\${ring.matched} (\${ring.elapsedMs}ms)\`);
+}
+
+// 2. 暗底亮字提纯白底黑字 + 2x 放大留白 + 单行 OCR
+if (meo.opt.check_ocr) {
+  const txt = await meo.vision.runPipeline({
+    region: meo.param.ocr_region,
+    ops: [
+      { op: 'rgb_range', rMin: 200, gMin: 200, bMin: 200, output: 'text_on_white' },
+      { op: 'scale', factor: 2 },
+      { op: 'pad', size: 8 },
+    ],
+    head: { kind: 'ocr', profile: 'fast', singleLine: true },
+  });
+  meo.log(\`提纯 OCR 文本="\${txt.text || ''}" (\${txt.elapsedMs}ms)\`);
+}
+
+// 3. 单次 IPC 批量多模板识别（请替换为素材库真实文件名）
+const candidates = [
+  // { id: 'slot_a', asset: 'slot_a.png' },
+  // { id: 'slot_b', asset: 'slot_b.png' },
+];
+if (candidates.length) {
+  const hit = await meo.vision.matchTemplates(candidates, {
+    region: meo.param.icon_region,
+    threshold: 0.75,
+    topK: 3,
+    earlyStopScore: 0.95,
+  });
+  meo.log(\`批量匹配命中=\${hit.found} best=\${hit.id || '-'} score=\${hit.score} (\${hit.elapsedMs}ms)\`);
+}
+`,
+    },
+  },
+  {
+    id: 'sentinel_companion_group',
+    title: '常驻哨兵并行伴侣触发器组（人工让权 + 遮挡采集 + 自动静音）',
+    mode: 'script',
+    category: 'realtime_control',
+    tags: ['sentinel', 'companion', 'wgc', 'mute', 'humanYieldMs', 'GAP-143', 'GAP-144', '伴侣', '哨兵'],
+    summary: '演示单帧共享采帧总线驱动多条低耦合伴侣规则、按优先级抢占输入租约、检测人工键鼠自动让权以及可选 WGC 遮挡采集与进程静音自动恢复。',
+    when_to_use: '用户手动操作目标应用时，需要多个独立轻量辅助触发器在后台低耦合并行巡检并可随时热开关时。',
+    flow: {
+      name: '常驻哨兵伴侣示例',
+      kind: 'main',
+      mode: 'script',
+      supports_child_session: true,
+      target: { window_title: '=param.window_title', reference_width: 1920, reference_height: 1080 },
+      options: [
+        { key: 'capture_mode', label: '采帧通道', type: 'select', default: 'fast_screen', choices: [
+          { value: 'fast_screen', label: '极速前台 (DXGI/DIB)' },
+          { value: 'wgc', label: 'WGC 遮挡后台高帧率' },
+        ] },
+        { key: 'mute_target', label: '运行时自动静音目标进程', type: 'boolean', default: false },
+        { key: 'duration_sec', label: '巡检时长(秒)', type: 'number', default: 120, min: 5, max: 7200 },
+      ],
+      params: [
+        { key: 'window_title', label: '目标窗口标题', type: 'string', default: '' },
+        { key: 'prompt_region', label: '提示图标检测区域', type: 'region', default: '1100,520,260,120' },
+      ],
+      variables: [],
+      script: `if (meo.param.window_title) await meo.findWindow({ title: meo.param.window_title });
+if (meo.opt.mute_target) {
+  await meo.audio.setProcessMute(true, { autoRestore: true });
+}
+
+const stats = await meo.rt.runSentinelGroup({
+  name: 'companion_sentinel',
+  hz: 10,
+  captureMode: String(meo.opt.capture_mode || 'fast_screen'),
+  humanYieldMs: 450,
+  maxDurationSec: Number(meo.opt.duration_sec || 120),
+  triggers: [
+    {
+      id: 'quick_interact',
+      name: '高亮提示交互',
+      priority: 80,
+      cooldownMs: 600,
+      yieldToHuman: true,
+      sensors: [
+        { id: 'prompt_color', kind: 'color_ratio', region: meo.param.prompt_region, color: '#ffffff', tolerance: 25, minRatio: 0.08 },
+      ],
+      shouldTrigger: (frame) => Boolean(frame.scan.prompt_color?.matched),
+      run: async (_match, ctrl) => {
+        if (!ctrl.signal.aborted) await meo.key('f');
+      },
+    },
+    {
+      id: 'telemetry_observer',
+      name: '只读状态观察',
+      priority: 20,
+      exclusive: false,
+      yieldToHuman: false,
+      intervalMs: 2000,
+      shouldTrigger: () => true,
+      run: async () => {
+        const idle = await meo.lastInputAgeMs();
+        meo.setVar('human_idle_ms', idle.humanIdleMs);
+      },
+    },
+  ],
+});
+
+meo.log(\`哨兵结束(\${stats.reason})：\${stats.ticks} 帧，耗时 \${Math.round(stats.elapsedMs / 1000)}s\`);
 `,
     },
   },

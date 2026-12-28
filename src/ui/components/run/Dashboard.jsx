@@ -519,13 +519,42 @@ export default function Dashboard({
                   </div>
                 </div>
 
-                {Object.keys(vars || {}).length > 0 && (
-                  <div className="live-vars">
-                    {Object.entries(vars).slice(0, 8).map(([k, v]) => (
-                      <span key={k} className="var-chip"><b>{k}</b>: {shortValue(v, 24)}</span>
-                    ))}
+                {Array.isArray(vars?.['sentinel._triggers']) && vars['sentinel._triggers'].length > 0 && (
+                  <div className="live-vars" onClick={(e) => e.stopPropagation()}>
+                    <span className="muted-sm" style={{ marginRight: 4 }}>哨兵开关:</span>
+                    {vars['sentinel._triggers'].map((t) => {
+                      const on = vars[`sentinel.${t.id}.enabled`] !== false;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          className={`btn tiny ${on ? 'primary' : 'ghost'}`}
+                          title={`点击实时${on ? '暂停' : '启用'}触发器「${t.name || t.id}」(P${t.priority})`}
+                          onClick={async () => {
+                            try {
+                              await api.toggleSentinelTrigger(r.run_id, t.id, !on);
+                            } catch (err) {
+                              toast?.(err.message || '切换哨兵触发器失败', 'error');
+                            }
+                          }}
+                        >
+                          {on ? '●' : '○'} {t.name || t.id}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
+
+                {(() => {
+                  const visibleVars = Object.entries(vars || {}).filter(([k]) => !k.startsWith('sentinel.'));
+                  return visibleVars.length > 0 ? (
+                    <div className="live-vars">
+                      {visibleVars.slice(0, 8).map(([k, v]) => (
+                        <span key={k} className="var-chip"><b>{k}</b>: {shortValue(v, 24)}</span>
+                      ))}
+                    </div>
+                  ) : null;
+                })()}
               </div>
             );
           })}
