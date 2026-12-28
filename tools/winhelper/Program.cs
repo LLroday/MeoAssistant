@@ -148,6 +148,7 @@ internal static partial class Program
             case "roi_diff_reset": return RoiDiffReset(p);
             case "grid_stats": return GridStatsRpc(p);
             case "cursor_state": return CursorStateRpc(p);
+            case "last_input_info": return LastInputInfoRpc();
             case "audio_start": return AudioStartRpc(p);
             case "audio_stop": return AudioStopRpc(p);
             case "audio_status": return AudioStatusRpc(p);
@@ -157,6 +158,9 @@ internal static partial class Program
             case "audio_band_energy": return AudioBandEnergyCheck(p);
             case "audio_template_match": return AudioTemplateMatchCheck(p);
             case "audio_analyze_wav": return AudioAnalyzeWavRpc(p);
+            case "audio_set_process_mute": return AudioSetProcessMuteRpc(p);
+            case "audio_get_process_mute": return AudioGetProcessMuteRpc(p);
+            case "wgc_status": return WgcStatusRpc();
             case "detect_card_strip": return DetectCardStrip(p);
             case "detect_slot_occupancy": return DetectSlotOccupancy(p);
             case "find_color": return FindColor(p);

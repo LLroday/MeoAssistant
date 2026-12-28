@@ -14,6 +14,32 @@
 
 ---
 
+## [1.2.0] - 2026-12-29
+
+### 通用实时感知与声明式视觉管线（GAP-141）
+
+- **声明式可组合视觉预处理管线（`meo.vision.runPipeline`）**：在原生 `MeoVisionPro` 中新增 12 种通用图像预处理算子（`rgb_range` / `hsv_range` / `ring_mask` / `grayscale` / `invert` / `blur` / `threshold` / `adaptive_threshold` / `canny` / `morphology` / `scale` / `pad`）与 6 类输出头（`mask_ratio` / `color_rects` / `profile_1d` 含 OpenCV 一维 DFT / `match_template` / `match_best_template` / `ocr`），支持由外部流程自由配置特异 UI 识别逻辑，引擎零游戏特化。
+- **单次 IPC 批量多模板匹配（`meo.vision.matchTemplates`）**：单帧 ROI 一次跨进程调用完成 N 张模板比对与 Top-K 排序，并保持模板池「256 条 + 64MB 字节预算」双上限受控。
+
+### 模块化脚本与后台常驻并行伴侣（GAP-142 · GAP-143）
+
+- **MeoScript 受控模块化加载器（`meo.require`）**：在隔离 Worker 内支持项目级 CommonJS `.js`/`.json` 模块加载（限定 `data/user-data/scripts/`，支持嵌套相对路径、循环依赖安全防护与单次运行内缓存，严格拦截路径逃逸与系统模块）；`.meobundle.json` 导出自动递归打包传递依赖模块。
+- **常驻哨兵并行触发器组（`meo.rt.runSentinelGroup`）**：新增单帧共享采帧总线（Frame Hub）+ 批扫复用 + `frame.memo` 缓存 + 优先级输入租约安全抢占（抢占时自动释放冲突键鼠）+ 基于 Win32 `GetLastInputInfo`（自注入键鼠时间戳过滤）的 `humanYieldMs` 人工输入让权守卫（`meo.lastInputAgeMs`）+ 独立触发器运行时热开关（`POST /api/runs/:id/sentinel-toggle`）。
+
+### 原生 WGC 遮挡采集、目标进程静音、控件写入与高速网页流（GAP-144 · GAP-145）
+
+- **纯 COM WinRT WGC 窗口捕获（`captureMode: "wgc"` / `"wgc_hdr"`）**：在 `winhelper` 中零第三方依赖接入 `Windows.Graphics.Capture`，支持被其他窗口遮挡的 DX11/DX12/浏览器窗口高帧率抓帧与原生 `Scan()`，支持 DWM 客户区裁切与 `trim_memory` 空闲释放。
+- **WASAPI 目标进程自动静音（`meo.audio.setProcessMute` / `getProcessMute`）**：基于 `IAudioSessionManager2` + `ISimpleAudioVolume` 按 PID 控制目标进程静音，并挂载于父进程运行清理钩子确保任务结束或急停时自动恢复原静音状态。
+- **原生控件写入动作（`meo.ui.controlAction`）**：双轨支持现代 UIA Pattern（`Invoke` / `Value` / `ExpandCollapse` / `SelectionItem`）与传统 Win32/WinForms 控件（`CB_SETCURSEL+CBN_SELCHANGE` / `WM_SETTEXT` / `BM_CLICK` 及 `#32770` 子对话框），提供 `invoke` / `select_item` / `set_value` / `list_items` 四类操作。
+- **高帧率 CDP Screencast 帧流（`captureMode: "screencast"`）**：升级 `src/engine/cdp.js` 支持 `Page.startScreencast` 持续热帧缓冲与自动 Ack，任务结束或中止时自动调用 `Page.stopScreencast` 释放。
+
+### 选项缩略图与自动任务多配置预设（GAP-146）
+
+- **选项条目缩略图预览**：`options.js` 与 `OptionForm` / `Select` 支持通过 `asset` 字段安全渲染素材库缩略图，`.meobundle.json` 导出自动采集选项及候选项引用的缩略图素材。
+- **AutoTask 多配置预设（`profiles[]` / `active_profile`）**：支持在同一条自动任务队列下维护多套命名配置预设（覆写运行环境及各步骤开关/参数/重复次数），支持 `POST /api/auto-tasks/:id/profile` 一键切换与单次运行/预演定向指定 `profile`，100% 向下兼容旧任务。
+
+---
+
 ## [1.1.1] - 2026-12-28
 
 ### 分享前审查

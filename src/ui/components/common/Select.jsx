@@ -77,6 +77,7 @@ export function Select({
             value: o.value !== undefined && o.value !== null ? String(o.value) : '',
             label: o.label !== undefined ? String(o.label) : String(o.value ?? ''),
             icon: o.icon || null,
+            thumb: o.thumb || null,
             color: o.color || null,
             badge: o.badge !== undefined && o.badge !== null ? String(o.badge) : null,
             description: o.description || null,
@@ -223,6 +224,15 @@ export function Select({
         onKeyDown={onKeyDown}
       >
         <span className="meo-select-value">
+          {selected?.thumb && (
+            <img
+              src={selected.thumb}
+              alt=""
+              className="meo-select-thumb"
+              loading="lazy"
+              onError={(e) => { e.currentTarget.style.display = 'none'; }}
+            />
+          )}
           {selected?.color && <span className="meo-select-dot" style={{ background: selected.color }} />}
           {selected?.icon && <OptionIcon name={selected.icon} size={13} />}
           <span className={`meo-select-label ${!selected ? 'placeholder' : ''}`}>
@@ -280,6 +290,15 @@ export function Select({
                       onClick={() => commit(opt)}
                     >
                       <span className="meo-select-item-main">
+                        {opt.thumb && (
+                          <img
+                            src={opt.thumb}
+                            alt=""
+                            className="meo-select-thumb"
+                            loading="lazy"
+                            onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                          />
+                        )}
                         {opt.color && <span className="meo-select-dot" style={{ background: opt.color }} />}
                         {opt.icon && <OptionIcon name={opt.icon} size={13} />}
                         <span className="meo-select-item-text">

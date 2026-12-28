@@ -234,6 +234,8 @@ function toLogicalBoxResult(res, sc) {
   if (Array.isArray(out.all)) out.all = out.all.map(m => toLogicalBoxResult(m, sc));
   if (Array.isArray(out.matches)) out.matches = out.matches.map((m) => toLogicalBoxResult(m, sc));
   if (Array.isArray(out.boxes)) out.boxes = out.boxes.map((b) => toLogicalBoxResult(b, sc));
+  if (Array.isArray(out.rects)) out.rects = out.rects.map((r) => toLogicalBoxResult(r, sc));
+  if (Array.isArray(out.lines)) out.lines = out.lines.map((l) => toLogicalBoxResult(l, sc));
   if (Array.isArray(out.blobs)) out.blobs = out.blobs.map((b) => toLogicalBoxResult(b, sc));
   if (out.best && typeof out.best === 'object') out.best = toLogicalBoxResult(out.best, sc);
   if (Array.isArray(out.samples)) {

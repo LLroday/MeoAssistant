@@ -12,10 +12,12 @@ function lazyFunctions(load) {
   });
 }
 
-const { exec, spawn } = lazyFunctions(() => require('node:child_process'));
+const { runProgramCommand } = lazyFunctions(() => require('./program'));
 const { NodeError, StopRun, isStopError } = require('./primitives');
 const { num, integer, boolean, text } = require('../shared/util');
 const { buildScanChecks, evalWhen, scanFrame } = lazyFunctions(() => require('./scan-utils'));
+const { validatePipelineSpec, validateMatchTemplatesSpec } = require('../shared/vision-pipeline-contract');
+const { createModuleLoader } = lazyFunctions(() => require('./script-modules'));
 const {
   normalizeOcrProfile,
   extractNumber,
@@ -82,6 +84,7 @@ const { ensureYawCalibration, loadYawProfile, saveYawProfile, probeYawProfile } 
 const { createRealtimeController } = lazyFunctions(() => require('./realtime-controller'));
 const { createSlotTracker } = lazyFunctions(() => require('./realtime-slot-tracker'));
 const { runOnDemand } = lazyFunctions(() => require('./realtime-standby'));
+const { runSentinelGroup } = lazyFunctions(() => require('./sentinel'));
 const { Box, createBox, computeAssetScaleForFrame } = require('./box');
 const { createDeviceBackend, probeAvailableBackends } = lazyFunctions(() => require('./device-backends'));
 const {
@@ -165,7 +168,26 @@ function createMeoSdk(ctx, nodeId = null) {
     set() { return false; },
   });
 
+  let moduleLoader = null;
+  const ensureModuleLoader = () => {
+    if (!moduleLoader) {
+      moduleLoader = createModuleLoader({
+        readModuleText: (relPath) => {
+          requireHost('readDataFile');
+          return ctx.host.readDataFile(relPath);
+        },
+        getSdk: () => sdk,
+        getVmContext: () => ctx.vmContext || null,
+        getConsole: () => ctx.scriptConsole || null,
+        getDeadline: () => ctx.scriptDeadline || 0,
+        checkStop: () => ctx.checkStop?.(),
+      });
+    }
+    return moduleLoader;
+  };
+
   const sdk = {
+    require: (specifier) => ensureModuleLoader().require(specifier),
     vars: varsProxy,
     opt: optProxy,
     param: paramProxy,
@@ -1328,22 +1350,7 @@ function createMeoSdk(ctx, nodeId = null) {
       if (typeof ctx.host.runProgram === 'function') {
         return ctx.host.runProgram({ command: cmd, cwd, wait, timeout: timeoutSec });
       }
-      if (!wait) {
-        const child = spawn(cmd, { shell: true, cwd, detached: true, stdio: 'ignore', windowsHide: true });
-        child.unref();
-        return { ok: true, exitCode: 0, stdout: '', stderr: '' };
-      }
-      const timeout = timeoutSec * 1000;
-      return new Promise((resolve) => {
-        exec(cmd, { cwd, timeout, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
-          resolve({
-            ok: !err,
-            exitCode: err && typeof err.code === 'number' ? err.code : (err ? -1 : 0),
-            stdout: String(stdout || '').slice(-10000),
-            stderr: String(stderr || '').slice(-5000),
-          });
-        });
-      });
+      return runProgramCommand(cmd, { cwd, wait, timeout: timeoutSec });
     },
 
     // Subflow, Session, Window, AI & HTTP
@@ -1584,6 +1591,141 @@ function createMeoSdk(ctx, nodeId = null) {
   sdk.vision = {
     createMapTracker: (cfg = {}) => createMapTracker(sdk, cfg),
     findEmptyRegion: (opts = {}) => findEmptyRegion(sdk, opts),
+    runPipeline: async (spec = {}, opts = {}) => {
+      await guard();
+      const s = (spec && typeof spec === 'object') ? spec : {};
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const errs = validatePipelineSpec(s);
+      if (errs.length) throw new NodeError(`vision.runPipeline 配置无效：${errs.join('；')}`);
+      if (ctx.dryRun) {
+        return {
+          ok: true, dryRun: true, kind: String(s.head.kind || s.head.type || '').toLowerCase(),
+          found: false, matched: false,
+        };
+      }
+      requireHost('visionPipeline');
+      const params = {
+        region: text(s.region !== undefined ? s.region : o.region, ''),
+        ops: Array.isArray(s.ops) ? s.ops : [],
+        head: { ...s.head },
+      };
+      let sc = null;
+      const sourceKey = text(o.sourceKey || s.sourceKey, '');
+      if (sourceKey) {
+        params.sourceKey = sourceKey;
+      } else if (o.captureId) {
+        params.captureId = integer(o.captureId, 0);
+      } else {
+        const cap = await ctx.capture(o.fresh !== false);
+        if (!cap || !cap.captureId) {
+          return { ok: false, kind: String(params.head.kind || params.head.type || '').toLowerCase(), found: false, matched: false };
+        }
+        params.captureId = cap.captureId;
+        sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+        if (sc?.active) {
+          params.region = toPhysicalRegion(params.region, sc);
+          if (params.head.scales) params.head.scales = adaptScalesParam(text(params.head.scales, '1.0'), sc);
+        }
+      }
+      const resolveTplEntry = async (entry, idx) => {
+        if (typeof entry === 'string') entry = { id: entry, name: entry, asset: entry };
+        const out = { ...entry };
+        if (out.asset) {
+          const a = await ctx.asset(String(out.asset));
+          if (!a || !a.base64) throw new NodeError(`找不到模板素材: ${out.asset}`);
+          out.image = a.base64;
+          out.templateKey = `${a.name}:${a.mtime || 0}`;
+          if (!out.id) out.id = a.name;
+          if (!out.name) out.name = a.name;
+          delete out.asset;
+        }
+        if (out.maskAsset) {
+          const ma = await ctx.asset(String(out.maskAsset));
+          if (!ma || !ma.base64) throw new NodeError(`找不到掩膜素材: ${out.maskAsset}`);
+          out.mask = ma.base64;
+          out.maskKey = `${ma.name}:${ma.mtime || 0}`;
+          delete out.maskAsset;
+        }
+        if (!out.id) out.id = `tpl_${idx}`;
+        return out;
+      };
+      if (Array.isArray(params.head.templates)) {
+        const resolvedList = [];
+        for (let i = 0; i < params.head.templates.length; i += 1) {
+          resolvedList.push(await resolveTplEntry(params.head.templates[i], i));
+        }
+        params.head.templates = resolvedList;
+      } else if (params.head.asset || params.head.maskAsset) {
+        const one = await resolveTplEntry(params.head, 0);
+        Object.assign(params.head, one);
+      }
+      const raw = await ctx.host.visionPipeline(params);
+      return toLogicalBoxResult(raw, sc);
+    },
+    matchTemplates: async (templates = [], opts = {}) => {
+      await guard();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const errs = validateMatchTemplatesSpec(templates, o);
+      if (errs.length) throw new NodeError(`vision.matchTemplates 配置无效：${errs.join('；')}`);
+      if (ctx.dryRun) {
+        return { ok: true, dryRun: true, found: false, matched: false, count: 0, evaluated: 0, best: null, matches: [] };
+      }
+      requireHost('matchTemplates');
+      const params = {
+        region: text(o.region, ''),
+        ops: Array.isArray(o.ops) ? o.ops : [],
+        applyOpsToTemplates: Boolean(o.applyOpsToTemplates),
+        feature: text(o.feature, ''),
+        grayscale: Boolean(o.grayscale),
+        threshold: num(o.threshold, 0.72),
+        scales: text(o.scales, '1.0'),
+        topK: integer(o.topK, 5),
+        earlyStopScore: num(o.earlyStopScore, 0),
+        templates: [],
+      };
+      let sc = null;
+      if (o.sourceKey) {
+        params.sourceKey = text(o.sourceKey, '');
+      } else if (o.captureId) {
+        params.captureId = integer(o.captureId, 0);
+      } else {
+        const cap = await ctx.capture(o.fresh !== false);
+        if (!cap || !cap.captureId) {
+          return { ok: false, found: false, matched: false, count: 0, evaluated: 0, best: null, matches: [] };
+        }
+        params.captureId = cap.captureId;
+        sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+        if (sc?.active) {
+          params.region = toPhysicalRegion(params.region, sc);
+          params.scales = adaptScalesParam(params.scales, sc);
+        }
+      }
+      for (let i = 0; i < templates.length; i += 1) {
+        const rawItem = typeof templates[i] === 'string'
+          ? { id: templates[i], name: templates[i], asset: templates[i] }
+          : { ...templates[i] };
+        if (rawItem.asset) {
+          const a = await ctx.asset(String(rawItem.asset));
+          if (!a || !a.base64) throw new NodeError(`找不到模板素材: ${rawItem.asset}`);
+          rawItem.image = a.base64;
+          rawItem.templateKey = `${a.name}:${a.mtime || 0}`;
+          if (!rawItem.id) rawItem.id = a.name;
+          if (!rawItem.name) rawItem.name = a.name;
+          delete rawItem.asset;
+        }
+        if (rawItem.maskAsset) {
+          const ma = await ctx.asset(String(rawItem.maskAsset));
+          if (!ma || !ma.base64) throw new NodeError(`找不到掩膜素材: ${rawItem.maskAsset}`);
+          rawItem.mask = ma.base64;
+          rawItem.maskKey = `${ma.name}:${ma.mtime || 0}`;
+          delete rawItem.maskAsset;
+        }
+        if (!rawItem.id) rawItem.id = `tpl_${i}`;
+        params.templates.push(rawItem);
+      }
+      const raw = await ctx.host.matchTemplates(params);
+      return toLogicalBoxResult(raw, sc);
+    },
     readKeyHint: (labelPattern, opts = {}) => {
       const o = (opts && typeof opts === 'object') ? opts : {};
       return readKeyHint(sdk, labelPattern, (ctx.dryRun === true) ? { ...o, dryRun: true } : o);
@@ -1851,6 +1993,12 @@ function createMeoSdk(ctx, nodeId = null) {
     const win = o.hwnd || ctx.window?.hwnd ? ctx.window : await ctx.resolveWindow?.();
     return ctx.host.cursorState({ ...o, hwnd: Number(o.hwnd || win?.hwnd || 0) });
   };
+  sdk.lastInputAgeMs = async () => {
+    await guard();
+    if (ctx.dryRun) return { ok: true, lastInputAgeMs: 999999, humanIdleMs: 999999, humanActive: false, dryRun: true };
+    requireHost('lastInputInfo');
+    return ctx.host.lastInputInfo();
+  };
   sdk.audio = {
     start: async (opts = {}) => {
       await guard();
@@ -1901,6 +2049,31 @@ function createMeoSdk(ctx, nodeId = null) {
       requireHost('audioCheck');
       return ctx.host.audioCheck('audio_template_match', opts || {});
     },
+    setProcessMute: async (muted = true, opts = {}) => {
+      await guard();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      if (ctx.dryRun) return { ok: true, dryRun: true, found: false, muted: Boolean(muted) };
+      requireHost('audioSetProcessMute');
+      const payload = {
+        muted: Boolean(muted),
+        hwnd: Number(o.hwnd || ctx.window?.hwnd || 0),
+        ...(o.pid ? { pid: integer(o.pid, 0) } : {}),
+        ...(o.volume !== undefined ? { volume: num(o.volume, 1) } : {}),
+        autoRestore: o.autoRestore !== false,
+      };
+      return ctx.host.audioSetProcessMute(payload);
+    },
+    getProcessMute: async (opts = {}) => {
+      await guard();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      if (ctx.dryRun) return { ok: true, dryRun: true, found: false, muted: false };
+      requireHost('audioGetProcessMute');
+      const payload = {
+        hwnd: Number(o.hwnd || ctx.window?.hwnd || 0),
+        ...(o.pid ? { pid: integer(o.pid, 0) } : {}),
+      };
+      return ctx.host.audioGetProcessMute(payload);
+    },
   };
   sdk.rt = {
     createController: (config = {}) => createRealtimeController(sdk, config, {
@@ -1918,6 +2091,16 @@ function createMeoSdk(ctx, nodeId = null) {
         onHeartbeat: (hb) => {
           if (typeof ctx.emit === 'function') {
             ctx.emit({ type: 'heartbeat', source: 'realtime_standby', ...hb });
+          }
+        },
+      });
+    },
+    runSentinelGroup: (config = {}) => {
+      const c = (config && typeof config === 'object') ? config : {};
+      return runSentinelGroup(sdk, (ctx.dryRun === true) ? { ...c, dryRun: true } : c, {
+        onHeartbeat: (hb) => {
+          if (typeof ctx.emit === 'function') {
+            ctx.emit({ type: 'heartbeat', source: 'sentinel_group', ...hb });
           }
         },
       });
@@ -1943,6 +2126,27 @@ function createMeoSdk(ctx, nodeId = null) {
     navigateTo: (opts = {}) => {
       const o = (opts && typeof opts === 'object') ? opts : {};
       return navigateTo(sdk, (ctx.dryRun === true) ? { ...o, dryRun: true } : o);
+    },
+    controlAction: async (opts = {}) => {
+      await guard();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const action = text(o.action, '').trim().toLowerCase();
+      if (!['invoke', 'select_item', 'set_value', 'list_items'].includes(action)) {
+        throw new NodeError('ui.controlAction 的 action 仅支持 invoke / select_item / set_value / list_items');
+      }
+      if (ctx.isChildSession || ctx.effectiveInputMode?.() === 'cdp') {
+        throw new NodeError('ui.controlAction 仅支持本机非 CDP 原生桌面窗口');
+      }
+      if (ctx.dryRun) {
+        return { ok: true, dryRun: true, found: false, action };
+      }
+      requireHost('uiControlAction');
+      let hwnd = Number(o.hwnd || ctx.window?.hwnd || 0);
+      if (!(hwnd > 0)) {
+        const w = await ctx.requireWindow();
+        hwnd = Number(w?.hwnd || 0);
+      }
+      return ctx.host.uiControlAction({ ...o, action, hwnd });
     },
     detectScreen: async (opts = {}) => {
       await guard();

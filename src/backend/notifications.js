@@ -18,6 +18,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { windowsPowerShellEnv } = require('../shared/program-environment');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const DEFAULT_CONFIG = {
@@ -78,6 +79,7 @@ function sendWindowsToast(title, message) {
     ].join(' ');
     try {
       const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], {
+        env: windowsPowerShellEnv(),
         windowsHide: true,
         stdio: 'ignore',
       });

@@ -8,6 +8,7 @@ const { normalizeFlow } = require('../shared/flow');
 const { createUiGraphStore } = require('./ui-graphs');
 const { finalizeBundle } = require('./bundle-privacy');
 const { routePath } = require('../shared/bundle-privacy');
+const { resolveModuleCandidates, dirOfScriptModule } = require('../shared/script-module-contract');
 const { isStopError } = require('../engine/primitives');
 
 const BUNDLE_FORMAT = 'meo-flow-bundle';
@@ -39,6 +40,7 @@ function maxSemver(a, b) {
 // Forward-compatibility feature floor: detect newer engine APIs/props so shared .meobundle
 // files warn early if imported into an older MeoAssistant desktop release.
 const FEATURE_MIN_VERSIONS = [
+  { version: '1.2.0', scriptRe: /\bmeo\s*\.\s*(?:vision\s*\.\s*(?:runPipeline|matchTemplates)\b|require\b|rt\s*\.\s*runSentinelGroup\b|audio\s*\.\s*(?:setProcessMute|getProcessMute)\b|ui\s*\.\s*controlAction\b)/ },
   { version: '1.1.0', scriptRe: /\bmeo\s*\.\s*(?:window\s*\.\s*toScreen\b|sidecar\s*\.\s*onRunEnd\b|http\s*\(\s*\{)/ },
   { version: '1.1.0', scriptRe: /\bmeo\s*\.\s*sidecar\s*\.\s*(?:start|ensure|health)\s*\([^;]*?\b(?:base_url|on_run_end_url)\s*:/ },
   { version: '0.2.0', scriptRe: /\b(meo\s*\.\s*withOcrProfile|meo\s*\.\s*vision\s*\.\s*(?:countSlots|readText))\b/ },
@@ -62,6 +64,7 @@ function inferFlowMinEngineVersion(flow) {
       req = maxSemver(req, '1.1.0');
     }
     if (n?.type === 'vision.ui_control') req = maxSemver(req, '1.0.0');
+    if (n?.type === 'vision.ui_control_action') req = maxSemver(req, '1.2.0');
     if ((n?.type === 'code.script' || n?.type === 'code.expr_node') && typeof v.code === 'string') {
       scripts.push(v.code);
     }
@@ -346,6 +349,28 @@ function sanitizeAutoTaskForExport(rawTask, { stripLocalPaths = true } = {}) {
       }
     }
   }
+  if (stripLocalPaths && Array.isArray(task.profiles)) {
+    for (const prof of task.profiles) {
+      if (!prof || !prof.step_overrides || typeof prof.step_overrides !== 'object') continue;
+      for (const [sid, ov] of Object.entries(prof.step_overrides)) {
+        if (!ov || !ov.options || typeof ov.options !== 'object') continue;
+        for (const [k, v] of Object.entries(ov.options)) {
+          if (containsLocalAbsolutePath(v)) {
+            stripped.push({
+              scope: 'auto_task_profile_option',
+              task_id: task.id,
+              task_name: task.name || task.id,
+              flow_id: '',
+              key: `${prof.name || prof.id}.${sid}.${k}`,
+              label: `${task.name || task.id} [${prof.name || prof.id}] · ${k}`,
+              redacted_path: redactPathForReport(v),
+            });
+            ov.options[k] = '';
+          }
+        }
+      }
+    }
+  }
   return { task, stripped };
 }
 
@@ -486,6 +511,17 @@ function collectFlowReferences(flow, assetNameSet, userDataRelSet = null, allFlo
       const p = normalizeRelDataPath(m[1]);
       if (p) dataFiles.add(p);
     }
+    const reqRe = /\b(?:meo\s*\.\s*)?require\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+    while ((m = reqRe.exec(code)) !== null) {
+      const resolved = resolveModuleCandidates(m[1], '');
+      if (!resolved.ok) continue;
+      if (userDataRelSet && userDataRelSet.size) {
+        const hit = resolved.candidates.find((c) => userDataRelSet.has(c));
+        if (hit) dataFiles.add(`user-data/${hit}`);
+      } else if (resolved.candidates[0]) {
+        dataFiles.add(`user-data/${resolved.candidates[0]}`);
+      }
+    }
     const pathPropRe = /(?:coarseDataPath|fineDataPath|dataPath|modelPath)\s*:\s*['"]([^'"]+)['"]/g;
     while ((m = pathPropRe.exec(code)) !== null) {
       const p = normalizeRelDataPath(m[1]);
@@ -522,6 +558,29 @@ function collectFlowReferences(flow, assetNameSet, userDataRelSet = null, allFlo
   for (const w of (flow.watchers || [])) {
     if (w?.handlerFlowId) subflowIds.add(String(w.handlerFlowId));
     if (w?.asset && assetNameSet.has(w.asset)) assetNames.add(w.asset);
+  }
+
+  // Option/choice/list thumbnail assets (GAP-146)
+  for (const opt of (Array.isArray(flow.options) ? flow.options : [])) {
+    if (!opt || typeof opt !== 'object') continue;
+    if (opt.asset && assetNameSet.has(opt.asset)) assetNames.add(opt.asset);
+    if (Array.isArray(opt.choices)) {
+      for (const ch of opt.choices) {
+        if (ch?.asset && assetNameSet.has(ch.asset)) assetNames.add(ch.asset);
+      }
+    }
+    if (Array.isArray(opt.default)) {
+      for (const item of opt.default) {
+        if (item?.asset && assetNameSet.has(item.asset)) assetNames.add(item.asset);
+      }
+    }
+  }
+  for (const val of Object.values(flow.option_values || {})) {
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item?.asset && assetNameSet.has(item.asset)) assetNames.add(item.asset);
+      }
+    }
   }
 
   for (const n of (flow.nodes || [])) {
@@ -801,6 +860,44 @@ async function exportBundle({
         ...(meta.project ? { project: meta.project } : {}),
         ...(meta.note ? { note: meta.note } : {}),
       });
+    }
+  }
+
+  // Transitively collect nested require(...) dependencies inside bundled scripts/ modules (GAP-142)
+  {
+    const scannedMods = new Set();
+    const queue = [...allDataFiles];
+    const reqRe = /\b(?:meo\s*\.\s*)?require\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+    while (queue.length > 0) {
+      const rel = String(queue.shift() || '');
+      const cleanRel = rel.replace(/\\/g, '/').replace(/^\/+/, '');
+      const norm = cleanRel.toLowerCase().startsWith('user-data/') ? cleanRel.slice('user-data/'.length) : cleanRel;
+      if (!norm.toLowerCase().startsWith('scripts/') || !norm.toLowerCase().endsWith('.js')) continue;
+      const key = norm.toLowerCase();
+      if (scannedMods.has(key)) continue;
+      scannedMods.add(key);
+      const full = path.resolve(DATA_DIR, 'user-data', norm);
+      if (!full.startsWith(DATA_DIR + path.sep) || !fs.existsSync(full) || !fs.statSync(full).isFile()) continue;
+      let src = '';
+      try { src = fs.readFileSync(full, 'utf8'); } catch { continue; }
+      const modDir = dirOfScriptModule(norm);
+      reqRe.lastIndex = 0;
+      let m;
+      while ((m = reqRe.exec(src)) !== null) {
+        const res = resolveModuleCandidates(m[1], modDir);
+        if (!res.ok) continue;
+        for (const cand of res.candidates) {
+          const cf = path.resolve(DATA_DIR, 'user-data', cand);
+          if (cf.startsWith(DATA_DIR + path.sep) && fs.existsSync(cf) && fs.statSync(cf).isFile()) {
+            const targetRel = `user-data/${cand}`;
+            if (!allDataFiles.has(targetRel)) {
+              allDataFiles.add(targetRel);
+              queue.push(targetRel);
+            }
+            break;
+          }
+        }
+      }
     }
   }
 

@@ -281,6 +281,62 @@ export default function AutoTaskEditor({
                     { value: 'follow_flow', label: '默认：按各流程配置' },
                   ]}
                 />
+                <Select
+                  className="tiny"
+                  style={{ width: 152 }}
+                  value={draft.active_profile || ''}
+                  onChange={(e) => patchDraft({ active_profile: e.target.value })}
+                  title="切换本自动任务的命名配置预设（Profile），同队列复用不同步骤开关与参数组合"
+                  options={[
+                    { value: '', label: '预设：基础默认' },
+                    ...(Array.isArray(draft.profiles) ? draft.profiles : []).map((p) => ({ value: p.id, label: `预设：${p.name}`, description: p.description || '' })),
+                  ]}
+                />
+                <button
+                  type="button"
+                  className="btn tiny ghost"
+                  title="将当前队列各步骤开关与参数另存为一个新的命名预设（Profile）"
+                  onClick={() => {
+                    const existing = Array.isArray(draft.profiles) ? draft.profiles : [];
+                    const name = window.prompt('输入新配置预设名称（例如：方案 A / 极速模式）', `预设 ${existing.length + 1}`);
+                    if (!name || !name.trim()) return;
+                    const stepOverrides = {};
+                    for (const s of (draft.steps || [])) {
+                      if (!s?.id) continue;
+                      stepOverrides[s.id] = {
+                        enabled: s.enabled !== false,
+                        execution_mode: s.execution_mode || 'inherit',
+                        repeat_count: Number(s.repeat_count) || 1,
+                        use_custom_options: s.use_custom_options !== false,
+                        options: { ...(s.options || {}) },
+                      };
+                    }
+                    const nextId = `prof_${Date.now().toString(36)}`;
+                    const nextProf = {
+                      id: nextId,
+                      name: name.trim(),
+                      description: '',
+                      execution_mode: draft.execution_mode || 'local',
+                      step_overrides: stepOverrides,
+                    };
+                    patchDraft({ profiles: [...existing, nextProf], active_profile: nextId });
+                  }}
+                >
+                  <Plus size={11} /> 存预设
+                </button>
+                {draft.active_profile && (
+                  <button
+                    type="button"
+                    className="icon-btn micro danger"
+                    title="删除当前选中的配置预设"
+                    onClick={() => {
+                      const nextList = (draft.profiles || []).filter((p) => p.id !== draft.active_profile);
+                      patchDraft({ profiles: nextList, active_profile: '' });
+                    }}
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                )}
               </div>
 
               <div className="row gap-6">

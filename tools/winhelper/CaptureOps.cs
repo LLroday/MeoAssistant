@@ -158,6 +158,18 @@ internal static partial class Program
             img = CaptureDxgiBitmap(Convert.ToInt32(info["client_x"]), Convert.ToInt32(info["client_y"]), cw, ch);
             return img;
         }
+        if (mode == "wgc")
+        {
+            img = CaptureWgcBitmap(hwnd, true);
+            if (img == null) img = CapturePrintWindow(hwnd, true);
+            return img;
+        }
+        if (mode == "wgc")
+        {
+            img = CaptureWgcBitmap(hwnd, false);
+            if (img == null) img = CapturePrintWindow(hwnd, false);
+            return img;
+        }
         if (mode == "fast_screen" || mode == "fast")
         {
             int sx = Convert.ToInt32(info["client_x"]);
@@ -194,6 +206,12 @@ internal static partial class Program
             img = CapturePrintWindow(hwnd, false);
             if (img != null && IsBlank(img)) { img.Dispose(); img = null; }
             if (img == null) img = CaptureBitBlt(hwnd, Convert.ToInt32(info["width"]), Convert.ToInt32(info["height"]), false);
+            return img;
+        }
+        if (mode == "wgc")
+        {
+            img = CaptureWgcBitmap(hwnd, false);
+            if (img == null) img = CapturePrintWindow(hwnd, false);
             return img;
         }
         if (mode == "fast_screen" || mode == "fast")
@@ -418,7 +436,7 @@ internal static partial class Program
         string mode = GetString(p, "mode");
         if (mode.Length == 0) mode = "auto";
         bool hdrToSdr = GetBool(p, "hdrToSdr", false) || mode.Equals("hdr", StringComparison.OrdinalIgnoreCase) || mode.Equals("wgc_hdr", StringComparison.OrdinalIgnoreCase);
-        string captureMode = hdrToSdr ? "auto" : mode;
+        string captureMode = mode.Equals("wgc_hdr", StringComparison.OrdinalIgnoreCase) ? "wgc" : (hdrToSdr ? "auto" : mode);
         var bmp = CaptureClientBitmap(hwnd, captureMode);
         if (bmp == null) throw new Exception("截取窗口客户区失败（窗口可能已最小化或使用受保护渲染）");
         if (hdrToSdr) ApplyHdrToSdrLut(bmp, GetDouble(p, "hdrExposure", 0.55));

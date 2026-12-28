@@ -69,9 +69,17 @@ function createCdpHost({ run, admission, trackRunCapture, recordCaptureTiming })
     });
   }
 
-  async function capture(session, check, retain) {
+  async function capture(session, check, retain, opts = {}) {
     const started = Date.now();
-    const shot = await session.verifiedCapture();
+    const useScreencast = String(opts?.mode || '').toLowerCase() === 'screencast' || session.screencastActive;
+    if (useScreencast && !session.screencastActive) {
+      await session.startScreencast(opts);
+      run.runtime?.registerRunEndHook?.(`cdp_screencast:${session.wsUrl}`, async () => {
+        await session.stopScreencast().catch(() => {});
+        return { ok: true };
+      }, '停止 CDP Screencast');
+    }
+    const shot = useScreencast ? await session.verifiedScreencastCapture(opts) : await session.verifiedCapture();
     check();
     if (!shot?.data || shot.target?.id !== run.cdpTarget.id) throw new NodeError('CDP 返回了无效截图或错误页面');
     const imp = await wh.call('import_capture', { data: shot.data }, 30000);
@@ -98,7 +106,16 @@ function createCdpHost({ run, admission, trackRunCapture, recordCaptureTiming })
   }
 
   return {
-    cdpCapture: cfg => operate(cfg, (session, check) => capture(session, check, true)),
+    cdpCapture: (cfg, opts = {}) => operate(cfg, (session, check) => capture(session, check, true, opts)),
+    cdpScreencastStart: (cfg, opts = {}) => operate(cfg, async (session) => {
+      const res = await session.startScreencast(opts);
+      run.runtime?.registerRunEndHook?.(`cdp_screencast:${session.wsUrl}`, async () => {
+        await session.stopScreencast().catch(() => {});
+        return { ok: true };
+      }, '停止 CDP Screencast');
+      return res;
+    }),
+    cdpScreencastStop: (cfg) => operate(cfg, (session) => session.stopScreencast()),
     cdpCursorState: (cfg, opts = {}) => operate(cfg, async (session, check) => {
       const frame = await session.frameIdentity();
       const { cursor } = await readPageCursor(session, [{ ...opts, id: 'cursor' }], frame);
@@ -109,7 +126,7 @@ function createCdpHost({ run, admission, trackRunCapture, recordCaptureTiming })
     }),
     async cdpScan(cfg, params = {}) {
       return operate(cfg, async (session, check) => {
-        const cap = await capture(session, check, params.ephemeral === false);
+        const cap = await capture(session, check, params.ephemeral === false, { mode: params.mode });
         try {
           const cursorChecks = params.checks.filter(c => c.kind === 'cursor_state');
           const checks = params.checks.filter(c => c.kind !== 'cursor_state');

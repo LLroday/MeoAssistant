@@ -113,7 +113,7 @@ const DEFAULT_PROP_HELP = {
   maxArea: '最大连通域面积（0 表示不限）',
   computeHeading: '开启后通过 PCA 主轴计算箭头/目标的朝向角度（度）',
   exitExpr: '满足该表达式时提前退出反应器循环（如 =vars.done == true）',
-  captureMode: '截帧通道：auto / bitblt / printwindow / screen',
+  captureMode: '截帧通道：auto / fast_screen / wgc / wgc_hdr / screencast / bitblt / printwindow / screen',
   case1: '分支 1 匹配值（支持字符串、数字或 =表达式）',
   case2: '分支 2 匹配值',
   case3: '分支 3 匹配值',
@@ -164,6 +164,7 @@ for (const meta of Object.values(NODE_TYPES)) {
   if (!Array.isArray(meta.props)) continue;
   for (const p of meta.props) {
       if (meta.type === 'vision.ui_control') p.help = (p.help || '') + '。本机窗口先用 inspect_ui_controls 唯一定位，未命中或歧义不得使用坐标。';
+      if (meta.type === 'vision.ui_control_action' && p.id === 'action') p.help = (p.help || '') + '。仅支持本机非 CDP 窗口，先用 inspect_ui_controls 确认控件属性。';
       if (meta.type === 'system.schedule_run') p.help = (p.help || '') + '。在调度中心预览未来 24 小时冲突。wait 只在受理前限时等候。';
       if (meta.type === 'vision.multi_check' && p.id === 'checks') p.help = (p.help || '') + '。compare_flow_offline 可用正负样本对照历史版本的静态分支。';
     if (meta.type === 'control.reactor' && p.id === 'rules') p.help = (p.help || '') + '。可从示教片段提取候选规则。先检查正负样本与动作回执，触发次数不代表目标已完成。';

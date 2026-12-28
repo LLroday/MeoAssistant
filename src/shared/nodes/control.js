@@ -187,6 +187,10 @@ add({
     prop('captureMode', '截图模式', 'select', 'inherit', { options: [
       { value: 'inherit', label: '跟随全局/流程设置' },
       { value: 'auto', label: '自动' },
+      { value: 'fast_screen', label: '极速前台 (DXGI/DIB)' },
+      { value: 'wgc', label: 'WGC 遮挡后台高帧率' },
+      { value: 'wgc_hdr', label: 'WGC (HDR)' },
+      { value: 'screencast', label: 'CDP Screencast 高频流' },
       { value: 'bitblt', label: 'BitBlt（高速）' },
       { value: 'printwindow', label: 'PrintWindow' },
       { value: 'screen', label: '屏幕区域' },

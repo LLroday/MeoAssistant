@@ -72,11 +72,13 @@ advanced('vision.verticalMotionProbe', { opts: opt('slot、reset、regions、sca
 advanced('vision.createOutlierFilter', { opts: opt('数值范围、突变阈值及连续确认次数，见 meo.nav.createOutlierFilter') }, '{ update, reset, value, stats }', '过滤连续测量中的孤立异常值。每个时间序列应独立创建。', 'const f = meo.vision.createOutlierFilter();\nmeo.log(f.update(12));');
 
 const rt = group('realtime_control');
+rt('lastInputAgeMs', {}, 'Promise<{ ok, lastInputAgeMs, humanIdleMs, lastInjectedAgeMs?, humanActive }>', '查询系统最近物理输入距今毫秒数并自动过滤引擎自身注入的键鼠事件，供手动伴侣模式实现人工操作让权。', 'const idle = await meo.lastInputAgeMs();\nmeo.log(idle.humanIdleMs);');
 rt('audio.status', {}, 'Promise<{ running, mode? }>', '读取音频采集状态。采集须先调用 meo.audio.start。', 'meo.log(await meo.audio.status());');
 rt('audio.reset', { slot }, ok, '清空音频检测历史，不启动采集。', 'await meo.audio.reset("signal");');
 rt('audio.rmsSpike', { opts: opt('slot、windowMs、minDelta、minSpikeRatio、warmupFrames') }, 'Promise<{ matched, rms }>', '在已启动的音频流中检测音量突变。', 'const spike = await meo.audio.rmsSpike({ slot: "signal", windowMs: 80 });');
 rt('audio.bandEnergy', { opts: opt('slot、freqMinHz、freqMaxHz、minBandEnergy、minBandRatio') }, 'Promise<{ matched, bandEnergy }>', '在已启动的音频流中测量指定频段能量。', 'const band = await meo.audio.bandEnergy({ freqMinHz: 500, freqMaxHz: 2500 });');
 rt('audio.templateMatch', { opts: opt('已注册的 templateKey，以及 windowMs、threshold、minRms') }, 'Promise<{ matched, score }>', '用 meo.audio.registerTemplate 登记的模板匹配当前音频窗口。', 'const sound = await meo.audio.templateMatch({ templateKey: "cue", threshold: 0.9 });');
+rt('audio.getProcessMute', { opts: opt('可选 pid 或 hwnd，默认使用当前绑定目标窗口') }, 'Promise<{ ok, found, pid, muted, volume }>', '查询目标窗口所属进程当前的 WASAPI 音频静音状态与音量。', 'const st = await meo.audio.getProcessMute();\nmeo.log(st.muted);');
 
 const data = group('data_files');
 data('readDataFile', { relPath: pathArg }, 'string | null', '读取 UTF-8 文本，文件不存在返回 null。JSON 文件需自行解析。', 'const raw = meo.readDataFile("records/daily.json");\nif (raw) meo.log(JSON.parse(raw));');

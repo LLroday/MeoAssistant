@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { exec, spawn } = require('node:child_process');
+const { runProgramCommand } = require('../engine/program');
 const winhelper = require('../engine/winhelper');
 const { createScanScope } = require('../engine/scan-scope');
 const visionBackend = require('../engine/vision-backend');
@@ -739,6 +739,10 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         if (cs || run.record.dry_run) throw new Error('只支持本机实跑读取窗口控件');
         return require('./ui-automation').inspectUiControls(args, { signal });
       },
+      async uiControlAction(args, signal) {
+        if (cs || run.record.dry_run) throw new Error('只支持本机实跑操作原生窗口控件');
+        return require('./ui-automation').performUiControlAction(args, { signal });
+      },
       async windowInfo(hwnd) {
         const res = cs ? await cs.windowInfo(hwnd) : await winhelper.call('window_info', { hwnd });
         if (res && res.title) run.stats.last_window_title = res.title;
@@ -969,6 +973,10 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         if (cs) return cs.cursorState(opts);
         return winhelper.call('cursor_state', opts || {}, 4000);
       },
+      async lastInputInfo() {
+        if (cs && typeof cs.lastInputInfo === 'function') return cs.lastInputInfo();
+        return winhelper.call('last_input_info', {}, 2500);
+      },
       async audioStart(opts = {}) {
         return winhelper.call('audio_start', opts || {}, 8000);
       },
@@ -986,6 +994,29 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
       },
       async audioCheck(method, opts = {}) {
         return winhelper.call(String(method || 'audio_rms_spike'), opts || {}, 5000);
+      },
+      async audioSetProcessMute(opts = {}) {
+        const res = await winhelper.call('audio_set_process_mute', opts || {}, 5000);
+        if (res?.ok && res.found && res.pid > 0 && opts?.autoRestore !== false) {
+          const pid = Number(res.pid);
+          const prevMuted = Boolean(res.previousMuted);
+          const prevVolume = typeof res.previousVolume === 'number' ? res.previousVolume : undefined;
+          run.runtime.registerRunEndHook(`process_mute:${pid}`, async () => {
+            try {
+              return await winhelper.call('audio_set_process_mute', {
+                pid,
+                muted: prevMuted,
+                ...(prevVolume !== undefined ? { volume: prevVolume } : {}),
+              }, 4000);
+            } catch (e) {
+              return { ok: false, error: e?.message || String(e) };
+            }
+          }, `恢复进程 ${pid} 音量`);
+        }
+        return res;
+      },
+      async audioGetProcessMute(opts = {}) {
+        return winhelper.call('audio_get_process_mute', opts || {}, 5000);
       },
       async drag(x1, y1, x2, y2, duration, button, meta = null) {
         const params = { x1, y1, x2, y2, duration, button };
@@ -1236,23 +1267,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         if (cs && typeof cs.runProgram === 'function') {
           return cs.runProgram({ command: cmd, cwd, wait, timeout });
         }
-        const env = { ...process.env, MEO_EXECUTION_MODE: 'local' };
-        if (!wait) {
-          const child = spawn(cmd, { shell: true, cwd, env, detached: true, stdio: 'ignore', windowsHide: true });
-          child.unref();
-          return { ok: true, exitCode: 0, stdout: '', stderr: '', session: 'local' };
-        }
-        return new Promise((resolve) => {
-          exec(cmd, { cwd, env, timeout: timeout * 1000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
-            resolve({
-              ok: !err,
-              exitCode: err && typeof err.code === 'number' ? err.code : (err ? -1 : 0),
-              stdout: String(stdout || '').slice(-10000),
-              stderr: String(stderr || '').slice(-5000),
-              session: 'local',
-            });
-          });
-        });
+        return runProgramCommand(cmd, { cwd, wait, timeout });
       },
       async hudUpdate(text, opts = null) {
         run.usedHud = true;
@@ -1807,6 +1822,31 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     run.record.status = 'running';
     queueBroadcastEvent({ type: 'resumed', run_id: run.record.run_id, flow_id: run.record.flow_id });
     return true;
+  }
+
+  function toggleSentinelTrigger(runId = '', triggerId = '', enabled = true) {
+    const tid = String(triggerId || '').trim();
+    if (!tid) return { ok: false, error: '缺少 trigger_id' };
+    const id = runId || activeRunId;
+    const run = id ? runs.get(id) : currentRun();
+    if (!run || !['running', 'paused'].includes(run.record.status)) {
+      return { ok: false, error: '目标运行不存在或未处于活跃状态' };
+    }
+    const key = `sentinel.${tid}.enabled`;
+    const val = Boolean(enabled);
+    run.runtime.variables[key] = val;
+    if (run.runtime._varPushListeners) {
+      for (const fn of run.runtime._varPushListeners) {
+        try { fn(key, val); } catch { /* ignore */ }
+      }
+    }
+    queueBroadcastEvent({
+      type: 'sentinel_toggle',
+      run_id: run.record.run_id,
+      trigger_id: tid,
+      enabled: val,
+    });
+    return { ok: true, run_id: run.record.run_id, trigger_id: tid, enabled: val };
   }
 
   async function triggerHotkeyAction(action, combo = '') {
@@ -3800,6 +3840,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     activeRuns,
     hasUnfinishedRuns: () => admission.pendingCount > 0 || [...runs.values()].some(run => !run.finalized),
     listRuns,
+    toggleSentinelTrigger,
     probeWindow,
     listCdpTargets: (endpoint = '') => cdp.listTargets(endpoint),
     captureScreenshot,

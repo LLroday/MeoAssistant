@@ -65,6 +65,12 @@ internal static partial class Program
             dxgiActive = (_dxgiDevice != IntPtr.Zero || _dxgiStaging != IntPtr.Zero || _dxgiReuseBuf != null);
         }
 
+        bool wgcActive;
+        lock (WgcLock)
+        {
+            wgcActive = (_wgcSession != IntPtr.Zero || _wgcD3dDevice != IntPtr.Zero || _wgcStaging != IntPtr.Zero || _wgcReuseBuf != null);
+        }
+
         bool dibActive;
         lock (FastDibLock)
         {
@@ -109,6 +115,7 @@ internal static partial class Program
             "shmSlotLimit", MaxShmSlots,
             "shmByteLimit", MaxShmBytes,
             "dxgiActive", dxgiActive,
+            "wgcActive", wgcActive,
             "dibActive", dibActive
         );
     }
@@ -148,11 +155,13 @@ internal static partial class Program
         int clearedSourceImages = clearCaches ? ClearSourceImageCache() : 0;
         int clearedShm = 0;
         bool releasedDxgi = false;
+        bool releasedWgc = false;
 
         if (releaseCaptureDevices)
         {
             clearedShm = ReleaseIdleShmSlots();
             releasedDxgi = ReleaseIdleDxgi();
+            releasedWgc = ReleaseIdleWgc();
             ReleaseIdleFastDib();
             ReleaseRealtimeScratchBuffers();
             ReleaseGuideNavScratch();
@@ -209,6 +218,7 @@ internal static partial class Program
             "clearedSourceImages", clearedSourceImages,
             "clearedShmSlots", clearedShm,
             "releasedDxgi", releasedDxgi,
+            "releasedWgc", releasedWgc,
             "beforeManagedBytes", beforeManaged,
             "afterManagedBytes", afterManaged,
             "beforePrivateBytes", beforePrivate,

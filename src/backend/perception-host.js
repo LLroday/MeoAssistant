@@ -3,6 +3,7 @@
 const wh = require('../engine/winhelper');
 const vision = require('../engine/vision-backend');
 const { readCaptureOcr } = require('../engine/capture-ocr');
+const { resolveOcrProfileDir } = require('../engine/ocr');
 const { isStopError } = require('../engine/primitives');
 const { templateKeys } = require('../engine/image-cache');
 const { isAssetName } = require('../shared/util');
@@ -55,6 +56,26 @@ function createPerceptionHost({ storage, configStore, fixed, useShm = () => true
     async featureMatch(params) {
       checkSource(params);
       return vision.featureMatch(params, options(params));
+    },
+    async matchTemplates(params) {
+      checkSource(params);
+      return vision.matchTemplates(params, options(params));
+    },
+    async visionPipeline(params) {
+      checkSource(params);
+      const payload = { ...(params || {}) };
+      if (payload.head && typeof payload.head === 'object' && String(payload.head.kind || payload.head.type || '').toLowerCase() === 'ocr') {
+        const settings = getSettings();
+        payload.head = { ...payload.head };
+        if (!payload.head.modelDir) {
+          const prof = String(payload.head.profile || 'fast').trim().toLowerCase();
+          payload.head.modelDir = resolveOcrProfileDir(prof === 'accurate' ? 'accurate' : 'fast', {
+            modelDir: settings.ocr_model_dir || '',
+            accurateModelDir: settings.ocr_accurate_model_dir || '',
+          });
+        }
+      }
+      return vision.visionPipeline(payload, options(params));
     },
     async matchTemplate(params) {
       checkSource(params);

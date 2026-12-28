@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile, spawn } = require('node:child_process');
+const { windowsPowerShellEnv } = require('../shared/program-environment');
 const visionBackend = require('./vision-backend');
 
 const VALID_OCR_PROFILES = Object.freeze(['auto', 'fast', 'accurate', 'vlm']);
@@ -159,7 +160,7 @@ function ensureServer() {
   serverProc = spawn(
     'powershell.exe',
     ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', OCR_SERVER_SCRIPT],
-    { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+    { env: windowsPowerShellEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
   );
   serverBuffer = '';
   serverProc.stdin.on('error', () => {});
@@ -639,7 +640,7 @@ function ocrPngLegacy(pngBase64, region = '', lang = '') {
     const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', OCR_SCRIPT, '-Path', tmp];
     if (region) args.push('-Region', String(region));
     if (lang) args.push('-Lang', String(lang));
-    execFile('powershell.exe', args, { windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
+    execFile('powershell.exe', args, { env: windowsPowerShellEnv(), windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
       try { fs.unlinkSync(tmp); } catch { /* ignore */ }
       const text = String(stdout || '').trim();
       const line = text.split(/\r?\n/).filter((x) => x.trim().startsWith('{')).pop();

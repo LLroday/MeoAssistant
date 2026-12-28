@@ -550,6 +550,157 @@ async function detectOnnx(borrow, params, { customPath = '' } = {}) {
   return res;
 }
 
+function offsetBox(box, ox, oy) {
+  if (!box || typeof box !== 'object' || (!ox && !oy)) return;
+  if (typeof box.x === 'number') box.x = Math.round((box.x + ox) * 10) / 10;
+  if (typeof box.y === 'number') box.y = Math.round((box.y + oy) * 10) / 10;
+  if (typeof box.left === 'number') box.left = Math.round((box.left + ox) * 10) / 10;
+  if (typeof box.top === 'number') box.top = Math.round((box.top + oy) * 10) / 10;
+  if (typeof box.centerX === 'number') box.centerX = Math.round((box.centerX + ox) * 10) / 10;
+  if (typeof box.centerY === 'number') box.centerY = Math.round((box.centerY + oy) * 10) / 10;
+}
+
+function applyRegionOffsetToPipelineResult(res, ox, oy) {
+  if (!res || typeof res !== 'object' || (!ox && !oy)) return res;
+  if (res.found || res.kind === 'mask_ratio') offsetBox(res, ox, oy);
+  if (res.best && typeof res.best === 'object') offsetBox(res.best, ox, oy);
+  for (const key of ['matches', 'rects', 'lines', 'all']) {
+    if (Array.isArray(res[key])) {
+      for (const item of res[key]) offsetBox(item, ox, oy);
+    }
+  }
+  return res;
+}
+
+function stripCachedTemplateImages(list) {
+  if (!Array.isArray(list)) return { stripped: list, originals: new Map() };
+  const originals = new Map();
+  const stripped = list.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const copy = { ...item };
+    if (copy.templateKey && copy.image) {
+      originals.set(copy.templateKey, copy.image);
+      if (proTemplateKeys.has(copy.templateKey)) delete copy.image;
+    }
+    if (copy.maskKey && copy.mask) {
+      const mk = `mask:${copy.maskKey}`;
+      originals.set(mk, copy.mask);
+      if (proTemplateKeys.has(mk)) delete copy.mask;
+    }
+    return copy;
+  });
+  return { stripped, originals };
+}
+
+function restoreTemplateImages(list, originals, missingSet) {
+  if (!Array.isArray(list)) return list;
+  return list.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const copy = { ...item };
+    if (copy.templateKey && !copy.image && originals.has(copy.templateKey) && (!missingSet.size || missingSet.has(copy.templateKey))) {
+      proTemplateKeys.delete(copy.templateKey);
+      copy.image = originals.get(copy.templateKey);
+    }
+    if (copy.maskKey && !copy.mask) {
+      const mk = `mask:${copy.maskKey}`;
+      if (originals.has(mk) && (!missingSet.size || missingSet.has(mk))) {
+        proTemplateKeys.delete(mk);
+        copy.mask = originals.get(mk);
+      }
+    }
+    return copy;
+  });
+}
+
+function rememberTemplateKeys(originals) {
+  for (const key of originals.keys()) proTemplateKeys.add(key);
+}
+
+function parseMissingKeys(errMsg) {
+  const m = /template_not_cached:([^\r\n]+)/.exec(String(errMsg || ''));
+  if (!m) return new Set();
+  return new Set(m[1].split(',').map((s) => s.trim()).filter(Boolean));
+}
+
+async function matchTemplates(borrow, params, { customPath = '' } = {}) {
+  const payload = { ...(params || {}) };
+  let ox = 0, oy = 0;
+  if (!payload.sourceKey && !payload.sourceImage && !payload.sourcePath && payload.captureId) {
+    const reg = parseRegionOrigin(payload.region);
+    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'src', borrow);
+    if (frame.kind === 'shm') payload.sourceShm = frame.shmName;
+    else payload.sourceImage = frame.base64;
+    if (payload.region) {
+      ox = frame.offsetX ?? reg.x; oy = frame.offsetY ?? reg.y;
+      payload.region = '';
+    }
+    delete payload.captureId;
+  }
+  const { stripped, originals } = stripCachedTemplateImages(payload.templates);
+  payload.templates = stripped;
+  let res;
+  try {
+    res = await callWithSource('match_templates', payload, 60000, customPath);
+  } catch (e) {
+    if (isStopError(e) || !String(e?.message || '').includes('template_not_cached')) throw e;
+    payload.templates = restoreTemplateImages(payload.templates, originals, parseMissingKeys(e.message));
+    res = await callWithSource('match_templates', payload, 60000, customPath);
+  }
+  rememberTemplateKeys(originals);
+  return applyRegionOffsetToPipelineResult(res, ox, oy);
+}
+
+async function visionPipeline(borrow, params, { customPath = '' } = {}) {
+  const payload = { ...(params || {}) };
+  if (payload.head && typeof payload.head === 'object') payload.head = { ...payload.head };
+  let ox = 0, oy = 0;
+  if (!payload.sourceKey && !payload.sourceImage && !payload.sourcePath && payload.captureId) {
+    const reg = parseRegionOrigin(payload.region);
+    const frame = await exportCaptureToProFrame(payload.captureId, payload.region || '', 'src', borrow);
+    if (frame.kind === 'shm') payload.sourceShm = frame.shmName;
+    else payload.sourceImage = frame.base64;
+    if (payload.region) {
+      ox = frame.offsetX ?? reg.x; oy = frame.offsetY ?? reg.y;
+      payload.region = '';
+    }
+    delete payload.captureId;
+  }
+  const originals = new Map();
+  if (payload.head && Array.isArray(payload.head.templates)) {
+    const prep = stripCachedTemplateImages(payload.head.templates);
+    payload.head.templates = prep.stripped;
+    for (const [k, v] of prep.originals) originals.set(k, v);
+  } else if (payload.head && payload.head.templateKey && payload.head.image) {
+    originals.set(payload.head.templateKey, payload.head.image);
+    if (proTemplateKeys.has(payload.head.templateKey)) delete payload.head.image;
+    if (payload.head.maskKey && payload.head.mask) {
+      const mk = `mask:${payload.head.maskKey}`;
+      originals.set(mk, payload.head.mask);
+      if (proTemplateKeys.has(mk)) delete payload.head.mask;
+    }
+  }
+  let res;
+  try {
+    res = await callWithSource('vision_pipeline', payload, 60000, customPath);
+  } catch (e) {
+    if (isStopError(e) || !String(e?.message || '').includes('template_not_cached')) throw e;
+    const missing = parseMissingKeys(e.message);
+    if (payload.head && Array.isArray(payload.head.templates)) {
+      payload.head.templates = restoreTemplateImages(payload.head.templates, originals, missing);
+    } else if (payload.head && payload.head.templateKey && originals.has(payload.head.templateKey)) {
+      proTemplateKeys.delete(payload.head.templateKey);
+      payload.head.image = originals.get(payload.head.templateKey);
+      if (payload.head.maskKey && originals.has(`mask:${payload.head.maskKey}`)) {
+        proTemplateKeys.delete(`mask:${payload.head.maskKey}`);
+        payload.head.mask = originals.get(`mask:${payload.head.maskKey}`);
+      }
+    }
+    res = await callWithSource('vision_pipeline', payload, 60000, customPath);
+  }
+  rememberTemplateKeys(originals);
+  return applyRegionOffsetToPipelineResult(res, ox, oy);
+}
+
 async function buildPyramid(params, { customPath = '' } = {}) {
   return callPro('build_pyramid', params || {}, 180000, customPath);
 }
@@ -665,6 +816,8 @@ module.exports = {
   getStatus,
   registerImage,
   matchTemplate: frameConsumer(matchTemplate),
+  matchTemplates: frameConsumer(matchTemplates),
+  visionPipeline: frameConsumer(visionPipeline),
   hsvBlobAnalyze: frameConsumer(hsvBlobAnalyze),
   featureMatch: frameConsumer(featureMatch),
   detectOnnx: frameConsumer(detectOnnx),

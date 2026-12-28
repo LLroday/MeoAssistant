@@ -1,6 +1,6 @@
 'use strict';
 
-const { exec, spawn } = require('node:child_process');
+const { runProgramCommand } = require('../program');
 const { NodeError, Result, ok, isStopError } = require('../primitives');
 const { num, integer, boolean, text, parseRegion, safeName, extractJson } = require('../../shared/util');
 const { findText: matchText, extractNumber } = require('../ocr');
@@ -65,28 +65,14 @@ HANDLERS['system.run_program'] = async (ctx, node, p, inputs) => {
   const wait = boolean(p.wait);
   const timeoutSec = Math.max(1, num(p.timeout, 30));
   try {
-    if (typeof ctx.host.runProgram === 'function') {
-      const res = await ctx.host.runProgram({ command: cmd, cwd, wait, timeout: timeoutSec });
-      return ok(res?.ok === false ? 'failed' : 'then', {
-        exitCode: Number(res?.exitCode ?? (res?.ok === false ? -1 : 0)),
-        stdout: String(res?.stdout || '').slice(-10000),
-        stderr: String(res?.stderr || '').slice(-5000),
-      });
-    }
-    if (!wait) {
-      const child = spawn(cmd, { shell: true, cwd, detached: true, stdio: 'ignore', windowsHide: true });
-      child.unref();
-      return ok('then', { exitCode: 0, stdout: '', stderr: '' });
-    }
-    const timeout = timeoutSec * 1000;
-    const out = await new Promise((resolve) => {
-      exec(cmd, { cwd, timeout, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
-        resolve({ err, stdout: String(stdout || ''), stderr: String(stderr || '') });
-      });
-    });
-    return ok(out.err ? 'failed' : 'then', {
-      exitCode: out.err && typeof out.err.code === 'number' ? out.err.code : (out.err ? -1 : 0),
-      stdout: out.stdout.slice(-10000), stderr: out.stderr.slice(-5000),
+    const opts = { cwd, wait, timeout: timeoutSec };
+    const res = typeof ctx.host.runProgram === 'function'
+      ? await ctx.host.runProgram({ command: cmd, ...opts })
+      : await runProgramCommand(cmd, opts);
+    return ok(res?.ok === false ? 'failed' : 'then', {
+      exitCode: Number(res?.exitCode ?? (res?.ok === false ? -1 : 0)),
+      stdout: String(res?.stdout || '').slice(-10000),
+      stderr: String(res?.stderr || '').slice(-5000),
     });
   } catch (e) {
     if (isStopError(e)) throw e;

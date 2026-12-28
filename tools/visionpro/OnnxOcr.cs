@@ -439,21 +439,19 @@ namespace MeoVisionPro
             }
         }
 
-        public static Dictionary<string, object> RunOcr(JsonElement p)
+        internal static Dictionary<string, object> RunOcrOnMat(
+            Mat rawBgr,
+            string modelDir,
+            bool singleLine,
+            float boxThresh,
+            double scale,
+            int pad,
+            string preprocess,
+            bool invert,
+            double contrast,
+            bool shmUsed)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            string modelDir = p.TryGetProperty("modelDir", out var md) && md.ValueKind == JsonValueKind.String ? (md.GetString() ?? "") : "";
-            string filePath = p.TryGetProperty("path", out var fp) && fp.ValueKind == JsonValueKind.String ? (fp.GetString() ?? "") : "";
-            string shmName = p.TryGetProperty("shmName", out var sn) && sn.ValueKind == JsonValueKind.String ? (sn.GetString() ?? "") : "";
-            string imgB64 = p.TryGetProperty("image", out var ib) && ib.ValueKind == JsonValueKind.String ? (ib.GetString() ?? "") : "";
-            bool singleLine = p.TryGetProperty("singleLine", out var sl) && sl.ValueKind == JsonValueKind.True;
-            float boxThresh = p.TryGetProperty("boxThresh", out var bt) && bt.ValueKind == JsonValueKind.Number ? (float)bt.GetDouble() : 0.30f;
-            double scale = p.TryGetProperty("scale", out var sc) && sc.ValueKind == JsonValueKind.Number ? sc.GetDouble() : 1.0;
-            int pad = p.TryGetProperty("pad", out var pd) && pd.ValueKind == JsonValueKind.Number ? pd.GetInt32() : 0;
-            string preprocess = p.TryGetProperty("preprocess", out var pp) && pp.ValueKind == JsonValueKind.String ? (pp.GetString() ?? "") : "";
-            bool invert = p.TryGetProperty("invert", out var inv) && inv.ValueKind == JsonValueKind.True;
-            double contrast = p.TryGetProperty("contrast", out var ct) && ct.ValueKind == JsonValueKind.Number ? ct.GetDouble() : 0.0;
-
             var bundle = ResolveBundle(modelDir);
             if (!(singleLine ? bundle.SingleLineReady : bundle.Ready))
             {
@@ -464,31 +462,14 @@ namespace MeoVisionPro
                     { "modelDir", bundle.ModelDir ?? "" },
                 };
             }
+            if (rawBgr == null || rawBgr.Empty())
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "无法读取待识别图像" } };
+            }
 
-            Mat rawBgr = null;
             Mat bgr = null;
-            bool shmUsed = false;
             try
             {
-                if (!string.IsNullOrWhiteSpace(shmName))
-                {
-                    rawBgr = Program.DecodeShmMat(shmName);
-                    shmUsed = true;
-                }
-                else if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
-                {
-                    rawBgr = Cv2.ImRead(filePath, ImreadModes.Color);
-                }
-                else if (!string.IsNullOrWhiteSpace(imgB64))
-                {
-                    byte[] raw = Convert.FromBase64String(imgB64);
-                    rawBgr = Cv2.ImDecode(raw, ImreadModes.Color);
-                }
-                if (rawBgr == null || rawBgr.Empty())
-                {
-                    return new Dictionary<string, object> { { "ok", false }, { "error", "无法读取待识别图像" } };
-                }
-
                 bool needTransform = scale > 1.01 || pad > 0 || !string.IsNullOrWhiteSpace(preprocess) || invert || contrast > 1.01;
                 bgr = needTransform ? ApplyOcrMatTransform(rawBgr, scale, pad, preprocess, invert, contrast) : rawBgr;
 
@@ -545,6 +526,45 @@ namespace MeoVisionPro
             finally
             {
                 if (bgr != null && !ReferenceEquals(bgr, rawBgr)) bgr.Dispose();
+            }
+        }
+
+        public static Dictionary<string, object> RunOcr(JsonElement p)
+        {
+            string modelDir = p.TryGetProperty("modelDir", out var md) && md.ValueKind == JsonValueKind.String ? (md.GetString() ?? "") : "";
+            string filePath = p.TryGetProperty("path", out var fp) && fp.ValueKind == JsonValueKind.String ? (fp.GetString() ?? "") : "";
+            string shmName = p.TryGetProperty("shmName", out var sn) && sn.ValueKind == JsonValueKind.String ? (sn.GetString() ?? "") : "";
+            string imgB64 = p.TryGetProperty("image", out var ib) && ib.ValueKind == JsonValueKind.String ? (ib.GetString() ?? "") : "";
+            bool singleLine = p.TryGetProperty("singleLine", out var sl) && sl.ValueKind == JsonValueKind.True;
+            float boxThresh = p.TryGetProperty("boxThresh", out var bt) && bt.ValueKind == JsonValueKind.Number ? (float)bt.GetDouble() : 0.30f;
+            double scale = p.TryGetProperty("scale", out var sc) && sc.ValueKind == JsonValueKind.Number ? sc.GetDouble() : 1.0;
+            int pad = p.TryGetProperty("pad", out var pd) && pd.ValueKind == JsonValueKind.Number ? pd.GetInt32() : 0;
+            string preprocess = p.TryGetProperty("preprocess", out var pp) && pp.ValueKind == JsonValueKind.String ? (pp.GetString() ?? "") : "";
+            bool invert = p.TryGetProperty("invert", out var inv) && inv.ValueKind == JsonValueKind.True;
+            double contrast = p.TryGetProperty("contrast", out var ct) && ct.ValueKind == JsonValueKind.Number ? ct.GetDouble() : 0.0;
+
+            Mat rawBgr = null;
+            bool shmUsed = false;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(shmName))
+                {
+                    rawBgr = Program.DecodeShmMat(shmName);
+                    shmUsed = true;
+                }
+                else if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
+                {
+                    rawBgr = Cv2.ImRead(filePath, ImreadModes.Color);
+                }
+                else if (!string.IsNullOrWhiteSpace(imgB64))
+                {
+                    byte[] raw = Convert.FromBase64String(imgB64);
+                    rawBgr = Cv2.ImDecode(raw, ImreadModes.Color);
+                }
+                return RunOcrOnMat(rawBgr, modelDir, singleLine, boxThresh, scale, pad, preprocess, invert, contrast, shmUsed);
+            }
+            finally
+            {
                 rawBgr?.Dispose();
             }
         }

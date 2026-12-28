@@ -31,12 +31,12 @@ add({
   execOutputs: [exec('then', '完成'), exec('failed', '失败')],
   dataOutputs: [pin('exitCode', '退出码', 'number'), pin('stdout', '输出', 'string'), pin('stderr', '错误输出', 'string')],
   props: [
-    prop('command', '命令行', 'textarea', '', { placeholder: '例如: start "" "D:/Game/game.exe"' }),
+    prop('command', '命令行', 'textarea', '', { placeholder: '例如: start "" "D:/Game/game.exe"', help: '直接调用 powershell.exe 时仅在子进程的 PSModulePath 中优先使用 Windows PowerShell 系统模块，保留自定义路径。pwsh 和其他程序照常继承环境。' }),
     prop('cwd', '工作目录', 'text', ''),
-    prop('wait', '等待结束', 'bool', false),
+    prop('wait', '等待结束', 'bool', false, { help: '关闭时只确认命令解释器已启动。需要检查脚本退出码、stdout 和 stderr 时请开启。' }),
     prop('timeout', '超时(秒)', 'number', 30, { min: 1, max: 600, step: 1 }),
   ],
-  keywords: 'run program exec command 运行 程序 命令 启动',
+  keywords: 'run program exec command PowerShell PSModulePath 运行 程序 命令 启动',
 });
 
 add({

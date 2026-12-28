@@ -131,6 +131,13 @@ async function runScriptWorker(ctx, code, opts) {
       });
       worker.once('error', e => finish(asError(e)));
       worker.once('exit', code => finish(new NodeError('脚本线程提前退出，退出码 ' + code)));
+      const pushListener = (key, value) => {
+        if (done || !worker) return;
+        try { worker.postMessage({ statePush: { vars: { [key]: value } } }); } catch { /* ignore */ }
+      };
+      const listeners = ctx.runtime ? (ctx.runtime._varPushListeners ||= new Set()) : null;
+      listeners?.add(pushListener);
+      token.signal.addEventListener('abort', () => listeners?.delete(pushListener), { once: true });
       worker.on('message', message => {
         if (done) return;
         const respond = packet => {
@@ -171,6 +178,7 @@ async function runScriptWorker(ctx, code, opts) {
     cancelDeadline?.();
     if (onAbort) token.signal.removeEventListener('abort', onAbort);
     cancelStep(token);
+    ctx.runtime?._varPushListeners?.clear?.();
     for (const cb of callbacks.values()) cb.reject(new StopRun());
     callbacks.clear();
     port1.close();

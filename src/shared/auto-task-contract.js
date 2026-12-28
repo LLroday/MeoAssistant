@@ -31,6 +31,7 @@ const tableFields = {
 };
 const taskRunFields = {
   execution_mode: choice(TASK_EXECUTION_MODES),
+  profile: { type: 'string', description: '可选：本次运行或预演使用的命名配置预设（Profile）ID 或名称，留空使用任务当前激活预设。' },
   wait: { type: 'boolean', description: '等待队列完成并返回记录。' },
   dry_run: { type: 'boolean', description: '运行模拟流程，会生成历史。只看计划请用 plan_only。' },
   ignore_checkpoint: { type: 'boolean', description: '本次完整重跑，不使用每日断点。' },
@@ -46,7 +47,7 @@ const taskRunFields = {
 // Reject ambiguous requests before choosing a live execution path. Never coerce flags.
 function parseTaskRunOptions(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('自动任务运行参数必须为对象');
-  const aliases = { executionMode: 'execution_mode', dryRun: 'dry_run', ignoreCheckpoint: 'ignore_checkpoint', planOnly: 'plan_only', resumePlanId: 'resume_plan_id' };
+  const aliases = { executionMode: 'execution_mode', profileId: 'profile', profile_id: 'profile', dryRun: 'dry_run', ignoreCheckpoint: 'ignore_checkpoint', planOnly: 'plan_only', resumePlanId: 'resume_plan_id' };
   const values = Object.create(null);
   for (const [key, value] of Object.entries(body)) {
     if (key === 'task_id') continue;
@@ -112,6 +113,21 @@ const taskFields = {
     type: choice(POST_ACTION_TYPES), only_on_success: { type: 'boolean' }, countdown_sec: { type: 'integer' },
     notify_message: { type: 'string' }, next_auto_task_id: { type: 'string' },
   } },
+  active_profile: { type: 'string', description: '当前激活的配置预设 ID（留空使用基础配置）' },
+  profiles: {
+    type: 'array',
+    description: '任务级命名配置预设（Profile）列表：每套预设可覆写队列运行环境与各步骤开关/参数/重复次数，无需复制整条队列。',
+    items: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        description: { type: 'string' },
+        execution_mode: { type: 'string', enum: ['', ...TASK_EXECUTION_MODES] },
+        step_overrides: { type: 'object' },
+      },
+    },
+  },
 };
 
 function pickTaskFields(value) {
@@ -130,6 +146,7 @@ function validateTaskFields(value) {
       if (spec.type === 'array') {
         if (!Array.isArray(v)) invalid();
         if (name === 'steps') v.forEach((s, i) => check(s, spec.items.properties, 'steps[' + i + '].'));
+        if (name === 'profiles') v.forEach((p, i) => check(p, spec.items.properties, 'profiles[' + i + '].'));
         if (name === 'weekdays' && (!v.length || v.some(n => !Number.isInteger(n) || n < 0 || n > 6))) invalid();
       } else if (spec.type === 'object') {
         check(v, spec.properties || {}, key + '.');
@@ -150,6 +167,27 @@ function validateTaskFields(value) {
     if (s.enabled === false) continue;
     if ((!s.type || s.type === 'flow') && !s.flow_id?.trim()) throw new Error('steps[' + index + '] 缺少 flow_id');
     if (s.type === 'auto_task' && !s.auto_task_id?.trim()) throw new Error('steps[' + index + '] 缺少 auto_task_id');
+  }
+  const profIds = new Set();
+  for (const [index, p] of (value.profiles || []).entries()) {
+    if (!String(p.name || '').trim()) throw new Error('profiles[' + index + '] 缺少 name');
+    if (p.id) {
+      if (profIds.has(p.id)) throw new Error('配置预设 ID 重复: ' + p.id);
+      profIds.add(p.id);
+    }
+    if (p.step_overrides && typeof p.step_overrides === 'object') {
+      for (const [sid, ov] of Object.entries(p.step_overrides)) {
+        if (!ov || typeof ov !== 'object' || Array.isArray(ov)) {
+          throw new Error(`profiles[${index}].step_overrides.${sid} 需要对象`);
+        }
+        if (ov.execution_mode !== undefined && !STEP_EXECUTION_MODES.has(ov.execution_mode)) {
+          throw new Error(`profiles[${index}].step_overrides.${sid}.execution_mode 无效`);
+        }
+        if (ov.options !== undefined && (!ov.options || typeof ov.options !== 'object' || Array.isArray(ov.options))) {
+          throw new Error(`profiles[${index}].step_overrides.${sid}.options 需要对象`);
+        }
+      }
+    }
   }
 }
 

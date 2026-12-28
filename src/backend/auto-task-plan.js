@@ -106,7 +106,7 @@ function createTaskPlanner({ tasks, runner, storage, nowFn, defaultInputMode, re
       steps.push(group);
     }
     const fingerprint = revisionOf({
-      id: task.id, base, steps: task.steps, checkpoint: task.checkpoint, post_action: task.post_action,
+      id: task.id, base, active_profile: task.active_profile || '', steps: task.steps, checkpoint: task.checkpoint, post_action: task.post_action,
       dependencies: steps.map(g => [g.execution_mode, g.flow_revision, g.input_mode, g.child_fingerprint]),
     });
     const sameCycle = prior?.cycle_key === cycle;

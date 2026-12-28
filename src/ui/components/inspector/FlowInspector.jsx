@@ -522,6 +522,10 @@ export default function FlowInspector({
           <Select value={settings.capture_mode || ''} onChange={(e) => updateSettings({ capture_mode: e.target.value || undefined })}>
             <option value="">跟随全局设置</option>
             <option value="auto">自动 (PrintWindow → Screen)</option>
+            <option value="fast_screen">极速前台 (DXGI / Pinned DIB)</option>
+            <option value="wgc">WGC 遮挡后台高帧率 (Win10+)</option>
+            <option value="wgc_hdr">WGC 遮挡后台 (HDR)</option>
+            <option value="screencast">CDP Screencast 网页高频流</option>
             <option value="background">纯后台 (PrintWindow → BitBlt，绝不截遮挡层)</option>
             <option value="bitblt">BitBlt（高速）</option>
             <option value="printwindow">PrintWindow</option>

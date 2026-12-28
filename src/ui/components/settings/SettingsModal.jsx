@@ -1029,6 +1029,10 @@ export default function SettingsModal({ config, health, windows = [], initialTab
                   <label>全局截图模式</label>
                   <Select value={draft.settings.capture_mode} onChange={(e) => setDraft((d) => ({ ...d, settings: { ...d.settings, capture_mode: e.target.value } }))}>
                     <option value="auto">自动 (PrintWindow → Screen)</option>
+                    <option value="fast_screen">极速前台 (DXGI / Pinned DIB)</option>
+                    <option value="wgc">WGC 遮挡后台高帧率 (Win10+)</option>
+                    <option value="wgc_hdr">WGC 遮挡后台 (HDR)</option>
+                    <option value="screencast">CDP Screencast 网页高频流</option>
                     <option value="bitblt">BitBlt（低延迟高速）</option>
                     <option value="printwindow">PrintWindow（支持遮挡）</option>
                     <option value="screen">屏幕区域截取</option>
