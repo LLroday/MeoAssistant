@@ -2127,6 +2127,27 @@ function createMeoSdk(ctx, nodeId = null) {
       const o = (opts && typeof opts === 'object') ? opts : {};
       return navigateTo(sdk, (ctx.dryRun === true) ? { ...o, dryRun: true } : o);
     },
+    controlAction: async (opts = {}) => {
+      await guard();
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const action = text(o.action, '').trim().toLowerCase();
+      if (!['invoke', 'select_item', 'set_value', 'list_items'].includes(action)) {
+        throw new NodeError('ui.controlAction 的 action 仅支持 invoke / select_item / set_value / list_items');
+      }
+      if (ctx.isChildSession || ctx.effectiveInputMode?.() === 'cdp') {
+        throw new NodeError('ui.controlAction 仅支持本机非 CDP 原生桌面窗口');
+      }
+      if (ctx.dryRun) {
+        return { ok: true, dryRun: true, found: false, action };
+      }
+      requireHost('uiControlAction');
+      let hwnd = Number(o.hwnd || ctx.window?.hwnd || 0);
+      if (!(hwnd > 0)) {
+        const w = await ctx.requireWindow();
+        hwnd = Number(w?.hwnd || 0);
+      }
+      return ctx.host.uiControlAction({ ...o, action, hwnd });
+    },
     detectScreen: async (opts = {}) => {
       await guard();
       const o = (opts && typeof opts === 'object') ? opts : {};

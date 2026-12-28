@@ -286,7 +286,7 @@ async function scanFrame(ctx, nativeChecks, opts = {}) {
   let result;
   if (cdp) {
     if (!ctx.host?.cdpScan) throw new Error('浏览器目标不支持画面检测');
-    result = await ctx.host.cdpScan(ctx.cdpConfig(), common);
+    result = await ctx.host.cdpScan(ctx.cdpConfig(), { ...common, mode });
   } else {
     if (!ctx.host?.scan) throw new Error('当前宿主未提供画面检测');
     result = await ctx.host.scan({ ...common, mode, hwnd: win?.hwnd || 0 });

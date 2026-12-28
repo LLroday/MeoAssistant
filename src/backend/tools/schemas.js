@@ -552,7 +552,7 @@ const TOOL_SCHEMAS = [
     pre_ms: { type: 'number', description: '事件前置关键帧提前毫秒数（默认 300）' },
     post_ms: { type: 'number', description: '事件后置关键帧延后毫秒数（默认 300）' },
     track_keys: { type: 'array', items: { type: 'string' }, description: '可选：监听的键鼠按键列表（默认含 mouse_left/mouse_right/shift/space/q/e/r/f/v/1-4/wasd）' },
-    capture_mode: { type: 'string', enum: ['fast_screen','fast','dxgi','screen','auto','background','printwindow','bitblt'], description: '默认 fast_screen。前五种模式要求前台，未指定窗口标题时先将目标置前。' },
+    capture_mode: { type: 'string', enum: ['fast_screen','fast','dxgi','wgc','wgc_hdr','screen','auto','background','printwindow','bitblt'], description: '默认 fast_screen。前五种模式中 wgc/wgc_hdr 支持遮挡窗口捕获，其余要求前台；未指定窗口标题时先将目标置前。' },
     record_audio: { type: 'boolean', description: '是否同步开启 WASAPI 进程级音频回环并保存对齐的 audio.wav（默认 true）' },
     audio_mode: { type: 'string', description: '音频抓取模式：auto（默认，优先进程独占回环，自动回退系统回环）/ process / system' },
   }),

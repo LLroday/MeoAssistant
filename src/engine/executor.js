@@ -1024,7 +1024,8 @@ class ExecContext {
     if (!fresh && this.captureCache && now - this.captureAt <= ttl) return this.captureCache;
 
     if (this.effectiveInputMode() === 'cdp' && typeof this.host.cdpCapture === 'function') {
-      const cap = await this.host.cdpCapture(this.cdpConfig());
+      const cdpCapMode = String(this.flow.settings?.capture_mode || this.settings.capture_mode || '').trim();
+      const cap = await this.host.cdpCapture(this.cdpConfig(), cdpCapMode ? { mode: cdpCapMode } : {});
       if (!cap) throw new NodeError('CDP 后台截取页面失败');
       this.captureCache = cap;
       this.captureAt = now;

@@ -739,6 +739,10 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         if (cs || run.record.dry_run) throw new Error('只支持本机实跑读取窗口控件');
         return require('./ui-automation').inspectUiControls(args, { signal });
       },
+      async uiControlAction(args, signal) {
+        if (cs || run.record.dry_run) throw new Error('只支持本机实跑操作原生窗口控件');
+        return require('./ui-automation').performUiControlAction(args, { signal });
+      },
       async windowInfo(hwnd) {
         const res = cs ? await cs.windowInfo(hwnd) : await winhelper.call('window_info', { hwnd });
         if (res && res.title) run.stats.last_window_title = res.title;

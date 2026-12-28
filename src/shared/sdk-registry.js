@@ -1474,7 +1474,7 @@ const SDK_CATALOG = [
     summary: '通用实时可打断抢占式动作调度器与优先级策略引擎：单帧高速多维感知 + 信号防抖 + 异步低频探针 + 非阻塞动作序列步进 + 高优规则毫秒级抢占并自动释放全部键鼠 + 实时性能与战术 HUD 遥测。支持逐次动作回执与可暂停恢复的条件排轴，等待确认时轨道可复用。',
     params: [
       { name: 'hz', type: 'number', desc: '目标控制频率（默认 30，支持 1~120Hz）' },
-      { name: 'captureMode', type: '"fast_screen" | "dxgi" | "screen" | "auto"', desc: '默认 "fast_screen"（优先原生 DXGI 零阻塞抓帧，自动回退 Pinned DIBSection）' },
+      { name: 'captureMode', type: '"fast_screen" | "dxgi" | "wgc" | "wgc_hdr" | "screencast" | "screen" | "auto"', desc: '默认 "fast_screen"（优先原生 DXGI 零阻塞抓帧，自动回退 Pinned DIBSection）；"wgc" 支持被遮挡窗口原生高帧率捕获；"screencast" 适用于 CDP 网页高频流' },
       { name: 'sensors', type: 'Array<{ id, kind, ... }>', desc: '每帧并发执行的原生 Scan 传感器列表' },
       { name: 'signals', type: 'Record<sensorId, { sustainTicks?, releaseTicks?, emaAlpha? }>', desc: '传感器防抖/滤波配置' },
       { name: 'fusions', type: 'Array<{ id, sensors, mode?: "coincide"|"sequence"|"all"|"any", windowMs?, minCount? }>', desc: '跨模态时间窗联合融合配置（输出至 state.fusions[id].active）' },

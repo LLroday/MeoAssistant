@@ -113,7 +113,7 @@ const DEFAULT_PROP_HELP = {
   maxArea: '最大连通域面积（0 表示不限）',
   computeHeading: '开启后通过 PCA 主轴计算箭头/目标的朝向角度（度）',
   exitExpr: '满足该表达式时提前退出反应器循环（如 =vars.done == true）',
-  captureMode: '截帧通道：auto / bitblt / printwindow / screen',
+  captureMode: '截帧通道：auto / fast_screen / wgc / wgc_hdr / screencast / bitblt / printwindow / screen',
   case1: '分支 1 匹配值（支持字符串、数字或 =表达式）',
   case2: '分支 2 匹配值',
   case3: '分支 3 匹配值',
