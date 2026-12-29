@@ -435,6 +435,7 @@ function createAutoTaskManager({
   autoStartTick = true,
   stagingImport = false,
   nowFn = () => Date.now(),
+  childSessionBusyPollMs = 15000,
 } = {}) {
   const filePath = path.join(dataDir, 'auto-tasks.json');
   const appStartedAt = nowFn();
@@ -1158,22 +1159,68 @@ function createAutoTaskManager({
     return get(rootId);
   }
 
+  // The child session runs one task at a time and runner.start() rejects a second one outright.
+  // A scheduled step that lands while another child-session task is still running (e.g. a long
+  // daily task overrunning into the next slot) waits for it here instead of failing immediately.
+  // How long is the child-session setting busyWaitMinutes; 0 keeps the old fail-at-once behaviour.
+  // Only the default policy ("fail") waits here: a task that asks for skip or wait keeps that choice.
+  async function waitForChildSessionFree(exec, signal, waitMin) {
+    if (typeof runner.activeRuns !== 'function') return;
+    const busyRun = () => (runner.activeRuns() || []).find((r) => !r.dry_run && (r.execution_mode || 'local') === 'child_session');
+    let busy = busyRun();
+    if (!busy) return;
+    const deadline = nowFn() + waitMin * 60 * 1000;
+    const prevLabel = exec.current_step_label;
+    exec.waiting_for = `子会话忙碌：等待「${busy.flow_name || busy.run_id}」结束`;
+    exec.current_step_label = `${prevLabel || ''}（${exec.waiting_for}…）`;
+    emitUpdate();
+    try {
+      while (busy && !signal?.aborted) {
+        if (nowFn() > deadline) {
+          throw new Error(`等待子会话空闲超时（${waitMin} 分钟）：「${busy.flow_name || busy.run_id}」仍在运行`);
+        }
+        await cancellableSleep(childSessionBusyPollMs, signal);
+        busy = busyRun();
+      }
+    } finally {
+      delete exec.waiting_for;
+      exec.current_step_label = prevLabel;
+      emitUpdate();
+    }
+  }
+
   async function runSingleFlowOnce(step, exec, signal, { dryRun, executionMode, item, attempt }) {
     if (signal.aborted || closed) return { status: 'stopped' };
     const startOpts = { dryRun, executionMode, inputMode: item.input_mode, expectedRevision: item.flow_revision };
     if (step.use_custom_options !== false && Object.keys(step.options || {}).length) {
       startOpts.options = { ...step.options };
     }
+    let policy = exec.policy;
+    const busyWaitMin = Number(childSessionManager?.getConfig?.()?.busyWaitMinutes ?? 240);
+    const waitsForChild = !dryRun && executionMode === 'child_session' && policy.conflict_policy === 'fail' && busyWaitMin > 0;
+    if (waitsForChild) {
+      try {
+        await waitForChildSessionFree(exec, signal, busyWaitMin);
+      } catch (e) {
+        return { status: 'failed', error: e.message, dispatch: 'rejected', conflict: true };
+      }
+      if (signal.aborted || closed) return { status: 'stopped' };
+      // A finished run leaves activeRuns() before its cleanup gives up the child session.
+      policy = { conflict_policy: 'wait', wait_limit_sec: 60 };
+    }
     const launch = await startScheduled({
       start: ticket => runner.start(step.flow_id, { ...startOpts, signal: ticket }),
-      policy: exec.policy, signal, sleep: cancellableSleep,
+      policy, signal, sleep: cancellableSleep,
       onWait: result => {
         exec.waiting_for = result?.error || '';
         exec.waiting_until = result?.until || null;
         emitStepUpdate(exec);
       },
     });
-    if (launch.status) return { ...launch, dispatch: 'rejected', conflict: true };
+    if (launch.status) {
+      const status = waitsForChild && launch.status === 'skipped' ? 'failed' : launch.status;
+      return { ...launch, status, dispatch: 'rejected', conflict: true };
+    }
     const started = launch.started;
     const runId = started?.run_id || '';
     if (!runId) throw new Error('任务流未返回运行 ID');
@@ -1526,14 +1573,17 @@ function createAutoTaskManager({
             } else if (step.type === 'flow') {
               if (item.execution_mode === 'child_session' && !dryRun) {
                 const ping = await untilAborted(childSessionManager.ping().catch(() => null), signal);
-                if (!signal.aborted && !ping?.connected) {
-                  if (childSessionManager.getConfig?.()?.autoConnectOnRun === false || !childSessionManager.ensureConnected) {
-                    throw new Error('Windows 子会话代理未连接');
+                const canConnect = childSessionManager.getConfig?.()?.autoConnectOnRun !== false && childSessionManager.ensureConnected;
+                if (!signal.aborted && canConnect) {
+                  if (!ping?.connected) {
+                    exec.current_step_label = resRec.label + '（正在自动连接子会话…）';
+                    emitStepUpdate(exec);
                   }
-                  exec.current_step_label = resRec.label + '（正在自动连接子会话…）';
-                  emitStepUpdate(exec);
+                  // Needed even when the agent answers: it can be alive inside a disconnected session.
                   await untilAborted(childSessionManager.ensureConnected({ timeoutMs: 32000 }), signal);
                   exec.current_step_label = resRec.label;
+                } else if (!signal.aborted && !ping?.connected) {
+                  throw new Error('Windows 子会话代理未连接');
                 }
               }
               outcome = await runSingleFlowOnce(step, exec, signal, { dryRun, executionMode: item.execution_mode, item, attempt });

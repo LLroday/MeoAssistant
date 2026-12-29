@@ -25,6 +25,7 @@ internal static partial class Program
         int w = Convert.ToInt32(info["width"]);
         int h = Convert.ToInt32(info["height"]);
         if (w <= 0 || h <= 0 || w > 20000 || h > 20000) return null;
+        if (!IsWindowResponsive(hwnd)) return null;
         Bitmap full = null;
         try
         {

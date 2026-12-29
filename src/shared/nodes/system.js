@@ -73,7 +73,7 @@ add({
 
 add({
   type: 'system.schedule_run', title: '建立定时再运行任务', category: '文件与网络', icon: 'clock',
-  description: '按指定延迟秒数或目标时间戳建立持久化定时任务，到点后自动重新启动当前（或指定）任务流。',
+  description: '按指定延迟秒数或目标时间戳建立持久化定时任务，到点后自动重新启动当前（或指定）任务流。子会话忙碌时自动顺延；启动失败或任务失败时按 1/3/10/30/60 分钟重试，手动停止则不重试。',
   execOutputs: [exec('scheduled', '已建立定时'), exec('skipped', '已跳过'), exec('failed', '失败')],
   dataInputs: [
     pin('enabled', '启用定时', 'boolean', true),
@@ -95,7 +95,7 @@ add({
     prop('replaceExisting', '覆盖同流程旧定时', 'bool', true),
     prop('conflict_policy', '资源占用时', 'select', 'fail', { options: [
       { value: 'fail', label: '记录失败' }, { value: 'skip', label: '跳过当次' }, { value: 'wait', label: '限时等待' },
-    ], help: '定时触发遇到前台、子会话、目标或同流程冲突时执行。只有在运行尚未被接受时才能等待，过期即跳过。' }),
+    ], help: '定时触发遇到前台、子会话、目标或同流程冲突时执行。选「记录失败」时，子会话忙碌会自动顺延，运行失败会按 1/3/10/30/60 分钟重试。选跳过或限时等待时，只在运行尚未被接受时等待，过期即跳过，失败不重试。' }),
     prop('wait_limit_sec', '最长等待(秒)', 'number', 60, { min: 1, max: 86400, step: 1, help: '仅限时等待生效。可在自动任务中心预览未来 24 小时占用。' }),
     prop('reason', '触发说明', 'text', '生产队列完成自动复跑'),
   ],

@@ -44,7 +44,7 @@ function sendFinishedNotification(run, notifications, imageBase64) {
   void attempt(run, '发送结束通知', async () => {
     const name = record.flow_name || record.flow_id;
     let result;
-    if (record.status === 'error' && config.notify_on_error) {
+    if (['error', 'failed'].includes(record.status) && config.notify_on_error) {
       result = await notifications.send('任务异常：' + name, String(record.error || '执行失败'), { level: 'error', imageBase64 });
     } else if (record.status === 'success' && config.notify_on_complete) {
       const seconds = Math.round((record.finished_at - record.started_at) / 1000);

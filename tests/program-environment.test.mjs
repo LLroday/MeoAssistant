@@ -68,6 +68,34 @@ test('PowerShell 5 resolves Get-FileHash despite a conflicting Core manifest via
   }
 });
 
+test('apps launched in the child session do not inherit the agent\'s ELECTRON_RUN_AS_NODE', () => {
+  const env = Object.freeze({ ELECTRON_RUN_AS_NODE: '1', Other: 'test' });
+  assert.deepEqual(programEnv('launcher.exe', 'child_session', env, 'win32'), { Other: 'test', MEO_EXECUTION_MODE: 'child_session' });
+  assert.equal(env.ELECTRON_RUN_AS_NODE, '1');
+});
+
+test('detached launches are hidden locally but not in the child session', async () => {
+  const cp = require('node:child_process');
+  const file = require.resolve('../src/engine/program');
+  const original = cp.spawn;
+  const seen = [];
+  cp.spawn = (command, options) => {
+    seen.push(options.windowsHide);
+    const child = { once: (event, fn) => { if (event === 'spawn') setImmediate(fn); return child; }, unref() {} };
+    return child;
+  };
+  delete require.cache[file];
+  try {
+    const { runProgramCommand: run } = require(file);
+    assert.equal((await run('app.exe', { wait: false, session: 'child_session' })).ok, true);
+    assert.equal((await run('app.exe', { wait: false })).ok, true);
+    assert.deepEqual(seen, [false, true]);
+  } finally {
+    cp.spawn = original;
+    delete require.cache[file];
+  }
+});
+
 test('failed shell dispatch is reported without echoing the command, even for detached launches', async () => {
   const cwd = path.join(os.tmpdir(), 'missing-meo-program-' + process.pid);
   for (const wait of [false, true]) {

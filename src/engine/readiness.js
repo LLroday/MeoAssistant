@@ -38,6 +38,10 @@ function describeReadiness({ settings, ocr, status, captureStatus = null }) {
       warn('ocr_' + key, key + ' OCR 降级，' + reason, '检查模型及 OCR 设置 ' + (profile?.modelDir || ''));
     }
   }
+  if (ocr?.text_variant?.ok === false) {
+    warn('ocr_text_variant', '已设置 MEO_OCR_TEXT_VARIANT 但繁转简未生效，OCR 结果保持原字形：' + ocr.text_variant.error,
+      '执行 npm install 确认 opencc-js 已安装，或把 MEO_OCR_TEXT_VARIANT 改为 zh-Hans；修改后需重启');
+  }
   const capture = settings.capture_mode || 'auto';
   if (/^print_?window$/i.test(capture)) {
     warn('capture', '已配置 PrintWindow 兼容截图', '检查目标窗口是否支持快速截图');
@@ -51,6 +55,8 @@ function describeReadiness({ settings, ocr, status, captureStatus = null }) {
     ocr_effective_backend: ocr?.effective_backend || 'unavailable',
     ocr_engine: ocr?.engine || 'OCR 不可用',
     ocr_profiles: ocr?.profiles || null,
+    ocr_default_profile: ocr?.default_profile || 'auto',
+    ocr_text_variant: ocr?.text_variant || null,
     ocr_shm_enabled: Boolean(vision.shm_ocr && ocr?.effective_backend === 'onnx'),
     vision_effective_backend: backend,
     match_backend: backend,

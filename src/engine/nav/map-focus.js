@@ -74,6 +74,9 @@ async function focusMapCoord(sdk, opts = {}) {
   const minAcceptScore = clamp(finiteOr(o.minAcceptScore, 0.50), threshold, 0.99);
   const feature = String(o.feature || 'color').trim() || 'color';
   const maxSteps = Math.max(1, Math.min(20, Math.round(finiteOr(o.maxSteps, 10))));
+  // Hard ceiling for the progress-aware budget below: a far target needs more pans than maxSteps
+  // allows (each pan is capped by maxDragX/Y), so the budget grows while the target keeps getting closer.
+  const maxTotalSteps = Math.max(maxSteps, Math.min(60, Math.round(finiteOr(o.maxTotalSteps, 40))));
   const maxZoomSteps = Math.max(0, Math.min(8, Math.round(finiteOr(o.maxZoomSteps, 4))));
   const zoomWheelStep = Math.max(1, Math.min(12, Math.round(finiteOr(o.zoomWheelStep, 3))));
   const maxDragX = Math.max(60, Math.round(finiteOr(o.maxDragX, Math.round(W * 0.28))));
@@ -239,7 +242,9 @@ async function focusMapCoord(sdk, opts = {}) {
     return false;
   };
 
-  for (let step = 0; step < maxSteps; step += 1) {
+  let stepBudget = maxSteps;
+  let lastAimDist = null;
+  for (let step = 0; step < stepBudget; step += 1) {
     if (typeof sdk.checkStop === 'function') sdk.checkStop();
     steps = step + 1;
     const loc = await locateOnce();
@@ -311,9 +316,26 @@ async function focusMapCoord(sdk, opts = {}) {
         drags,
         zooms,
         dragGain,
+        stepBudget,
         elapsedMs: Date.now() - startedAt,
       };
     }
+
+    // Progress-aware budget: while each located step brings the target closer, make sure enough
+    // steps remain for the pans still needed (+2 spare). Stalled or regressing steps never extend it.
+    const aimDx = aimX - loc.sx;
+    const aimDy = aimY - loc.sy;
+    const aimDist = Math.hypot(aimDx, aimDy);
+    // "Closer" means at least a quarter of a full pan gained since the last locate (a far target
+    // only shrinks by a few percent per pan, so a relative threshold would never fire).
+    if (lastAimDist !== null && lastAimDist - aimDist >= 0.25 * Math.min(maxDragX, maxDragY)) {
+      const pansNeeded = Math.ceil(Math.max(
+        Math.abs(aimDx) * dragGain / maxDragX,
+        Math.abs(aimDy) * dragGain / maxDragY,
+      ));
+      stepBudget = Math.max(stepBudget, Math.min(maxTotalSteps, step + 1 + pansNeeded + 2));
+    }
+    lastAimDist = aimDist;
 
     // Pan smoothly towards aim center using calibrated drag gain
     const rawMoveX = (aimX - loc.sx) * dragGain;
@@ -339,6 +361,7 @@ async function focusMapCoord(sdk, opts = {}) {
     drags,
     zooms,
     dragGain,
+    stepBudget,
     elapsedMs: Date.now() - startedAt,
   };
 }

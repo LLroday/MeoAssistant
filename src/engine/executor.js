@@ -1052,7 +1052,9 @@ class ExecContext {
       const cap = await this.host.cdpCapture(this.cdpConfig(), cdpCapMode ? { mode: cdpCapMode } : {});
       if (!cap) throw new NodeError('CDP 后台截取页面失败');
       this.captureCache = cap;
-      this.captureAt = now;
+      // Stamp the cache when the frame is ready, not when the request started: a slow capture
+      // (child session ~500ms) would otherwise already exceed data_cache_ms and defeat fresh:false.
+      this.captureAt = Date.now();
       return cap;
     }
 
@@ -1067,7 +1069,7 @@ class ExecContext {
     const cap = await this.host.captureClient(info.hwnd, capMode);
     if (!cap) throw new NodeError(`截取窗口失败：${info.title}（游戏可能使用了独占全屏、已最小化或受保护渲染）`);
     this.captureCache = cap;
-    this.captureAt = now;
+    this.captureAt = Date.now();
     return cap;
   }
 
@@ -1547,6 +1549,7 @@ class Executor {
           timeoutSec = Math.max(this.nodeTimeout(), Number(node.values?.timeout || 0) + 30, 300);
         }
         let result;
+        stepCancel.timeoutMs = timeoutSec * 1000;
         try {
           result = await this.withTimeout(runInStep(stepCancel, () => this.executeNode(ctx, node)), timeoutSec, stepCancel);
           if (!(result instanceof Result)) result = new Result(meta.execOutputs[0]?.id || null);

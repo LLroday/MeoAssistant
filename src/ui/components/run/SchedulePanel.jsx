@@ -181,6 +181,8 @@ export default function SchedulePanel({
                     <span>预计 <b>{runAtStr}</b> 自动启动</span>
                   </div>
                   {s.reason && <div className="sched-item-reason">{s.reason}</div>}
+                  {s.waiting_for && <div className="sched-item-reason">{s.waiting_for}</div>}
+                  {s.attempts > 0 && <div className="sched-item-reason">第 {s.attempts} 次重试 · 上次失败：{s.error}</div>}
                   {s.waiting_until && <div className="sched-item-reason">{s.error} · 最多再等 {formatDuration(Math.max(0, s.waiting_until - now))}</div>}
                   <div className="row gap-6 mt-6">
                     <button className="btn tiny primary flex-1" onClick={() => onRunNow?.(s.id)}>

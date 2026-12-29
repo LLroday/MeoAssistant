@@ -27,6 +27,9 @@ function programEnv(command, session, parent = process.env, platform = process.p
   const env = /^powershell(?:\.exe)?$/i.test(exe)
     ? windowsPowerShellEnv(parent, platform) : { ...parent };
   env.MEO_EXECUTION_MODE = session;
+  // The child-session agent itself runs with ELECTRON_RUN_AS_NODE=1; launched Electron apps (e.g. launchers)
+  // would inherit it, start as a bare Node runtime and exit at once.
+  if (session === 'child_session') delete env.ELECTRON_RUN_AS_NODE;
   return env;
 }
 

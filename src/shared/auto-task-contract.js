@@ -8,7 +8,7 @@ const ERROR_POLICIES = new Set(['continue', 'stop', 'retry']);
 const POST_ACTION_TYPES = new Set(['none', 'notify', 'lock', 'sleep', 'hibernate', 'shutdown', 'close_app', 'run_auto_task']);
 const choice = set => ({ type: 'string', enum: [...set] });
 const conflictFields = {
-  conflict_policy: { ...choice(['fail', 'skip', 'wait']), description: '定时派发时资源被占用，fail 记录失败、skip 跳过当次、wait 限时等待过期跳过。不会重发已接收的运行。' },
+  conflict_policy: { ...choice(['fail', 'skip', 'wait']), description: '定时派发时资源被占用，fail 记录失败、skip 跳过当次、wait 限时等待过期跳过。fail 时子会话被占用例外，会按子会话设置 busyWaitMinutes 等待。' },
   wait_limit_sec: { type: 'integer', minimum: 1, maximum: 86400, description: 'wait 策略针对每次派发的最大等待秒数，默认 60 秒。' },
 };
 function conflictSettings(src) {
