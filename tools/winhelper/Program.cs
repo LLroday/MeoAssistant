@@ -15,7 +15,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 // FlowForge 的本机 Windows 辅助进程：窗口捕获、图像识别、OCR 取图、键鼠输入、剪贴板。
-// 与 Node 之间使用逐行 JSON。运行时由 Cindy 随包 Node 进程拉起。
+// 与 Node 之间使用逐行 JSON，能力协商后图像导入可附带定长二进制数据。
 internal static partial class Program
 {
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
@@ -67,10 +67,14 @@ internal static partial class Program
         Console.InputEncoding = new UTF8Encoding(false);
         Console.OutputEncoding = new UTF8Encoding(false);
         EnableDpiAwareness();
-        string line;
-        while ((line = Console.ReadLine()) != null)
+        var wire = new FrameWire(Console.OpenStandardInput());
+        for (;;)
         {
-            line = line.Trim();
+            string line;
+            try { line = wire.ReadLine(); }
+            catch (IOException) { return; }
+            if (line == null) return;
+            line = line.Trim().TrimStart('\ufeff');
             if (line.Length == 0) continue;
             Dictionary<string, object> req;
             try { req = Json.Deserialize<Dictionary<string, object>>(line); }
@@ -79,6 +83,20 @@ internal static partial class Program
             req.TryGetValue("id", out id);
             string method = GetString(req, "method");
             Dictionary<string, object> p = GetDict(req, "params");
+            object size;
+            if (req.TryGetValue("attachmentBytes", out size))
+            {
+                // Never resume parsing commands from an untrusted payload tail.
+                if (method != "import_capture" || !(size is int)) {
+                    WriteError(id, "FRAME_ERROR", "不支持的图像附件");
+                    return;
+                }
+                try { wire.ReadFrame((int)size); }
+                catch (Exception ex) { WriteError(id, "FRAME_ERROR", ex.Message); return; }
+                try { WriteOk(id, ImportCaptureBytes(p, _importScratch, (int)size)); }
+                catch (Exception ex) { WriteError(id, "HELPER_ERROR", ex.Message); }
+                continue;
+            }
             if (AsyncMethods.Contains(method))
             {
                 object reqId = id;
@@ -116,7 +134,7 @@ internal static partial class Program
     {
         switch ((method ?? "").ToLowerInvariant())
         {
-            case "ping": return new Dictionary<string, object> { { "ok", true }, { "pid", System.Diagnostics.Process.GetCurrentProcess().Id }, { "shmLeases", true } };
+            case "ping": return new Dictionary<string, object> { { "ok", true }, { "pid", System.Diagnostics.Process.GetCurrentProcess().Id }, { "shmLeases", true }, { "importBinary", true } };
             case "list_windows": return new Dictionary<string, object> { { "windows", ListWindows() } };
             case "find_window": return FindWindow(p);
             case "window_info": return WindowInfoOf(GetHwnd(p));
@@ -308,7 +326,7 @@ internal static partial class Program
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
     [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] private static extern IntPtr ChildWindowFromPointEx(IntPtr hWndParent, POINT pt, uint uFlags);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();

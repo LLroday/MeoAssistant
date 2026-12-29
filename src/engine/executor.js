@@ -10,6 +10,7 @@ const { NodeError, StopRun, Result, ok, isStopError, sdkSleep, scheduleDeadline 
 const { createStep, runInStep, currentStep, cancelStep, isCancelled } = require('./step-scope');
 const { createInputOwner } = require('./input-owner');
 const { HANDLERS } = require('./handlers');
+const { cachedCapture } = require('./capture-source');
 const { buildScanChecks, evalWhen, scanFrame } = require('./scan-utils');
 const { runScriptBody } = require('./sandbox');
 const {
@@ -289,10 +290,21 @@ class ExecContext {
     return this.targetWindowTitle;
   }
 
+  invalidateChangedWindow(info) {
+    const prev = this.window;
+    if (!prev || !['hwnd', 'pid', 'client_width', 'client_height', 'width', 'height', 'minimized']
+      .some(key => prev[key] !== info[key])) return;
+    this.captureCache = this.fullCache = null;
+    this.captureAt = this.fullAt = 0;
+    this.ocrCache.clear();
+    this._detectStateStreaks?.clear();
+  }
+
   setTargetWindow(info) {
     if (!info) return;
     const prevHwnd = Number(this.window?.hwnd || 0);
     const nextHwnd = Number(info.hwnd || 0);
+    this.invalidateChangedWindow(info);
     this.window = info;
     this.lostBinding = false;
     this.targetWindowTitle = String(info.title || '').trim();
@@ -332,6 +344,7 @@ class ExecContext {
     this.fullCache = null;
     this.fullAt = 0;
     this.ocrCache.clear();
+    this._detectStateStreaks?.clear();
     this.targetWindowTitle = resolveWindowTitleExpr((this.flow.target || {}).window_title, this.vars, this.opts, this.params);
   }
 
@@ -395,7 +408,9 @@ class ExecContext {
   async requireWindow() {
     this.checkStop();
     if (this.window?.hwnd) {
-      this.window = await refreshWindow(this, this.window);
+      const current = await refreshWindow(this, this.window);
+      this.invalidateChangedWindow(current);
+      this.window = current;
       return this.window;
     }
     const info = await this.resolveWindow();
@@ -732,7 +747,9 @@ class ExecContext {
     };
   }
 
-  async dispatchClick(cx, cy, { button = 'left', double = false, hold = 0.04, mode = '', jitterPx = -1, fromReactor = false, occlusionPolicy = '', restoreBackground = false, fast = false, settleMs = -1, doubleGapMs = 0 } = {}) {
+  async dispatchClick(cx, cy, { button = 'left', double = false, hold = 0.04, mode = '', activate = true, jitterPx = -1, fromReactor = false, occlusionPolicy = '', restoreBackground = false, fast = false, settleMs = -1, doubleGapMs = 0 } = {}) {
+    const routeError = require('../shared/input-contract').clickRouteError(this.effectiveInputMode(mode), activate);
+    if (routeError) throw new NodeError(routeError);
     const m = this.requireInputRoute(mode, 'Click');
     const hu = this.humanizeProfile();
     const isFast = Boolean(fast);
@@ -746,7 +763,7 @@ class ExecContext {
       : (isFast ? 8 : -1);
     const effDoubleGapMs = Number(doubleGapMs) > 0 ? Math.round(Number(doubleGapMs)) : 0;
 
-    if (m === 'cdp' && typeof this.host.cdpClick === 'function') {
+    if (m === 'cdp') {
       const mapped = (cx !== null && cx !== undefined && cy !== null && cy !== undefined)
         ? this.mapPointToPhysical(cx, cy)
         : { x: 0, y: 0 };
@@ -754,19 +771,23 @@ class ExecContext {
       this.checkStop();
       return this.host.cdpClick(this.cdpConfig(), pt.x, pt.y, button, double, effHold, { hoverSteps, fast: isFast });
     }
-    if (m === 'background_msg' && typeof this.host.bgClick === 'function') {
+    if (m === 'background_msg') {
+      if (!activate && !this.window?.hwnd && !this.windowTitle()) throw new NodeError('关闭模拟激活前需先绑定目标窗口');
       const info = await this.requireWindow();
       const mapped = (cx !== null && cx !== undefined && cy !== null && cy !== undefined)
         ? this.mapPointToPhysical(cx, cy, info)
         : { x: Math.round((info.client_width || 0) / 2), y: Math.round((info.client_height || 0) / 2) };
       const pt = this.applyPointJitter(Math.round(mapped.x), Math.round(mapped.y), effJitter);
       this.checkStop();
-      return this.host.bgClick(info.hwnd, pt.x, pt.y, button, double, effHold, {
+      const receipt = await this.host.bgClick(info.hwnd, pt.x, pt.y, button, double, effHold, {
+        activate,
         hoverSteps,
         fast: isFast,
         ...(effSettleMs >= 0 ? { settleMs: effSettleMs } : {}),
         ...(effDoubleGapMs > 0 ? { doubleGapMs: effDoubleGapMs } : {}),
       });
+      if (receipt?.ok === false || receipt?.posted === false) throw new NodeError(receipt.error || '后台点击投递失败，请核实目标状态，勿补点');
+      return receipt;
     }
     let sx = null, sy = null, jx = cx, jy = cy;
     if (cx !== null && cx !== undefined && cy !== null && cy !== undefined) {
@@ -1021,7 +1042,10 @@ class ExecContext {
   async capture(fresh = false) {
     const ttl = Math.max(0, Number(this.settings.data_cache_ms ?? 120));
     const now = Date.now();
-    if (!fresh && this.captureCache && now - this.captureAt <= ttl) return this.captureCache;
+    if (!fresh && this.captureCache && now - this.captureAt <= ttl) {
+      const cached = cachedCapture(this.captureCache, now - this.captureAt);
+      if (cached) return cached;
+    }
 
     if (this.effectiveInputMode() === 'cdp' && typeof this.host.cdpCapture === 'function') {
       const cdpCapMode = String(this.flow.settings?.capture_mode || this.settings.capture_mode || '').trim();
@@ -1091,7 +1115,10 @@ class ExecContext {
   async captureFull(fresh = false) {
     const ttl = Math.max(0, Number(this.settings.data_cache_ms ?? 120));
     const now = Date.now();
-    if (!fresh && this.fullCache && now - this.fullAt <= ttl) return this.fullCache;
+    if (!fresh && this.fullCache && now - this.fullAt <= ttl) {
+      const cached = cachedCapture(this.fullCache, now - this.fullAt);
+      if (cached) return cached;
+    }
     if (this.effectiveInputMode() === 'cdp' && typeof this.host.cdpCapture === 'function') {
       const cap = await this.host.cdpCapture(this.cdpConfig());
       if (!cap) throw new NodeError('CDP 后台截取页面失败');

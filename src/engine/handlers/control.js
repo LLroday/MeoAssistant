@@ -11,6 +11,7 @@ const {
 } = require('./common');
 
 const { createInputOwner } = require('../input-owner');
+const { needsPixels } = require('../capture-source');
 
 const HANDLERS = {};
 
@@ -182,7 +183,7 @@ HANDLERS['control.reactor'] = async (ctx, node, p) => {
         break;
       }
 
-      const { results: scanResults } = await scanFrame(ctx, nativeChecks, {
+      const { results: scanResults, source_frame } = await scanFrame(ctx, nativeChecks, {
         mode: captureMode, region, ephemeral: true,
       });
 
@@ -207,6 +208,7 @@ HANDLERS['control.reactor'] = async (ctx, node, p) => {
       const now = Date.now();
       for (const spec of specList) {
         const rule = spec.item;
+        if (source_frame?.reused && needsPixels(spec)) continue;
         const cd = Math.max(0, num(rule.cooldown_ms, 0));
         const lastAt = cooldownMap.get(spec.id) || 0;
         if (cd > 0 && lastAt > 0 && now - lastAt < cd) continue;

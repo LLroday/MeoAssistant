@@ -146,7 +146,10 @@ function registerSystemRoutes(router) {
   });
 
   router.add('GET', '/api/devices/backends', async (ctx) => {
+    const transport = ctx.url.searchParams.get('transport') || 'cli';
+    if (!['server', 'cli'].includes(transport)) { sendError(ctx.res, 400, '未知 ADB 传输通道'); return; }
     const backends = await probeAvailableBackends({
+      transport,
       cdpPort: Number(ctx.url.searchParams.get('cdpPort') || 9222),
     });
     const childStatus = ctx.services.childSession ? await ctx.services.childSession.getStatus() : null;

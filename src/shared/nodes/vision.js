@@ -231,7 +231,7 @@ add({
 
 add({
   type: 'vision.wait_stable', title: '等待画面稳定', category: '图像识别', icon: 'waves',
-  description: '等待画面停止变化（例如加载结束），连续两帧足够相似时继续。',
+  description: '等待同一来源连续两帧足够相似。WGC 复用帧不作证，重建窗口后重新采样。',
   execOutputs: [exec('stable', '稳定'), exec('timeout', '超时')],
   dataOutputs: [pin('waited', '等待秒数', 'number')],
   props: [
@@ -247,11 +247,11 @@ add({
   type: 'vision.screenshot', title: '保存截图', category: '图像识别', icon: 'camera',
   description: '把当前窗口截图保存到截图目录，可用于 AI 审查或事后排查。',
   execOutputs: [exec('then', '完成')],
-  dataOutputs: [pin('path', '路径', 'string'), pin('url', '访问地址', 'string')],
+  dataOutputs: [pin('path', '路径', 'string'), pin('url', '访问地址', 'string'), pin('capture', '采集来源', 'json')],
   props: [
     prop('name', '文件名', 'text', '', { placeholder: '留空自动生成' }),
     prop('region', '裁剪区域', 'text', '', { placeholder: 'x,y,w,h（留空=完整窗口）' }),
-    prop('fullWindow', '包含标题栏', 'bool', false),
+    prop('fullWindow', '包含标题栏', 'bool', false, { help: 'capture 输出含 requested_backend、effective_backend、fallback_reason、hdr_to_sdr 和 source_frame。WGC 可回退到 PrintWindow，先核对实际来源。' }),
   ],
   keywords: 'screenshot capture 截图 保存 画面',
   aiHint: 'AI 审查节点会自动附带截图，一般不需要单独使用。',
@@ -320,7 +320,7 @@ add({
 
 add({
   type: 'vision.detect_state', title: '识别画面状态', category: '图像识别', icon: 'scan',
-  description: '对同一帧画面按优先级依次检测多条规则（像素/颜色/找图/文字），返回首个命中的状态名。',
+  description: '按优先级返回首个命中。detail 含采集来源与 source_frame。WGC 重复帧不会增加连续命中数，换源后重计。',
   execOutputs: [exec('matched', '识别到状态'), exec('unknown', '未知状态')],
   dataOutputs: [
     pin('state', '状态名', 'string'), pin('matched', '是否匹配', 'boolean'),
@@ -345,7 +345,7 @@ add({
   execOutputs: [exec('matched', '命中'), exec('none', '未命中')],
   dataOutputs: [
     pin('results', '检测结果', 'json'),
-    pin('first', '首个命中ID', 'string'),
+    pin('first', '首个命中ID', 'string'), pin('capture', '采集来源', 'json'),
   ],
   props: [
     prop('mode', '匹配模式', 'select', 'any', { options: [
@@ -355,7 +355,7 @@ add({
     prop('checks', '条件列表', 'rules', [], { help: '每项使用唯一 id，条件写在 when 内或直接写 kind。像素点须完整采样，容差 0~255。离线评测只提交启用的静态视觉规则。' }),
   ],
   keywords: 'multi scan batch check fast 批量 多条件 快速检测',
-  aiHint: '比串联多个视觉节点快得多，仅触发一次截图与一次原生 IPC。',
+  aiHint: '只触发一次截图和原生 IPC。capture 提供 requested_backend、effective_backend、fallback_reason、hdr_to_sdr 和 source_frame。WGC 按 session、seq 核对新帧，reused 不能重复计数。',
 });
 
 add({

@@ -13,9 +13,11 @@ const HANDLERS = {};
 
 HANDLERS['input.click'] = async (ctx, node, p, inputs) => {
   const xy = coordsOf(inputs, p);
-  if (ctx.dryRun) return ok('then', { screenX: 0, screenY: 0 });
+  if (ctx.dryRun) return ok('then', { screenX: 0, screenY: 0, receipt: { dryRun: true } });
   try {
-    await focusIfNeeded(ctx, p);
+    const routeError = require('../../shared/input-contract').clickRouteError(p.inputMode, p.activate);
+    if (routeError) throw new NodeError(routeError);
+    if (p.activate !== false) await focusIfNeeded(ctx, p);
     const isFast = boolean(p.fast, false);
     const hasExplicitHold = p.hold !== undefined && p.hold !== null && p.hold !== '' && Number(p.hold) !== 0.04;
     const res = await ctx.dispatchClick(xy ? xy[0] : null, xy ? xy[1] : null, {
@@ -23,16 +25,17 @@ HANDLERS['input.click'] = async (ctx, node, p, inputs) => {
       double: boolean(p.double),
       hold: hasExplicitHold ? num(p.hold, 0.04) : (isFast ? 0.015 : 0.04),
       mode: text(p.inputMode, 'inherit'),
+      activate: p.activate,
       jitterPx: num(p.jitterPx, -1),
       fast: isFast,
     });
     const after = num(p.after, 0);
     if (after > 0) await ctx.sleep(typeof ctx.jitterWait === 'function' ? ctx.jitterWait(after) : after);
-    return ok('then', { screenX: res?.screenX || 0, screenY: res?.screenY || 0 });
+    return ok('then', { screenX: res?.screenX || 0, screenY: res?.screenY || 0, receipt: res || null });
   } catch (e) {
     if (isStopError(e)) throw e;
     ctx.log(`点击失败: ${e.message}`, 'error', node.id);
-    return ok('failed', { error: e.message });
+    return ok('failed', { error: e.message, receipt: null });
   }
 };
 
@@ -142,8 +145,9 @@ HANDLERS['input.click_until'] = async (ctx, node, p, inputs) => {
     if (!useFgFallback) {
       await focusIfNeeded(ctx, { focus: boolean(p.focus, true), inputMode: stepMode });
     }
+    let receipt;
     try {
-      await ctx.dispatchClick(xy ? xy[0] : null, xy ? xy[1] : null, {
+      receipt = await ctx.dispatchClick(xy ? xy[0] : null, xy ? xy[1] : null, {
         button: text(p.button, 'left'),
         double: boolean(p.double),
         hold: num(p.hold, 0.06),
@@ -153,11 +157,13 @@ HANDLERS['input.click_until'] = async (ctx, node, p, inputs) => {
       });
     } catch (e) {
       if (isStopError(e)) throw e;
-      if (attempt >= maxAttempts) throw e;
+      // A lost PostMessage receipt can follow a partially delivered click.
+      if (attempt >= maxAttempts || ctx.effectiveInputMode?.(stepMode) === 'background_msg') throw e;
       ctx.log(`第 ${attempt}/${maxAttempts} 次点击遇到暂态输入异常（${e.message}），等待后重试`, 'warn', node.id);
       await ctx.sleep(Math.min(1.0, retryInterval));
       continue;
     }
+    if (receipt?.posted === null) throw new NodeError(receipt.warning || '后台消息投递未知，请核实目标状态，勿补点');
     if (afterClickWait > 0) await ctx.sleep(typeof ctx.jitterWait === 'function' ? ctx.jitterWait(afterClickWait) : afterClickWait);
 
     let attemptEnd = Date.now() + Math.max(0.05, retryInterval - afterClickWait) * 1000;

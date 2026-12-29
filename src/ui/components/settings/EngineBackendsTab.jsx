@@ -13,12 +13,12 @@ export default function EngineBackendsTab({ toast }) {
   const [child, setChild] = useState(null);
   const [savingChild, setSavingChild] = useState(false);
 
-  const loadAll = async () => {
+  const loadAll = async (transport = 'cli') => {
     setProbing(true);
     try {
       const [nRes, bRes, cRes] = await Promise.all([
         api.notificationsConfig().catch(() => null),
-        api.deviceBackends(9222).catch(() => null),
+        api.deviceBackends(9222, transport).catch(e => ({ backends: { adb: { available: false, error: e.message } } })),
         api.childSessionStatus().catch(() => null),
       ]);
       if (nRes?.config) setNotif(nRes.config);
@@ -162,7 +162,7 @@ export default function EngineBackendsTab({ toast }) {
           <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 6 }}>
             <Monitor size={15} /> 多后端采集与交互矩阵（Win32/HDR · Browser CDP · ADB · 离线回放）
           </h3>
-          <button className="btn tiny" disabled={probing} onClick={loadAll}>
+          <button className="btn tiny" disabled={probing} onClick={() => loadAll()}>
             <RefreshCw size={11} /> {probing ? '探测中…' : '重新探测'}
           </button>
         </div>
@@ -188,10 +188,15 @@ export default function EngineBackendsTab({ toast }) {
               <div className="row justify-between">
                 <b>Android ADB 模拟器/设备</b>
                 <span className={`studio-pill ${backends.adb?.available ? 'cyan' : ''}`}>
-                  {backends.adb?.available ? `${backends.adb.devices?.length || 0} 台设备` : '未检测到 adb'}
+                  {backends.adb?.available ? `${backends.adb.devices?.length || 0} 台设备` : '探测失败'}
                 </span>
               </div>
-              <div className="muted-sm mt-4">将 ADB screencap 导入原生视觉管线，一套任务流复用全套模板/OCR/Box 原语。</div>
+              <div className="muted-sm mt-4">
+                <button className="btn tiny" disabled={probing} onClick={() => loadAll('server')}>探测已运行的本机 ADB 服务</button>
+                <div>本次通道 {backends.adb?.effective_backend || '未确认'} {backends.adb?.error}</div>
+                {backends.adb?.devices?.map(d => <div key={d.serial}><code>{d.serial}</code> · {d.status}</div>)}
+                <div>「Android 设备操作」节点按串号、包名、用户核验任务和屏幕。同帧检测可选已登记的项目渲染服务。此处探测不修改任务配置。</div>
+              </div>
             </div>
             <div style={{ padding: 10, borderRadius: 8, background: 'var(--panel)', border: '1px solid var(--border)' }}>
               <div className="row justify-between">

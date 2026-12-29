@@ -818,13 +818,21 @@ internal static partial class Program
         return cur;
     }
 
+    private static void PostClickMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp)
+    {
+        if (PostMessageW(hwnd, msg, wp, lp)) return;
+        int code = Marshal.GetLastWin32Error();
+        throw new InvalidOperationException("PostMessageW 失败 hwnd=" + hwnd.ToInt64() + " msg=0x" + msg.ToString("X")
+            + " Win32=" + code + "，此前的消息可能已投递，请核对目标状态，勿补点");
+    }
+
     private static void PostBgActivate(IntPtr root, IntPtr target, uint downMsg)
     {
-        PostMessageW(root, WM_NCACTIVATE, new IntPtr(1), IntPtr.Zero);
-        PostMessageW(root, WM_ACTIVATE, new IntPtr(2), IntPtr.Zero); // WA_CLICKACTIVE
-        PostMessageW(target, WM_MOUSEACTIVATE, root, MakeLParam(1, (int)downMsg)); // HTCLIENT
-        if (target != root) PostMessageW(target, WM_ACTIVATE, new IntPtr(2), IntPtr.Zero);
-        PostMessageW(target, WM_SETFOCUS, IntPtr.Zero, IntPtr.Zero);
+        PostClickMessage(root, WM_NCACTIVATE, new IntPtr(1), IntPtr.Zero);
+        PostClickMessage(root, WM_ACTIVATE, new IntPtr(2), IntPtr.Zero); // WA_CLICKACTIVE
+        PostClickMessage(target, WM_MOUSEACTIVATE, root, MakeLParam(1, (int)downMsg)); // HTCLIENT
+        if (target != root) PostClickMessage(target, WM_ACTIVATE, new IntPtr(2), IntPtr.Zero);
+        PostClickMessage(target, WM_SETFOCUS, IntPtr.Zero, IntPtr.Zero);
     }
 
     private static IntPtr FindKeyboardTarget(IntPtr rootHwnd)
@@ -888,6 +896,7 @@ internal static partial class Program
         double hold = Math.Max(0.01, GetDouble(p, "hold", 0.05));
         bool isDouble = GetBool(p, "double", false);
         bool activate = GetBool(p, "activate", true);
+        int sequence = AbortInputSequence;
         int lx, ly;
         IntPtr target = ResolveDeepChild(root, cx, cy, out lx, out ly);
         int mk;
@@ -895,11 +904,14 @@ internal static partial class Program
         IntPtr lp = MakeLParam(lx, ly);
 
         int hoverSteps = Math.Max(0, Math.Min(6, GetInt(p, "hoverSteps", 0)));
+        IntPtr fgBefore = GetForegroundWindow();
+        POINT cursorBefore, cursorAfter;
+        bool gotBefore = GetCursorPos(out cursorBefore);
         if (activate)
         {
             PostBgActivate(root, target, msgs[0]);
         }
-        PostMessageW(target, WM_SETCURSOR, target, MakeLParam(1, (int)WM_MOUSEMOVE));
+        PostClickMessage(target, WM_SETCURSOR, target, MakeLParam(1, (int)WM_MOUSEMOVE));
         if (hoverSteps > 0)
         {
             int ox = (int)Math.Round((NextRand() - 0.5) * 32.0);
@@ -911,7 +923,7 @@ internal static partial class Program
                 double f = (double)(hoverSteps - hs) / (hoverSteps + 1);
                 int hx = Math.Max(0, lx + (int)Math.Round(ox * f));
                 int hy = Math.Max(0, ly + (int)Math.Round(oy * f));
-                PostMessageW(target, WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(hx, hy));
+                PostClickMessage(target, WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(hx, hy));
                 System.Threading.Thread.Sleep(8 + (int)(NextRand() * 10));
             }
         }
@@ -920,31 +932,47 @@ internal static partial class Program
         int pre1 = settleMs >= 0 ? Math.Min(500, (int)Math.Round(settleMs * 0.7)) : (fast ? 8 : 28);
         int pre2 = settleMs >= 0 ? Math.Min(500, Math.Max(0, settleMs - pre1)) : (fast ? 4 : 12);
         // Settle cursor at target coordinates across at least one game/emulator frame before press.
-        PostMessageW(target, WM_MOUSEMOVE, IntPtr.Zero, lp);
+        PostClickMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lp);
         if (pre1 > 0) System.Threading.Thread.Sleep(pre1);
-        PostMessageW(target, WM_MOUSEMOVE, IntPtr.Zero, lp);
-        PostMessageW(target, WM_SETCURSOR, target, MakeLParam(1, (int)msgs[0]));
+        PostClickMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lp);
+        PostClickMessage(target, WM_SETCURSOR, target, MakeLParam(1, (int)msgs[0]));
         if (pre2 > 0) System.Threading.Thread.Sleep(pre2);
         // Ensure hold duration spans multiple frames in Android VM / Unity games (minimum 85ms default, 25ms in fast mode).
         int minHoldMs = fast ? 25 : 85;
         int holdMs = Math.Max(minHoldMs, (int)Math.Round(hold * 1000));
         int halfHold = holdMs / 2;
-        PostMessageW(target, msgs[0], new IntPtr(mk), lp);
-        System.Threading.Thread.Sleep(halfHold);
-        PostMessageW(target, WM_MOUSEMOVE, new IntPtr(mk), lp);
-        System.Threading.Thread.Sleep(Math.Max(5, holdMs - halfHold));
-        PostMessageW(target, msgs[1], IntPtr.Zero, lp);
+        GuardInputTarget(root, sequence);
+        PostClickMessage(target, msgs[0], new IntPtr(mk), lp);
+        try
+        {
+            System.Threading.Thread.Sleep(halfHold);
+            PostClickMessage(target, WM_MOUSEMOVE, new IntPtr(mk), lp);
+            System.Threading.Thread.Sleep(Math.Max(5, holdMs - halfHold));
+        }
+        finally { PostClickMessage(target, msgs[1], IntPtr.Zero, lp); }
         int postMs = fast ? 5 : 15;
         if (postMs > 0) System.Threading.Thread.Sleep(postMs);
         if (isDouble)
         {
             int doubleGapMs = Math.Max(10, Math.Min(500, GetInt(p, "doubleGapMs", fast ? 25 : 40)));
             System.Threading.Thread.Sleep(doubleGapMs);
-            PostMessageW(target, msgs[2], new IntPtr(mk), lp);
-            System.Threading.Thread.Sleep(holdMs);
-            PostMessageW(target, msgs[1], IntPtr.Zero, lp);
+            GuardInputTarget(root, sequence);
+            PostClickMessage(target, msgs[2], new IntPtr(mk), lp);
+            try { System.Threading.Thread.Sleep(holdMs); }
+            finally { PostClickMessage(target, msgs[1], IntPtr.Zero, lp); }
         }
-        return Ok("ok", true, "mode", "background_msg", "targetHwnd", target.ToInt64(), "localX", lx, "localY", ly);
+        // Endpoint samples only. The recipient can process messages after this return.
+        IntPtr fgAfter = GetForegroundWindow();
+        bool gotAfter = GetCursorPos(out cursorAfter);
+        return Ok("ok", true, "mode", "background_msg", "rootHwnd", root.ToInt64(),
+            "targetHwnd", target.ToInt64(), "localX", lx, "localY", ly,
+            "activate", activate, "posted", true, "effect", "unverified",
+            "foregroundBefore", fgBefore == IntPtr.Zero ? null : (object)fgBefore.ToInt64(),
+            "foregroundAfter", fgAfter == IntPtr.Zero ? null : (object)fgAfter.ToInt64(),
+            "foregroundChanged", fgBefore == IntPtr.Zero || fgAfter == IntPtr.Zero ? null : (object)(fgBefore != fgAfter),
+            "cursorBefore", gotBefore ? Ok("x", cursorBefore.X, "y", cursorBefore.Y) : null,
+            "cursorAfter", gotAfter ? Ok("x", cursorAfter.X, "y", cursorAfter.Y) : null,
+            "cursorChanged", gotBefore && gotAfter ? (object)(cursorBefore.X != cursorAfter.X || cursorBefore.Y != cursorAfter.Y) : null);
     }
 
     private static Dictionary<string, object> BgMove(Dictionary<string, object> p)

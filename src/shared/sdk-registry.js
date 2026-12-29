@@ -50,6 +50,18 @@ const ENGINE_GUIDE_SECTIONS = [
     ].join('\n'),
   },
   {
+    id: 'devices',
+    title: 'Android 设备绑定、同帧检测和后台触控',
+    summary: '按设备、安卓用户和应用核对任务、活动与屏幕。可选已开启的本机 ADB 服务以及同项目渲染服务。',
+    content: [
+      '先用 probe_adb_target({transport:"server"}) 列出本机已运行的 ADB 服务中的设备，再附 serial、packageName 和整数 userId 只读核实。CLI 默认使用 PATH 中的 adb，server 仅连接本机 5037，不会自动换通道。离线和干跑禁止探测。多屏有歧义时停止。',
+      '用 window.device 节点或 const d=meo.device.createBackend("adb", opts)。必填 serial、packageName、userId。所有字段 ' + Object.keys(require('./adb-contract').adbOptionsSchema.properties).join('、') + '。activity 为完整类名或 .短名，taskId、displayId 为整数，physicalId 必须为十进制字符串。仅 CLI 可用 adbPath。timeoutMs 默认 15000，范围 100–60000。',
+      '本机运行，使用设备原始像素。先 await d.inspect()，再 await d.scan([{id:"a",kind:"pixels",points:"10,10,#ffffff,12"}]) 做同帧静态检测，支持 meo.scan 的静态规则和项目模板。await d.capture() 返回的每个 captureId 须用 await d.release(captureId) 释放。await d.status() 查看 effective_backend、capture_backend、import_backend、readiness、source、timing、receipt。图像导入按原生进程协商，binary 直传，旧版 base64 标为降级，null 代表尚未导入。get_ai_status 的 readiness.adb 显示最近操作和分段计时。finally 中 await d.release()。同一个对象串行操作。',
+      '蓝图 target 为上述配置。action 选 inspect 或 scan，args 分别为 {} 或 {checks:[...]}。写操作须从上游 source 连线到 expected。脚本中使用 await d.input.click(x,y)、drag(x1,y1,x2,y2,durationMs)、key(keyCode)、text(text)。滑动 50–60000 ms，默认 300。按键 0–65535 或 KEYCODE_ 常量，文本 1–512 个可打印 ASCII 字符且不含 %s。蓝图 args 用同名参数。输入成功仅表示设备确认投递，须另看状态。来源变化或回执丢失时停止，核实后重新建会话，禁止补发。',
+      'frameSource 默认 adb。选 adapter 时 adapterId 指向同一项目已启动的 HTTP 回环服务，地址使用 127.0.0.1 或 [::1] 加显式端口。服务接收 POST /v1/frame，JSON 为 {requestId,source}。核对真实渲染源并读取一帧，返回 200 image/png 和 Content-Length，大小不超过 32 MiB，X-Meo-Request 回传请求号，X-Meo-Source 填实测来源 JSON 的 UTF-8 base64url。来源字段必须全部一致，不能仅复制请求。未核实则拒绝，禁止改用默认屏。',
+    ].join('\n'),
+  },
+  {
     id: 'execution_modes',
     title: '运行模式：本机前台穿透 vs Windows 子会话真后台 + 跨会话协同',
     summary: '当前引擎默认使用本机前台点击穿透；需要真后台无感挂机时使用 Windows 子会话。',
@@ -58,6 +70,8 @@ const ENGINE_GUIDE_SECTIONS = [
       '1. 本机运行模式（execution_mode="local"，默认）：',
       '   - settings.input_mode 默认 "foreground"，配合 settings.occlusion_policy="penetrate_msg"（遇意外遮挡自动穿透投递不误点上方窗口）。',
       '   - 适合交互式调试或无法在子会话启动的特殊窗口。',
+      '   - 本机后台试点先核对 get_handoff_context 返回 capabilities.background_click_probe=true，缺失时先升级运行实例。探针默认前台。对可撤销操作使用 explore_action 或 probe_action_effect，显式传 action="click"、input_mode="background_msg"、activate=false、hwnd、x 和 y。',
+      '   - meo.click 推荐使用 mode，兼容 inputMode、input_mode，多个通道参数必须一致。input.click 节点用 inputMode。activate 默认 true，关闭后禁止改走前台或子会话物理点击。先看 get_recipe({id:"background_click_once"})。posted=true 仅表示消息入队，foregroundChanged 和 cursorChanged 仅比较前后采样。须独立验证目标特征，效果不明时停止，禁止重发。',
       '2. Windows 子会话模式（execution_mode="child_session"，真后台无感推荐）：',
       '   - 任务流默认 supports_child_session=true；在独立 Local RDP 虚拟桌面内运行完整 Win32 渲染与独立输入队列，宿主桌面办公/游戏互不干扰。',
       '   - 运行时引擎自动保持子会话前台与指针焦点；自动任务队列支持不同步骤混排（部分步骤本机 + 部分步骤子会话），并支持按需自动连接子会话。',
@@ -106,7 +120,7 @@ const ENGINE_GUIDE_SECTIONS = [
       '   - Tier 1 (3-15ms)：窄区域模板匹配 meo.findImage / meo.vision.findIconVerified（带多色门控防误匹配）、meo.vision.detectCardStrip（卡条识别）、meo.vision.detectSlotOccupancy（网格槽位识别）。',
       '   - Tier 2 (15-60ms)：窄区域 OCR meo.findText / meo.vision.readNumber（优先本地 ONNX OCR，自动回退 Windows WinRT；务必传 region 和合适的 scale=2~3）。',
       '   - Tier 3 (高级视觉)：meo.featureMatch（ORB/AKAZE 旋转匹配）、meo.detectOnnx（本地 YOLO 检测）、meo.vision.createMapTracker（粗精双金字塔大地图定位）、meo.vision.forwardProbe（光流停滞/遮挡检测）。',
-      '2. 闭环操作优于盲等：优先使用 input.click_until / input.drag_until 或脚本重试循环，确保动作产生了预期画面变化再继续。',
+      '2. 可安全重复的操作可使用 input.click_until / input.drag_until。不可重复的点击只发送一次，随后只读核实目标状态。参阅 background_click_once 配方。',
       '3. 长循环安全：脚本循环内务必调用 meo.checkStop() 与 await meo.sleep(...)，确保用户点击停止或按 F10 时毫秒级安全退出并自动释放所有长按按键。',
     ].join('\n'),
   },
@@ -260,6 +274,8 @@ const ENGINE_GUIDE_SECTIONS = [
       '   - 适合手动操作目标应用期间后台常驻多个轻量伴侣规则：单帧共享采帧总线（Frame Hub）+ 批扫复用 + `frame.memo(key, fn)` 帧内缓存 + 优先级输入租约抢占（高优抢占时自动取消低优并释放键鼠）+ 基于 Win32 `GetLastInputInfo`（过滤引擎自注入）的 `humanYieldMs` 人工输入让权守卫（可单独查 `meo.lastInputAgeMs()`）+ 独立触发器运行时热开关（`ctrl.setEnabled(id, bool)` / 运行变量 `sentinel.<id>.enabled` / `POST /api/runs/:id/sentinel-toggle`）。配方：`get_recipe("sentinel_companion_group")`。',
       '5. 【遮挡高帧率采集、进程静音、控件写入与网页高速流（GAP-144 · GAP-145）】：',
       '   - `settings.capture_mode`（或 `scan`/`runSentinelGroup`/`createController` 的 `captureMode`）新增 `"wgc"` / `"wgc_hdr"`（纯 COM WinRT `Windows.Graphics.Capture`，支持被其他窗口遮挡的 DX11/DX12/浏览器窗口高帧率抓帧）与 `"screencast"`（CDP `Page.startScreencast` 30–60Hz 网页热帧流，运行结束自动停止）。',
+      '   - 窗口采集在 meo.capture / meo.scan、蓝图 vision.screenshot 或 vision.multi_check 的 capture 输出、vision.detect_state 的 detail 及 get_ai_status 的 readiness.capture 中公开 requested_backend、effective_backend、fallback_reason、hdr_to_sdr 和 source_frame。hdr_to_sdr 标明是否已应用 HDR 转换，WGC 仍为像素来源。状态仅反映最近一次本机采集。WGC 截图可回退 PrintWindow，WGC 扫描失败直接报错。',
+      '   - source_frame 为 null 表示来源不提供帧身份。WGC 的 session 标识采集会话，seq 仅在接收更新帧时递增，timestamp_ms 是系统相对时间，age_ms 是采样时帧龄。cold_start 表示首帧，reused 表示复用。只用同一 session 内更新的 seq 作为连续证据，按实际时间设超时。帧龄超过 1 秒时丢弃旧帧并等待刷新，仍过期时最多重建会话一次。',
       '   - `await meo.audio.setProcessMute(true)` 按目标窗口 PID 执行 WASAPI 进程静音，默认登记父进程退出/急停自动恢复钩子（可用 `meo.audio.getProcessMute()` 查询）。',
       '   - 原生控件主动操作：脚本用 `await meo.ui.controlAction({ action: "invoke"|"select_item"|"set_value"|"list_items", automationId|name|controlType|className, value?, index?, includeChildDialogs? })`，蓝图用 `vision.ui_control_action` 节点，双轨兼容现代 UIA Pattern 与传统 Win32/WinForms 控件（含 `#32770` 模态子对话框）。',
       '6. 【选项缩略图与 AutoTask 多配置预设（GAP-146）】：',
@@ -428,14 +444,15 @@ const SDK_CATALOG = [
     name: 'meo.click',
     category: 'input',
     signature: 'await meo.click(x, y, opts = {})',
-    summary: '在客户区参考坐标 (x, y) 执行鼠标点击（自动应用虚拟坐标缩放、防遮挡穿透与拟人化偏移；高频网格/连点场景可传 fast: true 跳过拟人前摇与 35ms 硬停顿，单次点击耗时由 ~80ms 降至 ~25ms，GAP-126）。',
+    summary: '按客户区参考坐标执行一次点击。fast:true 可跳过拟人前摇。本机 background_msg 可关闭模拟激活。posted 仅反映消息投递，effect="unverified" 表示应用响应待核实。详见 background_click_once 配方。',
     params: [
       { name: 'x, y', type: 'number', desc: '窗口客户区坐标（自动按 reference_width/height 换算）' },
-      { name: 'opts', type: '{ button?: "left"|"right"|"middle", double?: boolean, hold?: number, after?: number, jitterPx?: number, fast?: boolean, settleMs?: number, doubleGapMs?: number }', desc: 'hold/after 单位为秒；jitterPx=0 精准像素不抖动；fast=true 开启极速确定性点击（默认 jitterPx=0, settleMs=8, hold=0.015）；settleMs 可手动覆盖移鼠后停顿毫秒数' },
+      { name: 'opts', type: '{ mode?: "inherit"|"foreground"|"background_msg"|"cdp", inputMode?: string, input_mode?: string, activate?: boolean, button?: "left"|"right"|"middle", double?: boolean, hold?: number, after?: number, jitterPx?: number, fast?: boolean, settleMs?: number, doubleGapMs?: number, occlusionPolicy?: string, restoreBackground?: boolean }', desc: 'mode 默认继承，兼容同值域别名 inputMode、input_mode。多项冲突或通道非法会在点击前报错。hold/after 为秒，settleMs/doubleGapMs 为毫秒。jitterPx=0 精准落点。fast=true 默认 jitterPx=0、settleMs=8、hold=0.015，后台实际按住至少 25ms。occlusionPolicy 和 restoreBackground 仅用于前台。' },
+      { name: 'opts.activate', type: 'boolean', desc: '后台消息默认 true，模拟激活与焦点消息。false 仅支持本机 background_msg，通道不符拒绝点击。foregroundBefore/After 为前台窗口句柄，cursorBefore/After 为屏幕坐标。Changed 只比较两个采样点，null 表示无法核实。应用仍可能自行激活。posted=null 表示旧助手投递未知，请检查目标状态，勿补点。' },
     ],
-    returns: 'Promise<{ ok, screenX, screenY, penetrated? }>',
-    example: 'await meo.click(960, 540, { button: "left", after: 0.25 });\nawait meo.click(783, 231, { fast: true, after: 0.05 });',
-    tags: ['click', '点击', '鼠标', 'fast', '极速点击'],
+    returns: 'Promise<{ ok, screenX?, screenY?, penetrated?, mode?, rootHwnd?, targetHwnd?, localX?, localY?, activate?, posted?, effect?, foregroundBefore?, foregroundAfter?, foregroundChanged?, cursorBefore?, cursorAfter?, cursorChanged?, warning? }>',
+    example: 'const receipt = await meo.click(960, 540, { mode: "background_msg", activate: false, jitterPx: 0 });\nmeo.log(receipt); // 之后只读核对预期状态，禁止补点',
+    tags: ['click', '点击', '鼠标', 'fast', '极速点击', '后台', 'activate', '投递回执'],
   },
   {
     name: 'meo.drag',
@@ -549,11 +566,11 @@ const SDK_CATALOG = [
   {
     name: 'meo.capture',
     category: 'vision_fast',
-    signature: 'await meo.capture(fresh = false)',
-    summary: '截取当前目标窗口客户区画面（返回 captureId，在 data_cache_ms 内复用零开销；fresh=true 强制新抓帧）。',
-    params: [{ name: 'fresh', type: 'boolean', desc: 'true 表示绕过帧缓存强制截取最新画面' }],
-    returns: 'Promise<{ captureId, width, height, logicalWidth, logicalHeight }>',
-    example: 'const cap = await meo.capture(true);',
+    signature: 'await meo.capture(fresh = true)',
+    summary: '截取目标窗口客户区。窗口源提供 requested_backend、effective_backend、fallback_reason、hdr_to_sdr、source_frame。WGC 的 session 变化时重置基线，reused 帧不能作为新证据。',
+    params: [{ name: 'fresh', type: 'boolean', desc: 'true 绕过脚本缓存。WGC 帧池未更新时仍可能读到上一帧，检查 source_frame.reused 和 seq。false 允许复用 data_cache_ms 内截图。' }],
+    returns: 'Promise<{ captureId, width, height, requested_backend?, effective_backend?, fallback_reason?, hdr_to_sdr?, source_frame?: null | { session, seq, timestamp_ms, age_ms, reused, cold_start } }>',
+    example: 'const cap = await meo.capture(true); meo.log(JSON.stringify([cap.effective_backend, cap.fallback_reason, cap.source_frame]));',
     tags: ['capture', '截屏', '抓帧'],
   },
   {
@@ -600,9 +617,9 @@ const SDK_CATALOG = [
     summary: '单帧并发批量评估多条实时视觉传感器（支持 pixels/color_ratio/find_color/template/diff/bar_fill/radial_fill/hsv_ratio/hsv_blobs/flash_spike），配合 mode:"fast_screen" + ephemeral:true 实现毫秒级 ROI 零拷贝感知。',
     params: [
       { name: 'rules', type: 'Array<{ id, kind, ... } | { id, when: { kind, ... } }>', desc: 'id 唯一，外层 kind 与 when 互斥。模板用 asset 原始文件名。像素点须完整采样，容差 0~255。缺模板、缺项或检测异常会报错。roi_diff 按运行、目标和采样参数隔离，切换区域重新预热。test_vision_offline 仅接受启用的静态图像条件，网格需 grid.assertions，invalid_samples 不计误报漏报。' },
-      { name: 'opts', type: '{ mode?: "auto"|"fast_screen"|"wgc"|"wgc_hdr"|"dxgi"|"screen"|"printwindow", ephemeral?: boolean, region?: string }', desc: '高频前台循环推荐 { mode: "fast_screen", ephemeral: true }（1–5ms）；主桌面遮挡窗口高频后台推荐 { mode: "wgc", ephemeral: true }（Windows.Graphics.Capture）' },
+      { name: 'opts', type: '{ mode?: "auto"|"fast_screen"|"wgc"|"wgc_hdr"|"dxgi"|"screen"|"printwindow", ephemeral?: boolean, region?: string }', desc: '高频前台循环推荐 { mode: "fast_screen", ephemeral: true }（1–5ms）；后台窗口推荐 { mode: "wgc", ephemeral: true }。WGC 失败会报错。source_frame.reused 表示重复帧，必须核对 session 和 seq' },
     ],
-    returns: 'Promise<{ results, capture_ms, total_ms, width, height, roi_width, roi_height }>',
+    returns: 'Promise<{ results, capture_ms, total_ms, width, height, roi_width, roi_height, requested_backend?, effective_backend?, fallback_reason?, hdr_to_sdr?, source_frame?: null | { session, seq, timestamp_ms, age_ms, reused, cold_start } }>',
     example: 'const { results, capture_ms } = await meo.scan([\n  { id: "bar", kind: "bar_fill", region: "800,1010,320,14", color: "#ffffff", tolerance: 45 },\n  { id: "ring", kind: "radial_fill", cx: 1665, cy: 1007, rInner: 30, rOuter: 38, hMin: 185, hMax: 230, sMin: 35, vMin: 55 },\n  { id: "targets", kind: "hsv_blobs", region: "260,120,1400,620", hMin: 345, hMax: 15, sMin: 55, vMin: 55, minArea: 120, minAspect: 2.2 },\n  { id: "spike", kind: "flash_spike", slot: "alert", region: "360,180,1200,660", hMin: 32, hMax: 58, sMin: 35, vMin: 78 },\n], { mode: "fast_screen", ephemeral: true });',
     tags: ['scan', '批量检测', '单帧', '实时', 'bar_fill', 'radial_fill', 'hsv_blobs', 'flash_spike'],
   },
@@ -1495,7 +1512,7 @@ const SDK_CATALOG = [
     name: 'meo.rt.createController',
     category: 'realtime_control',
     signature: 'const ctrl = meo.rt.createController({ hz, captureMode, sensors, signals, fusions, probes, gcdMs, rules: [{ id, when, steps, verifyEffect, verifyAfterMs, verifyWindowMs, verifyMode, maxVerifyStaleMs, onReceipt }], plan, onTick, stopWhen, hud, maxTicks, maxDurationSec }); const stats = await ctrl.run(initialContext);',
-    summary: '通用实时可打断抢占式动作调度器与优先级策略引擎：单帧高速多维感知 + 信号防抖 + 异步低频探针 + 非阻塞动作序列步进 + 高优规则毫秒级抢占并自动释放全部键鼠 + 实时性能与战术 HUD 遥测。支持逐次动作回执与可暂停恢复的条件排轴，等待确认时轨道可复用。',
+    summary: '通用实时可打断抢占式动作调度器与优先级策略引擎：单帧高速多维感知 + 信号防抖 + 异步低频探针 + 非阻塞动作序列步进 + 高优规则毫秒级抢占并自动释放全部键鼠 + 实时性能与战术 HUD 遥测。支持逐次动作回执与可暂停恢复的条件排轴，等待确认时轨道可复用。回调通过 state.captureSource 可核对 WGC 帧身份。含视觉传感器时，重复帧不推进视觉防抖、动作判定与效果回执，定时释放继续运行。',
     params: [
       { name: 'hz', type: 'number', desc: '目标控制频率（默认 30，支持 1~120Hz）' },
       { name: 'captureMode', type: '"fast_screen" | "dxgi" | "wgc" | "wgc_hdr" | "screencast" | "screen" | "auto"', desc: '默认 "fast_screen"（优先原生 DXGI 零阻塞抓帧，自动回退 Pinned DIBSection）；"wgc" 支持被遮挡窗口原生高帧率捕获；"screencast" 适用于 CDP 网页高频流' },
@@ -1722,7 +1739,7 @@ const stats = await ctrl.run();`,
     name: 'meo.rt.runSentinelGroup',
     category: 'realtime_control',
     signature: 'const stats = await meo.rt.runSentinelGroup({ name?, hz?, captureMode?, region?, humanYieldMs?, maxDurationSec?, maxTicks?, triggers, onStart?, onTick?, onStateChange? })',
-    summary: '常驻哨兵并行触发器组：单帧共享采帧总线（Frame Hub）供多个低耦合触发器并发只读观测，按 priority 仲裁唯一输入租约（高优安全抢占并自动释放冲突键鼠），内置人工输入让权守卫与独立运行期热开关。',
+    summary: '常驻哨兵并行触发器组：单帧共享采帧总线（Frame Hub）供多个低耦合触发器并发只读观测，按 priority 仲裁唯一输入租约（高优安全抢占并自动释放冲突键鼠），内置人工输入让权守卫与独立运行期热开关。回调可查看 frame.scanSource 与 frame.captureSource。重复 WGC 帧不会累加视觉触发器的 sustainHits，会话变化时重新计数。',
     params: [
       { name: 'config.hz', type: 'number', desc: '采帧巡检频率（默认 10，范围 0.5~60Hz）' },
       { name: 'config.captureMode', type: '"fast_screen" | "wgc" | "wgc_hdr" | "screencast" | "auto"', desc: '抓帧通道（默认 "fast_screen"；窗口可能被遮挡时可选 "wgc"）' },
@@ -1908,6 +1925,32 @@ function suggestSdkSymbol(propName, subPropName = '') {
 // ── 7 Production Generic Starter Recipes (Blueprint & MeoScript) ──
 const FLOW_RECIPES = [
   {
+    id: 'adb_bound_scan', mode: 'script', category: '通用脚本',
+    title: 'Android 指定用户与屏幕只读检测',
+    summary: '核对来源、单帧检测多条规则、读取分段计时，结束时清理设备会话。',
+    tags: ['ADB', '设备', '多屏', 'Android', 'server', '同帧'],
+    when_to_use: '先用 probe_adb_target 核对串号、包名和用户号，按真实画面修改检测规则。',
+    template: {
+      name: '设备同帧检查', mode: 'script', kind: 'sub', supports_child_session: false,
+      target: { window_title: '', reference_width: 1280, reference_height: 720 },
+      settings: { execution_mode: 'local', input_mode: 'background_msg' },
+      params: [
+        { key: 'serial', type: 'text', label: '设备串号', default: '' },
+        { key: 'packageName', type: 'text', label: '应用包名', default: '' },
+        { key: 'userId', type: 'number', label: '用户编号', default: -1 },
+      ],
+      script: [
+        'if (meo.dryRun) return { dryRun: true };',
+        'const d = meo.device.createBackend("adb", { serial: meo.param.serial, userId: meo.param.userId, packageName: meo.param.packageName, transport: "server" });',
+        'try {',
+        '  const frame = await d.scan([{ id: "light", kind: "pixels", points: "10,10,#ffffff,12" }, { id: "dark", kind: "color_ratio", region: "0,0,16,16", color: "#101010", tolerance: 20 }]);',
+        '  meo.log(JSON.stringify({ timing: frame.timing, transport: frame.effective_backend, display: frame.source.displayId }));',
+        '  return frame.results;',
+        '} finally { await d.release(); }',
+      ].join('\n'),
+    },
+  },
+  {
     id: 'state_machine_loop',
     title: '多态页面状态机（标准日常巡检）',
     mode: 'blueprint',
@@ -1990,13 +2033,62 @@ const FLOW_RECIPES = [
     },
   },
   {
+    id: 'background_click_once',
+    title: '后台点击一次并核实目标状态',
+    mode: 'script',
+    category: '通用脚本',
+    tags: ['后台', '投递回执', '效果验证', 'activate', 'background_msg', 'PostMessage'],
+    summary: '确认起始特征后只投递一次，检查宿主前台窗口和光标的前后采样，再用连续新帧核对目标特征。结果不明时停止。',
+    when_to_use: '本机窗口已通过后台画面校准，需要分开验证消息和业务响应。填写完整窗口名、坐标和两组经正反例检验的互斥像素点，格式如 x,y,#RRGGBB,容差，多点以分号分隔。先选可撤销操作。两种激活方式应在独立、已还原的试验中比较。',
+    template: {
+      name: '后台点击单次验收',
+      kind: 'sub', mode: 'script', supports_child_session: false,
+      target: { window_title: '=param.window_title', reference_width: 1920, reference_height: 1080 },
+      settings: { execution_mode: 'local', input_mode: 'background_msg', capture_mode: 'background' },
+      options: [{ key: 'activate', label: '发送模拟激活消息', type: 'boolean', default: false }],
+      params: [
+        { key: 'window_title', label: '完整窗口标题', type: 'string', default: '' },
+        { key: 'x', label: '参考 X', type: 'number', default: -1 },
+        { key: 'y', label: '参考 Y', type: 'number', default: -1 },
+        { key: 'before', label: '起始状态像素点', type: 'string', default: '' },
+        { key: 'after', label: '预期状态像素点', type: 'string', default: '' },
+      ],
+      script: `const p = meo.param;
+if (meo.isChildSession || !p.window_title.trim() || !p.before || !p.after ||
+    !(p.x >= 0 && p.x < 1920 && p.y >= 0 && p.y < 1080)) throw new Error("请配置本机窗口、坐标和两组状态特征");
+meo.setInputMode("background_msg");
+const win = await meo.findWindow({ title: p.window_title, exact_title: true });
+if (!win?.hwnd) throw new Error("未找到目标窗口");
+const sample = async () => (await meo.scan([
+  { id: "from", kind: "pixels", points: p.before },
+  { id: "to", kind: "pixels", points: p.after }
+], { mode: "background", ephemeral: true })).results;
+const before = await sample();
+if (!before.from.matched || before.to.matched) throw new Error("起始状态不明确，已取消点击");
+const receipt = await meo.click(p.x, p.y, { mode: "background_msg", activate: meo.opt.activate, jitterPx: 0 });
+meo.log(receipt);
+if (receipt.posted !== true || receipt.rootHwnd !== win.hwnd ||
+    receipt.foregroundChanged !== false || receipt.cursorChanged !== false) {
+  throw new Error("投递或桌面状态待核实，请检查现场，勿补点");
+}
+let hits = 0;
+for (let i = 0; i < 20; i++) {
+  await meo.sleep(0.1);
+  const state = await sample();
+  hits = state.to.matched && !state.from.matched ? hits + 1 : 0;
+  if (hits >= 2) { meo.log("目标状态已连续两帧命中"); return; }
+}
+throw new Error("目标状态尚未确认，请检查现场，勿补点");`,
+    },
+  },
+  {
     id: 'verified_click_retry',
     title: '闭环点击与验证重试（防吞点击）',
     mode: 'blueprint',
     category: '通用蓝图',
     tags: ['闭环', 'click_until', '防吞点击', '蓝图'],
     summary: '使用 input.click_until 替代裸 click + 固定延时，自动重试直到画面区域出现预期变化。',
-    when_to_use: '云游戏延迟高、界面切换动画耗时不稳定、偶发点击无效的场景。',
+    when_to_use: '仅用于可安全重复的操作。不可重复的点击请参阅 background_click_once。',
     template: {
       name: '示例：闭环点击重试',
       description: '点击按钮并自动验证目标文字出现，避免盲等与吞点击',

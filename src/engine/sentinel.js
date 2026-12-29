@@ -22,6 +22,8 @@
  */
 
 const { isStopError, sdkSleep } = require('./primitives');
+const { captureSource, sameCaptureSource, nextObservation, needsPixels } = require('./capture-source');
+const { CAPTURE_MODES } = require('../shared/scan-contract');
 
 const ALLOWED_CONFIG_KEYS = new Set([
   'name', 'hz', 'captureMode', 'ephemeral', 'region',
@@ -126,13 +128,15 @@ function validateConfig(raw) {
     };
   });
 
+  const captureMode = String(raw.captureMode || 'fast_screen').trim().toLowerCase();
+  if (!CAPTURE_MODES.includes(captureMode)) throw new Error('未知 captureMode ' + captureMode);
   // Sort evaluation order by priority descending so highest priority wins ties deterministically
   triggers.sort((a, b) => b.priority - a.priority);
 
   return {
     name: String(raw.name || 'sentinel_group'),
     hz,
-    captureMode: String(raw.captureMode || 'fast_screen'),
+    captureMode,
     ephemeral: raw.ephemeral !== false,
     region: String(raw.region || ''),
     maxDurationSec,
@@ -469,7 +473,7 @@ async function runSentinelGroup(sdk, rawConfig = {}, hooks = {}) {
       }
 
       // 2) Single shared perception pass (1 scan and/or 1 capture shared by all due triggers)
-      let sharedScan = {};
+      let sharedScan = {}, scanSource = {};
       let sharedCapture = null;
       if (batchedChecks.length > 0 && typeof sdk?.scan === 'function') {
         const scanOut = await sdk.scan(batchedChecks, {
@@ -478,6 +482,7 @@ async function runSentinelGroup(sdk, rawConfig = {}, hooks = {}) {
           ...(cfg.region ? { region: cfg.region } : {}),
         });
         sharedScan = scanOut?.results || {};
+        scanSource = captureSource(scanOut);
       }
       if (needsCapture && typeof sdk?.capture === 'function') {
         sharedCapture = await sdk.capture(true);
@@ -502,6 +507,8 @@ async function runSentinelGroup(sdk, rawConfig = {}, hooks = {}) {
         width: sharedCapture?.width || 0,
         height: sharedCapture?.height || 0,
         sharedScan,
+        scanSource,
+        captureSource: captureSource(sharedCapture),
         humanIdleMs,
         activeLeaseOwner: activeLease ? activeLease.trigger.id : null,
         memo,
@@ -517,6 +524,13 @@ async function runSentinelGroup(sdk, rawConfig = {}, hooks = {}) {
         if (fatalError || stopRequested) break;
         const st = stateById.get(t.id);
         st.lastCheckedAt = tickStart;
+        const usesPixels = t.sensors.some(needsPixels);
+        const sample = usesPixels ? scanSource : t.needsCapture ? baseFrame.captureSource : null;
+        if (sample) {
+          if (st.sample && !sameCaptureSource(st.sample, sample)) st.streak = 0;
+          if (sample.source_frame?.reused || (st.sample && sameCaptureSource(st.sample, sample) && !nextObservation(st.sample, sample))) continue;
+          st.sample = sample;
+        }
 
         const ownScan = {};
         for (const sensor of t.sensors) {

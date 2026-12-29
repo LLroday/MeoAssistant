@@ -55,7 +55,7 @@ internal static partial class Program
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int DelWgcCreateFreeThreaded(IntPtr self, IntPtr device, int pixelFormat, int numberOfBuffers, WgcSizeInt32 size, out IntPtr framePool);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int DelWgcPoolRecreate(IntPtr self, IntPtr device, int pixelFormat, int numberOfBuffers, WgcSizeInt32 size);
+    private delegate int DelWgcFrameGetSystemRelativeTime(IntPtr self, out long ticks);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int DelWgcTryGetNextFrame(IntPtr self, out IntPtr frame);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -86,6 +86,11 @@ internal static partial class Program
     private static int _wgcSurfaceW = 0;
     private static int _wgcSurfaceH = 0;
     private static bool _wgcHasFrame = false;
+    private static bool _wgcSoftware = false;
+    private static uint _wgcPid, _wgcThread;
+    private static int _wgcClientW, _wgcClientH, _wgcWindowW, _wgcWindowH;
+    private static string _wgcSessionKey;
+    private static long _wgcSeq, _wgcTime;
     private static byte[] _wgcReuseBuf = null;
     private static string _wgcLastError = "";
 
@@ -115,6 +120,8 @@ internal static partial class Program
         _wgcHwnd = IntPtr.Zero;
         _wgcSurfaceW = 0;
         _wgcSurfaceH = 0;
+        _wgcSessionKey = null;
+        _wgcSeq = _wgcTime = 0;
         _wgcHasFrame = false;
     }
 
@@ -124,6 +131,7 @@ internal static partial class Program
         SafeCloseAndRelease(ref _wgcWinrtDevice);
         SafeComRelease(ref _wgcD3dContext);
         SafeComRelease(ref _wgcD3dDevice);
+        _wgcSoftware = false;
     }
 
     private static bool ReleaseIdleWgc()
@@ -178,6 +186,9 @@ internal static partial class Program
             {
                 // Fallback to WARP software rasterizer on headless/VM Windows machines without hardware GPU
                 const int D3D_DRIVER_TYPE_WARP = 5;
+                SafeComRelease(ref _wgcD3dContext);
+                SafeComRelease(ref _wgcD3dDevice);
+                _wgcSoftware = true;
                 hr = D3D11CreateDevice(
                     IntPtr.Zero, D3D_DRIVER_TYPE_WARP, IntPtr.Zero, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                     IntPtr.Zero, 0, D3D11_SDK_VERSION,
@@ -220,13 +231,22 @@ internal static partial class Program
 
     private static bool EnsureWgcSessionLocked(IntPtr hwnd)
     {
-        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || IsIconic(hwnd))
+        uint pid;
+        uint thread = GetWindowPid(hwnd, out pid);
+        RECT client, window;
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || IsIconic(hwnd) || thread == 0 || pid == 0 ||
+            !GetClientRect(hwnd, out client) || !GetWindowRect(hwnd, out window) ||
+            client.Right <= client.Left || client.Bottom <= client.Top)
         {
+            DisposeWgcSessionLocked();
             _wgcLastError = "目标窗口无效或已最小化";
             return false;
         }
         if (!EnsureWgcDeviceLocked()) return false;
-        if (_wgcHwnd == hwnd && _wgcSession != IntPtr.Zero && _wgcFramePool != IntPtr.Zero)
+        if (_wgcHwnd == hwnd && _wgcPid == pid && _wgcThread == thread &&
+            _wgcClientW == client.Right - client.Left && _wgcClientH == client.Bottom - client.Top &&
+            _wgcWindowW == window.Right - window.Left && _wgcWindowH == window.Bottom - window.Top &&
+            _wgcSession != IntPtr.Zero && _wgcFramePool != IntPtr.Zero)
             return true;
 
         DisposeWgcSessionLocked();
@@ -312,6 +332,13 @@ internal static partial class Program
             }
 
             _wgcHwnd = hwnd;
+            _wgcPid = pid;
+            _wgcThread = thread;
+            _wgcClientW = client.Right - client.Left;
+            _wgcClientH = client.Bottom - client.Top;
+            _wgcWindowW = window.Right - window.Left;
+            _wgcWindowH = window.Bottom - window.Top;
+            _wgcSessionKey = Guid.NewGuid().ToString("N");
             _wgcSurfaceW = size.Width;
             _wgcSurfaceH = size.Height;
             _wgcHasFrame = false;
@@ -331,28 +358,62 @@ internal static partial class Program
         }
     }
 
-    private static bool PumpWgcFrameLocked()
+    private static bool WgcFailure(string why)
+    {
+        _wgcLastError = why;
+        return false;
+    }
+
+    private static bool WgcFrameExpired(long ticks)
+    {
+        return System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency - ticks / 10000.0 > 1000;
+    }
+
+    private static bool PumpWgcFrameLocked(out bool expired)
     {
         IntPtr latestFrame = IntPtr.Zero;
-        // Wait briefly only on the first frame after creating a session, then non-blocking drain to newest
-        int maxWaitAttempts = _wgcHasFrame ? 1 : 25;
+        long captureTicks = 0;
+        // Normal warm polls remain non-blocking. After a pause the pool may be packed
+        // with old frames. Close them before waiting (max 12 x 8 ms) to unblock delivery.
+        expired = _wgcHasFrame && WgcFrameExpired(_wgcTime);
+        int maxWaitAttempts = !_wgcHasFrame ? 25 : expired ? 13 : 1;
         for (int attempt = 0; attempt < maxWaitAttempts; attempt++)
         {
             for (int drain = 0; drain < 4; drain++)
             {
                 IntPtr next = IntPtr.Zero;
                 int hr = ComMethod<DelWgcTryGetNextFrame>(_wgcFramePool, 7)(_wgcFramePool, out next);
-                if (hr < 0 || next == IntPtr.Zero) break;
+                if (hr < 0)
+                {
+                    SafeCloseAndRelease(ref next);
+                    SafeCloseAndRelease(ref latestFrame);
+                    return WgcFailure("WGC frame pool 0x" + hr.ToString("X8"));
+                }
+                if (next == IntPtr.Zero) break;
                 SafeCloseAndRelease(ref latestFrame);
                 latestFrame = next;
             }
-            if (latestFrame != IntPtr.Zero) break;
-            if (!_wgcHasFrame) Thread.Sleep(8);
+            if (latestFrame != IntPtr.Zero)
+            {
+                int clockHr = ComMethod<DelWgcFrameGetSystemRelativeTime>(latestFrame, 7)(latestFrame, out captureTicks);
+                if (clockHr < 0 || captureTicks <= 0 || captureTicks < _wgcTime)
+                {
+                    SafeCloseAndRelease(ref latestFrame);
+                    expired = false;
+                    return WgcFailure("WGC 源帧时钟无效");
+                }
+                expired = WgcFrameExpired(captureTicks);
+                if (!expired) break;
+                SafeCloseAndRelease(ref latestFrame);
+            }
+            if (attempt + 1 < maxWaitAttempts) Thread.Sleep(8);
         }
 
         if (latestFrame == IntPtr.Zero)
         {
-            return _wgcHasFrame && _wgcStaging != IntPtr.Zero;
+            if (expired) return WgcFailure("WGC 源帧已过期");
+            if (!_wgcHasFrame || _wgcStaging == IntPtr.Zero) return WgcFailure("WGC 未收到第一帧");
+            return true;
         }
 
         IntPtr surface = IntPtr.Zero;
@@ -361,31 +422,29 @@ internal static partial class Program
         try
         {
             WgcSizeInt32 contentSize;
-            ComMethod<DelWgcFrameGetContentSize>(latestFrame, 8)(latestFrame, out contentSize);
-            if (contentSize.Width > 0 && contentSize.Height > 0
-                && (contentSize.Width != _wgcSurfaceW || contentSize.Height != _wgcSurfaceH))
-            {
-                ComMethod<DelWgcPoolRecreate>(_wgcFramePool, 6)(
-                    _wgcFramePool, _wgcWinrtDevice, WGC_PIXEL_FORMAT_B8G8R8A8_UNORM, 2, contentSize);
-                _wgcSurfaceW = contentSize.Width;
-                _wgcSurfaceH = contentSize.Height;
-            }
+            int hr = ComMethod<DelWgcFrameGetContentSize>(latestFrame, 8)(latestFrame, out contentSize);
+            if (hr < 0 || contentSize.Width != _wgcSurfaceW || contentSize.Height != _wgcSurfaceH)
+                return WgcFailure("WGC 内容尺寸变化，必须重建会话");
+            if (_wgcHasFrame && captureTicks == _wgcTime) return true;
 
-            int hr = ComMethod<DelWgcFrameGetSurface>(latestFrame, 6)(latestFrame, out surface);
-            if (hr < 0 || surface == IntPtr.Zero) return _wgcHasFrame && _wgcStaging != IntPtr.Zero;
+            hr = ComMethod<DelWgcFrameGetSurface>(latestFrame, 6)(latestFrame, out surface);
+            if (hr < 0 || surface == IntPtr.Zero) return WgcFailure("WGC 图面不可用");
 
             Guid iidAccess = IID_IDirect3DDxgiInterfaceAccess;
             hr = ComMethod<DelQueryInterface>(surface, 0)(surface, ref iidAccess, out access);
-            if (hr < 0 || access == IntPtr.Zero) return _wgcHasFrame && _wgcStaging != IntPtr.Zero;
+            if (hr < 0 || access == IntPtr.Zero) return WgcFailure("WGC DXGI 接口不可用");
 
             Guid iidTex = IID_ID3D11Texture2D;
             hr = ComMethod<DelWgcGetInterface>(access, 3)(access, ref iidTex, out tex);
-            if (hr < 0 || tex == IntPtr.Zero) return _wgcHasFrame && _wgcStaging != IntPtr.Zero;
+            if (hr < 0 || tex == IntPtr.Zero) return WgcFailure("WGC 纹理不可用");
 
             D3D11_TEXTURE2D_DESC desc;
             ComMethod<DelTexGetDesc>(tex, 10)(tex, out desc);
 
-            if (_wgcStaging == IntPtr.Zero || _wgcSurfaceW != (int)desc.Width || _wgcSurfaceH != (int)desc.Height)
+            if (_wgcSurfaceW != (int)desc.Width || _wgcSurfaceH != (int)desc.Height ||
+                (long)_wgcSurfaceW * _wgcSurfaceH * 4 > MaxCaptureBudgetBytes)
+                return WgcFailure("WGC 纹理尺寸变化或超出预算");
+            if (_wgcStaging == IntPtr.Zero)
             {
                 SafeComRelease(ref _wgcStaging);
                 var stDesc = new D3D11_TEXTURE2D_DESC
@@ -403,12 +462,14 @@ internal static partial class Program
                     MiscFlags = 0,
                 };
                 hr = ComMethod<DelCreateTexture2D>(_wgcD3dDevice, 5)(_wgcD3dDevice, ref stDesc, IntPtr.Zero, out _wgcStaging);
-                if (hr < 0 || _wgcStaging == IntPtr.Zero) return false;
+                if (hr < 0 || _wgcStaging == IntPtr.Zero) return WgcFailure("WGC 暂存纹理不可用");
                 _wgcSurfaceW = (int)desc.Width;
                 _wgcSurfaceH = (int)desc.Height;
             }
 
             ComMethod<DelCtxCopyResource>(_wgcD3dContext, 47)(_wgcD3dContext, _wgcStaging, tex);
+            _wgcTime = captureTicks;
+            _wgcSeq++;
             _wgcHasFrame = true;
             return true;
         }
@@ -440,13 +501,42 @@ internal static partial class Program
         ch = Math.Max(1, Math.Min(rawH, texH - oy));
     }
 
-    private static ImageData CaptureWgcRegionData(IntPtr hwnd, int clientX, int clientY, int w, int h, bool copyToNewBuffer, bool clientOnly = true)
+    private static ImageData CaptureWgcRegionData(IntPtr hwnd, int clientX, int clientY, int w, int h, CaptureSource source, bool clientOnly = true)
     {
         if (hwnd == IntPtr.Zero || w <= 0 || h <= 0) return null;
         lock (WgcLock)
         {
             if (!EnsureWgcSessionLocked(hwnd)) return null;
-            if (!PumpWgcFrameLocked() || _wgcStaging == IntPtr.Zero) return null;
+            long previous = _wgcSeq;
+            bool expired;
+            if (!PumpWgcFrameLocked(out expired) || _wgcStaging == IntPtr.Zero)
+            {
+                uint originalPid = _wgcPid, originalThread = _wgcThread;
+                DisposeWgcSessionLocked();
+                if (!expired) return null;
+                // A static or stalled pool may never submit again. Rebuild once only.
+                previous = 0;
+                if (!EnsureWgcSessionLocked(hwnd) || originalPid != _wgcPid || originalThread != _wgcThread ||
+                    !PumpWgcFrameLocked(out expired) || _wgcStaging == IntPtr.Zero)
+                {
+                    DisposeWgcSessionLocked();
+                    throw new Exception("WGC 源帧已过期，重建会话后仍无有效新帧：" + _wgcLastError);
+                }
+            }
+            uint pid;
+            RECT client;
+            if (IsIconic(hwnd) || GetWindowPid(hwnd, out pid) != _wgcThread || pid != _wgcPid ||
+                !GetClientRect(hwnd, out client) || _wgcClientW != client.Right - client.Left || _wgcClientH != client.Bottom - client.Top)
+            {
+                DisposeWgcSessionLocked();
+                throw new Exception("WGC 采集中目标发生变化");
+            }
+            // A closed or stalled pool must never lend a retained texture to new actions indefinitely.
+            if (WgcFrameExpired(_wgcTime))
+            {
+                DisposeWgcSessionLocked();
+                throw new Exception("WGC 源帧已过期，已丢弃会话");
+            }
 
             int baseX = 0, baseY = 0, boundW = _wgcSurfaceW, boundH = _wgcSurfaceH;
             if (clientOnly)
@@ -458,25 +548,39 @@ internal static partial class Program
             int sy = Math.Max(0, baseY + clientY);
             int copyW = Math.Min(w, _wgcSurfaceW - sx);
             int copyH = Math.Min(h, _wgcSurfaceH - sy);
-            if (copyW <= 0 || copyH <= 0) return null;
+            if (copyW <= 0 || copyH <= 0 || (clientOnly && (copyW != w || copyH != h)))
+            {
+                DisposeWgcSessionLocked();
+                throw new Exception("WGC 客户区与纹理不匹配");
+            }
 
             D3D11_MAPPED_SUBRESOURCE mapped;
             int mhr = ComMethod<DelCtxMap>(_wgcD3dContext, 14)(_wgcD3dContext, _wgcStaging, 0, D3D11_MAP_READ, 0, out mapped);
-            if (mhr < 0 || mapped.pData == IntPtr.Zero) return null;
+            if (mhr < 0 || mapped.pData == IntPtr.Zero)
+            {
+                _wgcLastError = "WGC 映射纹理失败";
+                DisposeWgcSessionLocked();
+                return null;
+            }
             try
             {
-                int byteCount = copyW * copyH * 4;
-                byte[] dst;
-                if (copyToNewBuffer)
-                {
-                    dst = new byte[byteCount];
-                }
-                else
-                {
-                    if (_wgcReuseBuf == null || _wgcReuseBuf.Length < byteCount)
-                        _wgcReuseBuf = new byte[byteCount];
-                    dst = _wgcReuseBuf;
-                }
+                // Test the entire client, never a single dark ROI. No full managed readback for this check.
+                long start = mapped.pData.ToInt64() + (long)baseY * mapped.RowPitch + (long)baseX * 4;
+                if (IsBlankBgra(start, (int)mapped.RowPitch, boundW, boundH))
+                    throw new Exception("WGC 检测到黑帧，未采纳当前画面");
+                source.Effective = "wgc";
+                if (_wgcSoftware) source.Reason = "WGC 硬件初始化失败，使用 WARP 软件设备";
+                source.Session = _wgcSessionKey;
+                source.Seq = _wgcSeq;
+                source.RelativeTime = _wgcTime;
+                source.Cold = previous == 0;
+                source.Reused = previous == _wgcSeq;
+
+                // Only the synchronous scan/bitmap path borrows this scratch area.
+                int byteCount = checked(copyW * copyH * 4);
+                if (_wgcReuseBuf == null || _wgcReuseBuf.Length < byteCount)
+                    _wgcReuseBuf = new byte[byteCount];
+                byte[] dst = _wgcReuseBuf;
                 int rowBytes = copyW * 4;
                 long srcBase = mapped.pData.ToInt64() + (long)sy * mapped.RowPitch + (long)sx * 4L;
                 for (int y = 0; y < copyH; y++)
@@ -492,15 +596,20 @@ internal static partial class Program
         }
     }
 
-    private static Bitmap CaptureWgcBitmap(IntPtr hwnd, bool clientOnly)
+    private static Bitmap CaptureWgcBitmap(IntPtr hwnd, bool clientOnly, CaptureSource source)
     {
         var info = WindowInfoOf(hwnd);
         if (info == null) return null;
         int w = Convert.ToInt32(clientOnly ? info["client_width"] : info["width"]);
         int h = Convert.ToInt32(clientOnly ? info["client_height"] : info["height"]);
         if (w <= 0 || h <= 0) return null;
-        var data = CaptureWgcRegionData(hwnd, 0, 0, w, h, false, clientOnly);
+        var data = CaptureWgcRegionData(hwnd, 0, 0, w, h, source, clientOnly);
         if (data == null || data.W <= 0 || data.H <= 0) return null;
+        return WgcBitmapFromScratch(data);
+    }
+
+    private static Bitmap WgcBitmapFromScratch(ImageData data)
+    {
         var bmp = new Bitmap(data.W, data.H, PixelFormat.Format32bppArgb);
         var bd = bmp.LockBits(new Rectangle(0, 0, data.W, data.H), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
         try

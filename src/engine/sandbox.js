@@ -1,6 +1,7 @@
 'use strict';
 
 const { validateUserCode } = require('../shared/script-syntax');
+const { resolveClickRoute } = require('../shared/input-contract');
 // A script runs in a disposable worker. Leave optional engines unloaded until
 // their first call. Keep constructors and native classes as direct imports.
 function lazyFunctions(load) {
@@ -341,6 +342,8 @@ function createMeoSdk(ctx, nodeId = null) {
       await guard();
       const t0 = Date.now();
       const o = (opts && typeof opts === 'object') ? opts : {};
+      const route = resolveClickRoute(o);
+      if (route.error) throw new NodeError('meo.click ' + route.error);
       if (ctx.dryRun) {
         recordMetric('input', t0);
         return { ok: true, dryRun: true };
@@ -350,7 +353,8 @@ function createMeoSdk(ctx, nodeId = null) {
         button: text(o.button, 'left'),
         double: Boolean(o.double),
         hold: o.hold !== undefined ? num(o.hold, 0.03) : (isFast ? 0.015 : 0.03),
-        mode: text(o.mode, 'inherit'),
+        mode: route.mode,
+        activate: o.activate,
         jitterPx: o.jitterPx !== undefined ? num(o.jitterPx, -1) : -1,
         occlusionPolicy: text(o.occlusionPolicy, ''),
         restoreBackground: Boolean(o.restoreBackground),
@@ -2250,16 +2254,29 @@ function createMeoSdk(ctx, nodeId = null) {
       return ctx.host.clearOverlay();
     },
   };
+  let deviceKey = 0;
+  let localDevices;
   sdk.device = {
-    createBackend: (kind, opts = {}) => {
+    createBackend: (kind = 'auto', opts = {}) => {
       ctx.checkStop?.();
       if (ctx.dryRun) throw new NodeError('干跑与只读沙盒禁止直接创建设备后端');
-      return createDeviceBackend(kind, opts);
+      if (typeof kind !== 'string') throw new NodeError('设备后端名称需要字符串');
+      if (kind.trim().toLowerCase() === 'adb') {
+        if (ctx.isChildSession) throw new NodeError('直连设备仅支持本机实跑');
+        const { createDeviceScope, deviceHandle } = require('./device-session');
+        if (!ctx.deviceRequest && !localDevices) {
+          localDevices = createDeviceScope(ctx, ctx.runtime?.stopController?.signal);
+          ctx.runtime?.registerRunEndHook?.('devices:' + require('node:crypto').randomUUID(), () => localDevices.close(), '设备清理');
+        }
+        return deviceHandle(ctx.deviceRequest || localDevices.request, ++deviceKey, opts);
+      }
+      return createDeviceBackend(kind, opts, ctx.host);
     },
     probeBackends: async (opts = {}) => {
       await guard();
       if (ctx.dryRun) throw new NodeError('干跑与只读沙盒禁止探测外部设备');
-      return probeAvailableBackends(opts);
+      if (ctx.isChildSession) throw new NodeError('设备探测仅支持本机实跑');
+      return ctx.deviceProbe ? ctx.deviceProbe(opts) : probeAvailableBackends(opts, ctx.runtime?.stopController?.signal);
     },
   };
   sdk.window = {

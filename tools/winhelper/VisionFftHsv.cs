@@ -1328,12 +1328,15 @@ internal static partial class Program
         int ox = 0, oy = 0;
         int fullW = 0, fullH = 0;
         ImageData data;
+        CaptureSource source;
+        bool keepWgc = false;
         object rawChecks = null;
         if (p != null) p.TryGetValue("checks", out rawChecks);
 
         if (captureId > 0)
         {
             data = GetCaptureBgra(captureId);
+            source = CaptureSource.ForStoredCapture(captureId);
             fullW = data.W;
             fullH = data.H;
         }
@@ -1343,6 +1346,7 @@ internal static partial class Program
             if (hwnd == IntPtr.Zero) throw new Exception("缺少 captureId 或 hwnd");
             string mode = GetString(p, "mode").Trim().ToLowerInvariant();
             if (mode.Length == 0) mode = "auto";
+            source = new CaptureSource(mode);
             var capSw = Stopwatch.StartNew();
 
             bool hasOuterRegion = p.ContainsKey("region") && p["region"] != null && Convert.ToString(p["region"]).Trim().Length > 0;
@@ -1369,23 +1373,21 @@ internal static partial class Program
                     ox = capRect.X;
                     oy = capRect.Y;
                 }
-                data = CaptureWgcRegionData(hwnd, capRect.X, capRect.Y, capRect.Width, capRect.Height, !ephemeral, true);
+                data = CaptureWgcRegionData(hwnd, capRect.X, capRect.Y, capRect.Width, capRect.Height, source);
                 if (data == null) throw new Exception("WGC 窗口区域捕获失败: " + _wgcLastError);
-                if (!ephemeral)
+                source.HdrToSdr = mode == "wgc_hdr";
+                if (source.HdrToSdr)
                 {
-                    var bmp = new Bitmap(data.W, data.H, PixelFormat.Format32bppArgb);
-                    var bd = bmp.LockBits(new Rectangle(0, 0, data.W, data.H), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
-                    try
+                    byte[] lut = BuildHdrToSdrLut(GetDouble(p, "hdrExposure", 0.55));
+                    int used = data.W * data.H * 4;
+                    for (int k = 0; k < used; k += 4)
                     {
-                        int rowBytes = data.W * 4;
-                        long dstBase = bd.Scan0.ToInt64();
-                        for (int y = 0; y < data.H; y++)
-                            Marshal.Copy(data.Bgra, y * rowBytes, new IntPtr(dstBase + (long)y * bd.Stride), rowBytes);
+                        data.Bgra[k] = lut[data.Bgra[k]];
+                        data.Bgra[k + 1] = lut[data.Bgra[k + 1]];
+                        data.Bgra[k + 2] = lut[data.Bgra[k + 2]];
                     }
-                    finally { bmp.UnlockBits(bd); }
-                    captureId = StoreCapture(bmp);
-                    lock (CaptureLock) { AttachCaptureBgraLocked(captureId, data); }
                 }
+                keepWgc = !ephemeral;
             }
             else if (useFastScreen)
             {
@@ -1408,9 +1410,12 @@ internal static partial class Program
                     ox = capRect.X;
                     oy = capRect.Y;
                 }
+                source.Effective = "dxgi";
                 data = CaptureDxgiRegionData(cx + capRect.X, cy + capRect.Y, capRect.Width, capRect.Height, !ephemeral);
                 if (data == null && !useDxgi)
                 {
+                    source.Effective = "fast_screen";
+                    source.Reason = "DXGI 未取得图像";
                     data = CaptureFastScreenRegionData(cx + capRect.X, cy + capRect.Y, capRect.Width, capRect.Height, !ephemeral);
                 }
                 if (data == null) throw new Exception("极速屏幕区域捕获失败");
@@ -1426,13 +1431,13 @@ internal static partial class Program
                             Marshal.Copy(data.Bgra, y * rowBytes, new IntPtr(dstBase + (long)y * bd.Stride), rowBytes);
                     }
                     finally { bmp.UnlockBits(bd); }
-                    captureId = StoreCapture(bmp);
+                    captureId = StoreCapture(bmp, source);
                     lock (CaptureLock) { AttachCaptureBgraLocked(captureId, data); }
                 }
             }
             else
             {
-                var bmp = CaptureClientBitmap(hwnd, mode);
+                var bmp = CaptureClientBitmap(hwnd, mode, source);
                 if (bmp == null) throw new Exception("截取窗口客户区失败");
                 fullW = bmp.Width;
                 fullH = bmp.Height;
@@ -1458,7 +1463,7 @@ internal static partial class Program
                             bmp.Dispose();
                             bmp = sub;
                         }
-                        captureId = StoreCapture(bmp);
+                        captureId = StoreCapture(bmp, source);
                         bmp = null;
                         data = GetCaptureBgra(captureId);
                     }
@@ -1590,7 +1595,8 @@ internal static partial class Program
                 else if (kind == "roi_diff")
                 {
                     r = RoiDiffData(data, chk, ox, oy, GetString(p, "roiScope"),
-                        GetString(p, "roiTarget") + ":" + scanHwnd.ToInt64() + ":" + GetString(p, "region"));
+                        GetString(p, "roiTarget") + ":" + scanHwnd.ToInt64() + ":" + GetString(p, "region") +
+                        ":" + source.Effective + ":" + source.HdrToSdr + ":" + source.Session, source.Seq);
                 }
                 else if (kind == "cursor_state")
                 {
@@ -1614,8 +1620,10 @@ internal static partial class Program
                 idx++;
             }
         }
+        // The WGC scratch buffer is reused on the next request, never attach it to the capture pool.
+        if (keepWgc) captureId = StoreCapture(WgcBitmapFromScratch(data), source);
         totalSw.Stop();
-        return Ok(
+        return source.Describe(Ok(
             "captureId", captureId,
             "width", fullW > 0 ? fullW : data.W,
             "height", fullH > 0 ? fullH : data.H,
@@ -1624,7 +1632,7 @@ internal static partial class Program
             "capture_ms", captureMs,
             "results", results,
             "total_ms", Math.Round(totalSw.Elapsed.TotalMilliseconds, 2)
-        );
+        ));
     }
 
     private static Dictionary<string, object> Bench(Dictionary<string, object> p)

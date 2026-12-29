@@ -21,6 +21,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, spawnSync, execFile } = require('node:child_process');
 const { runProgramCommand } = require('../engine/program');
+const { captureSource } = require('../engine/capture-source');
 const { windowsPowerShellEnv } = require('../shared/program-environment');
 const winhelper = require('../engine/winhelper');
 
@@ -426,12 +427,14 @@ function createChildSessionAgentServer({
         mode: String(params?.mode || 'auto'),
         region: params?.region || undefined,
         hdrToSdr: Boolean(params?.hdrToSdr),
+        hdrExposure: params?.hdrExposure,
         encode: true,
         format: 'png',
       }, 20000);
       if (res?.captureId) await winhelper.call('release_capture', { captureId: res.captureId }, 3000);
       return {
         ok: true,
+        ...captureSource(res),
         image: res?.png || '',
         width: Number(res?.width || 0),
         height: Number(res?.height || 0),
@@ -448,6 +451,7 @@ function createChildSessionAgentServer({
       if (res?.captureId) await winhelper.call('release_capture', { captureId: res.captureId }, 3000);
       return {
         ok: true,
+        ...captureSource(res),
         image: res?.png || '',
         width: Number(res?.width || 0),
         height: Number(res?.height || 0),
@@ -1619,6 +1623,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
           client_width: Number(imported.width || res.width || 0),
           client_height: Number(imported.height || res.height || 0),
           title: res.title || '',
+          ...captureSource(res),
           backend: 'child_session',
         };
       },
@@ -1631,6 +1636,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
           width: Number(imported.width || res.width || 0),
           height: Number(imported.height || res.height || 0),
           title: res.title || '',
+          ...captureSource(res),
           backend: 'child_session',
         };
       },

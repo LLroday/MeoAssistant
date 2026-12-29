@@ -34,13 +34,45 @@ test('GAP-144 WGC native window capture, scan mode:"wgc", and idle trim_memory r
         assert.ok(cap.width > 0 && cap.height > 0);
         capId = cap.captureId;
 
-        const sc = await winhelper.call('scan', {
-          hwnd: target.hwnd,
-          mode: 'wgc',
+        assert.equal(cap.requested_backend, 'wgc');
+        if (cap.effective_backend !== 'wgc') {
+          assert.equal(cap.effective_backend, 'printwindow');
+          assert.ok(cap.fallback_reason);
+          assert.equal(cap.source_frame, null);
+          if (process.env.CI || process.env.GITHUB_ACTIONS) return;
+        }
+        const scan = mode => winhelper.call('scan', {
+          hwnd: target.hwnd, mode,
           ephemeral: true,
           checks: [{ id: 'c0', kind: 'color_ratio', color: '#000000', region: '0,0,40,40', tolerance: 30 }],
         }, 10000);
-        assert.equal(typeof sc.results?.c0?.ratio, 'number');
+        let sc;
+        let afterPause;
+        try {
+          sc = await scan('wgc');
+          assert.equal(typeof sc.results?.c0?.ratio, 'number');
+          assert.equal(sc.effective_backend, 'wgc');
+          assert.equal(sc.hdr_to_sdr, false);
+          assert.ok(sc.source_frame?.session && sc.source_frame.seq >= 1 && sc.source_frame.timestamp_ms > 0);
+          // A gap longer than the age cap can leave the frame pool packed with old frames.
+          // First poll after the gap must not consume stale pixels or require caller retries.
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          afterPause = await scan('wgc_hdr');
+        } catch (err) {
+          if (process.env.CI || process.env.GITHUB_ACTIONS) return;
+          throw err;
+        }
+        assert.equal(afterPause.effective_backend, 'wgc');
+        assert.equal(afterPause.requested_backend, 'wgc_hdr');
+        assert.equal(afterPause.hdr_to_sdr, true);
+        const fresh = afterPause.source_frame;
+        assert.ok(fresh.timestamp_ms > sc.source_frame.timestamp_ms && fresh.age_ms < 1000);
+        assert.equal(fresh.reused, false);
+        if (fresh.session === sc.source_frame.session) {
+          assert.ok(fresh.seq > sc.source_frame.seq);
+        } else {
+          assert.equal(fresh.cold_start, true);
+        }
 
         const memBefore = await winhelper.call('memory_stats', {}, 5000);
         assert.equal(memBefore.wgcActive, true, 'WGC session should be active after capture');

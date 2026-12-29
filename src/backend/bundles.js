@@ -7,7 +7,7 @@ const { nowIso, newId } = require('../shared/util');
 const { normalizeFlow } = require('../shared/flow');
 const { createUiGraphStore } = require('./ui-graphs');
 const { finalizeBundle } = require('./bundle-privacy');
-const { routePath } = require('../shared/bundle-privacy');
+const { routePath, deviceScriptProblem } = require('../shared/bundle-privacy');
 const { resolveModuleCandidates, dirOfScriptModule } = require('../shared/script-module-contract');
 const { isStopError } = require('../engine/primitives');
 
@@ -55,6 +55,8 @@ function inferFlowMinEngineVersion(flow) {
   }
   const scripts = [];
   const sidecarNodes = new Set();
+  const clickNodes = new Set();
+  const captureSourceNodes = new Set();
   if (typeof flow?.script === 'string' && flow.script) scripts.push(flow.script);
   for (const n of (Array.isArray(flow?.nodes) ? flow.nodes : [])) {
     const v = n?.values || {};
@@ -65,6 +67,13 @@ function inferFlowMinEngineVersion(flow) {
     }
     if (n?.type === 'vision.ui_control') req = maxSemver(req, '1.0.0');
     if (n?.type === 'vision.ui_control_action') req = maxSemver(req, '1.2.0');
+    if (n?.type === 'window.device') req = maxSemver(req, '1.2.1');
+    if ((n?.type === 'vision.screenshot' || n?.type === 'vision.multi_check') && n.id) captureSourceNodes.add(n.id);
+    if (Object.values(v).some(s => typeof s === 'string' && s.startsWith('=') && /\bsource_frame\b/.test(s))) req = maxSemver(req, '1.2.1');
+    if (n?.type === 'input.click') {
+      if (n.id) clickNodes.add(n.id);
+      if (v.activate !== undefined && v.activate !== true) req = maxSemver(req, '1.2.1');
+    }
     if ((n?.type === 'code.script' || n?.type === 'code.expr_node') && typeof v.code === 'string') {
       scripts.push(v.code);
     }
@@ -79,6 +88,9 @@ function inferFlowMinEngineVersion(flow) {
     }
   }
   for (const e of (Array.isArray(flow?.edges) ? flow.edges : [])) {
+    if (e?.sourceHandle === 'source_frame') req = maxSemver(req, '1.2.1');
+    if (e?.sourceHandle === 'capture' && captureSourceNodes.has(e.source)) req = maxSemver(req, '1.2.1');
+    if (e?.sourceHandle === 'receipt' && clickNodes.has(e.source)) req = maxSemver(req, '1.2.1');
     if (e?.sourceHandle === 'url' && sidecarNodes.has(e.source)) req = maxSemver(req, '1.1.0');
     if (e?.sourceHandle === 'consecutiveCount') req = maxSemver(req, '0.2.0');
   }
@@ -87,6 +99,14 @@ function inferFlowMinEngineVersion(flow) {
   }
   const combinedScript = scripts.join('\n');
   if (combinedScript) {
+    if (/\bsource_frame\b/.test(combinedScript) ||
+        (/\bdevice\s*\.\s*(?:createBackend|probeBackends)\s*\(/.test(combinedScript) &&
+        /["'\x60]adb["'\x60]|\b(?:transport|frameSource|adapterId|physicalId|displayId|userId|taskId|packageName)\b/.test(combinedScript))) {
+      req = maxSemver(req, '1.2.1');
+    }
+    if (/\bmeo\s*\.\s*click\s*\(/.test(combinedScript) && /\b(?:activate|posted|foregroundChanged|cursorChanged)\b/.test(combinedScript)) {
+      req = maxSemver(req, '1.2.1');
+    }
     for (const rule of FEATURE_MIN_VERSIONS) {
       if (rule.scriptRe.test(combinedScript)) req = maxSemver(req, rule.version);
     }
@@ -213,10 +233,40 @@ function cleanNotes(text) {
     .replace(/\bhwnd\s*[:=]\s*\d+/gi, '[本机窗口]');
 }
 
-function sanitizeFlowForExport(rawFlow, { stripLocalPaths = true } = {}) {
+function deviceJson(value) {
+  if (typeof value !== 'string') return value;
+  try { return JSON.parse(value); } catch { return null; }
+}
+
+function checkDeviceScript(code) {
+  if (deviceScriptProblem(code)) {
+    throw Object.assign(new Error('设备脚本包含本机绑定或路径，请改为没有默认值的运行参数后分享'), { status: 400 });
+  }
+}
+
+function sanitizeFlowForExport(rawFlow, { stripLocalPaths = true, sanitize = true } = {}) {
   const flow = JSON.parse(JSON.stringify(rawFlow));
   const stripped = [];
   const warnings = [];
+  if (sanitize) {
+    checkDeviceScript(flow.script);
+    for (const n of flow.nodes || []) {
+      const v = n?.values || {};
+      checkDeviceScript(v.code);
+      if (n?.type !== 'window.device' || !v.target) continue;
+      const target = deviceJson(v.target);
+      if (!target || typeof target !== 'object' || Array.isArray(target)) {
+        if (/^=(?:param|opt)\.[a-zA-Z_]\w*$/.test(v.target)) continue;
+        throw Object.assign(new Error('设备目标无法安全净化，请改用运行参数后分享'), { status: 400 });
+      }
+      // An empty serial deliberately requires the recipient to rebind. Do
+      // not substitute another device, or edit the original flow in storage.
+      target.serial = '';
+      for (const key of ['adbPath', 'physicalId', 'taskId', 'displayId']) delete target[key];
+      v.target = typeof v.target === 'string' ? JSON.stringify(target) : target;
+      stripped.push({ scope: 'device_target', key: 'serial', redacted_path: redactPathForReport() });
+    }
+  }
   if (!stripLocalPaths) return { flow, stripped, warnings };
 
   const optDefs = new Map((Array.isArray(flow.options) ? flow.options : []).map((o) => [o?.key, o]));
@@ -487,6 +537,7 @@ function collectFlowReferences(flow, assetNameSet, userDataRelSet = null, allFlo
   const dataFiles = new Set();
   const bundlePatterns = new Set();
   const sidecarIds = new Set();
+  const adapterIds = new Set();
 
   for (const pat of (Array.isArray(flow.bundle_files) ? flow.bundle_files : [])) {
     const clean = normalizeRelDataPath(pat);
@@ -529,6 +580,8 @@ function collectFlowReferences(flow, assetNameSet, userDataRelSet = null, allFlo
     }
     const scRe = /\bsidecar\s*\.\s*(?:ensure|start|stop|status|health|onRunEnd)\s*\(\s*['"]([^'"]+)['"]/g;
     while ((m = scRe.exec(code)) !== null) sidecarIds.add(m[1]);
+    const adapterRe = /\badapterId\b["'\x60]?\s*:\s*["'\x60]([A-Za-z0-9_-][A-Za-z0-9_.-]{0,127})["'\x60]/g;
+    while ((m = adapterRe.exec(code)) !== null) adapterIds.add(m[1]);
     const imgRe = /(?:findImage|registerImage)\s*\(\s*['"]([^'"]+)['"]/g;
     while ((m = imgRe.exec(code)) !== null) {
       if (assetNameSet.has(m[1])) assetNames.add(m[1]);
@@ -590,6 +643,15 @@ function collectFlowReferences(flow, assetNameSet, userDataRelSet = null, allFlo
     if (n.type === 'control.subflow' && v.flowId) subflowIds.add(String(v.flowId));
     if (n.type === 'system.schedule_run' && v.flowId) subflowIds.add(String(v.flowId));
     if (n.type === 'system.sidecar' && v.sidecarId) sidecarIds.add(String(v.sidecarId));
+    if (n.type === 'window.device') {
+      const target = deviceJson(v.target), checks = deviceJson(v.args)?.checks;
+      if (target?.adapterId) adapterIds.add(target.adapterId);
+      for (const item of Array.isArray(checks) ? checks : []) {
+        const c = item?.when ?? item;
+        const name = c?.asset || c?.image;
+        if (name && assetNameSet.has(name)) assetNames.add(name);
+      }
+    }
     if ((n.type === 'data.read_file' || n.type === 'data.write_file') && v.path) {
       const p = normalizeRelDataPath(v.path);
       if (p) dataFiles.add(p);
@@ -610,7 +672,7 @@ function collectFlowReferences(flow, assetNameSet, userDataRelSet = null, allFlo
     }
   }
 
-  return { subflowIds, customNodeTypes, assetNames, dataFiles, bundlePatterns, sidecarIds };
+  return { subflowIds, customNodeTypes, assetNames, dataFiles, bundlePatterns, sidecarIds, adapterIds };
 }
 
 async function exportBundle({
@@ -686,6 +748,7 @@ async function exportBundle({
   const allDataFiles = new Set();
   const allBundlePatterns = new Set();
   const allSidecarIds = new Set();
+  const allAdapterIds = new Set();
 
   for (const rel of (Array.isArray(includeDataFiles) ? includeDataFiles : [])) {
     const clean = normalizeRelDataPath(rel);
@@ -709,6 +772,7 @@ async function exportBundle({
       for (const df of refs.dataFiles) allDataFiles.add(df);
       for (const bp of refs.bundlePatterns) allBundlePatterns.add(bp);
       for (const sc of refs.sidecarIds) allSidecarIds.add(sc);
+      for (const id of refs.adapterIds) allAdapterIds.add(id);
     }
   };
 
@@ -758,7 +822,7 @@ async function exportBundle({
   const pathWarnings = [];
   const flows = [];
   for (const rf of rawFlows) {
-    const res = sanitizeFlowForExport(rf, { stripLocalPaths: Boolean(sanitize && stripLocalPaths) });
+    const res = sanitizeFlowForExport(rf, { sanitize, stripLocalPaths: Boolean(sanitize && stripLocalPaths) });
     flows.push(res.flow);
     strippedLocalPaths.push(...res.stripped);
     pathWarnings.push(...res.warnings);
@@ -780,10 +844,12 @@ async function exportBundle({
     if (!def) continue;
     customNodes.push(def);
     if (def.code) {
+      if (sanitize) checkDeviceScript(def.code);
       const refs = collectFlowReferences({ script: def.code, nodes: [] }, assetNameSet, userDataRelSet);
       for (const an of refs.assetNames) allAssetNames.add(an);
       for (const df of refs.dataFiles) allDataFiles.add(df);
       for (const sc of refs.sidecarIds) allSidecarIds.add(sc);
+      for (const id of refs.adapterIds) allAdapterIds.add(id);
     }
   }
 
@@ -948,6 +1014,7 @@ async function exportBundle({
       continue;
     }
     const buf = fs.readFileSync(full);
+    if (sanitize && /\.(?:[cm]?js|ts)$/i.test(storedRel)) checkDeviceScript(buf.toString('utf8'));
     const isText = /\.(json|csv|txt|md|yaml|yml|xml|ini|js|ts|py)$/i.test(storedRel);
     dataFiles.push({
       path: storedRel,
@@ -963,13 +1030,18 @@ async function exportBundle({
     const seenSc = new Set();
     const include = sc => {
       if (!sc || seenSc.has(sc.id)) return;
+      if (allAdapterIds.has(sc.id) && sc.project !== resolvedProjectId) {
+        throw Object.assign(new Error('渲染适配器不属于当前项目，无法分享'), { status: 400 });
+      }
       seenSc.add(sc.id);
       const copy = { ...sc };
       delete copy.runtime;
       delete copy.url; // derived from base_url / health_url on the receiving host
       if (sanitize) {
         const removed = [];
-        for (const field of ['env', 'health_headers']) {
+        const privateFields = ['env', 'health_headers'];
+        if (allAdapterIds.has(sc.id)) privateFields.push('command', 'cwd');
+        for (const field of privateFields) {
           if (Object.keys(copy[field] || {}).length) removed.push(field);
           delete copy[field];
         }
@@ -993,6 +1065,7 @@ async function exportBundle({
       sidecars.push(copy);
     };
     for (const scId of allSidecarIds) include(sidecarStore.get(scId));
+    for (const id of allAdapterIds) include(sidecarStore.get(id));
     if (projectId) {
       for (const sc of sidecarStore.list(projectId)) {
         if (sc.project === projectId) include(sc);

@@ -2,6 +2,10 @@
 
 const { isAssetName } = require('./util');
 
+const CAPTURE_MODES = Object.freeze([
+  'auto', 'fast_screen', 'fast', 'dxgi', 'wgc', 'wgc_hdr', 'screencast', 'background', 'bitblt', 'printwindow', 'screen',
+]);
+
 const SCAN_KINDS = Object.freeze([
   'pixels', 'color_ratio', 'find_color', 'template', 'diff', 'bar_fill', 'radial_fill',
   'hsv_ratio', 'hsv_blobs', 'guide_path', 'flash_spike', 'roi_diff', 'cursor_state',
@@ -157,4 +161,4 @@ function assertCheckResults(checks, results, { exact = false, requirePixelCount 
   if (errors.length) throw new Error(errors.join('，'));
 }
 
-module.exports = { SCAN_KINDS, STATIC_SCAN_KINDS, inspectChecks, inspectCompiledCheck, assertCheckResults };
+module.exports = { CAPTURE_MODES, SCAN_KINDS, STATIC_SCAN_KINDS, inspectChecks, inspectCompiledCheck, assertCheckResults };

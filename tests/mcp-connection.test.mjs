@@ -53,6 +53,42 @@ test('MCP and CLI never guess a port or borrow an unrelated runtime credential',
     e.message.includes('无法读取') && !e.message.includes('private-content'));
 });
 
+test('stdio checks background click probe capability against the active instance before each dispatch', async t => {
+  const { dir, publish } = fixture(t);
+  let supported = false;
+  const calls = [];
+  const server = http.createServer(async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    const { name } = JSON.parse(text);
+    calls.push(name);
+    if (name === 'get_handoff_context') {
+      return res.end(JSON.stringify({ ok: true, capabilities: { background_click_probe: supported } }));
+    }
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const port = await listenHttp(server, '127.0.0.1');
+  publish(port, 'test');
+  const client = createMcpClient(dir);
+  try {
+    const args = { action: 'click', input_mode: 'background_msg', activate: false, hwnd: 42, x: 4, y: 5 };
+    for (const name of ['probe_action_effect', 'explore_action']) {
+      calls.length = 0;
+      supported = false;
+      const blocked = await client.callTool(name, args);
+      assert.match(blocked.data.error, /background_click_probe/);
+      assert.deepEqual(calls, ['get_handoff_context']);
+      supported = true;
+      const accepted = await client.callTool(name, args);
+      assert.equal(accepted.data.ok, true);
+      assert.deepEqual(calls, ['get_handoff_context', 'get_handoff_context', name]);
+    }
+  } finally {
+    await client.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test('one stdio client can precede startup, follow a restart and retry only a changed 401 session', async t => {
   const { dir, file, publish } = fixture(t);
   let requests = 0, dispatches = 0, action;

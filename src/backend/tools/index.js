@@ -1630,7 +1630,22 @@ function createToolkit({
       }
 
       if (name === 'probe_window_background') {
-        return runner.probeWindow({ hwnd: a.hwnd || 0, window_title: a.window_title || '' });
+        const probe = await runner.probeWindow({ hwnd: a.hwnd || 0, window_title: a.window_title || '' });
+        return probe?.ok ? { ...probe, input_test_recipe: 'background_click_once' } : probe;
+      }
+
+      if (name === 'probe_adb_target') {
+        const { _source, ...options } = a;
+        const { checkField, normalizeAdbOptions } = require('../../shared/adb-contract');
+        const { createAdbBackend, listAdbDevices } = require('../../engine/backends/adb-backend');
+        for (const key of Object.keys(options)) {
+          if (['adbPath', 'frameSource', 'adapterId'].includes(key)) throw new Error('只读探测不支持 ' + key);
+          checkField(key, options[key]);
+        }
+        if (Object.keys(options).every(k => ['transport', 'timeoutMs'].includes(k))) return await listAdbDevices('adb', options);
+        const device = createAdbBackend(normalizeAdbOptions(options));
+        try { return await device.inspect(); }
+        finally { await device.close(); }
       }
 
       if (name === 'list_cdp_targets') {

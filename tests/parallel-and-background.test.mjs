@@ -17,6 +17,41 @@ const { createRunner } = require('../src/backend/runner');
 const cdp = require('../src/engine/cdp');
 const winhelper = require('../src/engine/winhelper');
 
+test('Background probe never treats a non-black sample as proof of input or changes the candidate mode', async () => {
+  const { TOOL_SCHEMAS } = require('../src/backend/tools/schemas');
+  const tool = TOOL_SCHEMAS.find(t => t.function.name === 'probe_window_background');
+  assert.match(tool.function.description, /input_tested=false/);
+  const originalCall = winhelper.call;
+  const runner = createRunner({ storage: {}, registerHotkeys: false, configStore: { getSettings: () => ({}) } });
+  let reply;
+  const calls = [];
+  try {
+    winhelper.call = async (method, params) => {
+      calls.push(method);
+      assert.deepEqual(params, { hwnd: 42, title: '' });
+      return reply;
+    };
+    const probe = () => runner.probeWindow({ hwnd: 42 });
+    for (const [recommended_mode, print_window_ok, minimized] of [
+      ['background_msg', true, false], ['cdp', true, false], ['foreground', false, false], ['foreground', false, true],
+    ]) {
+      reply = { ok: true, recommended_mode, print_window_ok, minimized, note: '旧探针误判输入能力' };
+      const result = await probe();
+      assert.deepEqual(result, { ...reply, input_tested: false, note: result.note });
+      assert.match(result.note, /未测试后台输入/);
+      assert.match(result.note, /不会自动切换到前台/);
+    }
+    reply = { ok: true, input_tested: false, print_window_ok: true, note: '来自新版原生探针' };
+    assert.deepEqual(await probe(), reply);
+    reply = { ok: false, error: '未找到目标窗口' };
+    assert.deepEqual(await probe(), reply);
+    assert.deepEqual(calls, Array(6).fill('probe_window'));
+  } finally {
+    winhelper.call = originalCall;
+    await runner.shutdown();
+  }
+});
+
 test('Background input_mode=background_msg skips focusWindow, uses background capture & client-relative bgClick/bgKey', async () => {
   const flow = newFlow({ name: '后台消息测试', window_title: 'TestApp' });
   flow.settings.input_mode = 'background_msg';

@@ -1037,6 +1037,28 @@ export default function SettingsModal({ config, health, windows = [], initialTab
                     <option value="printwindow">PrintWindow（支持遮挡）</option>
                     <option value="screen">屏幕区域截取</option>
                   </Select>
+                  {health?.readiness?.adb && (
+                    <div className="muted-sm mt-4">
+                      最近一次设备操作 {health.readiness.adb.action} · {health.readiness.adb.effective_backend}
+                      {health.readiness.adb.timing && <> · {Math.round(health.readiness.adb.timing.totalMs)} ms</>}
+                      {health.readiness.adb.timing?.importMs != null && (
+                        <> · 取图 {health.readiness.adb.capture_backend} · 导入 {health.readiness.adb.import_backend} {Math.round(health.readiness.adb.timing.importMs)} ms</>
+                      )}
+                      {health.readiness.adb.readiness?.degradations?.map(msg => <div key={msg} className="alert warn">{msg}</div>)}
+                    </div>
+                  )}
+                  {health?.readiness?.capture && (
+                    <div className="muted-sm mt-4">
+                      最近一次本机采集 {health.readiness.capture.requested_backend} → {health.readiness.capture.effective_backend}
+                      {health.readiness.capture.hdr_to_sdr ? '（已应用 HDR 转换）' : ''}
+                      {health.readiness.capture.source_frame && (
+                        <> · 第 {health.readiness.capture.source_frame.seq} 帧
+                          {health.readiness.capture.source_frame.reused ? '（复用）' : health.readiness.capture.source_frame.cold_start ? '（首帧）' : ''}
+                          · 采样时帧龄 {Math.round(health.readiness.capture.source_frame.age_ms)} ms</>
+                      )}
+                      {health.readiness.capture.fallback_reason && <div className="alert warn">{health.readiness.capture.fallback_reason}</div>}
+                    </div>
+                  )}
                 </div>
                 <div className="field">
                   <label>默认步间延时 (ms)</label>

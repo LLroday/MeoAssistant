@@ -392,7 +392,7 @@ export const api = {
   notificationsConfig: () => request('/api/notifications/config'),
   saveNotificationsConfig: (payload) => request('/api/notifications/config', { method: 'PUT', headers: jsonHeaders, body: JSON.stringify(payload || {}) }),
   testNotification: (payload = {}) => request('/api/notifications/test', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),
-  deviceBackends: (cdpPort = 9222) => request(`/api/devices/backends?cdpPort=${encodeURIComponent(cdpPort)}`),
+  deviceBackends: (cdpPort = 9222, transport = 'cli') => request(`/api/devices/backends?cdpPort=${encodeURIComponent(cdpPort)}&transport=${encodeURIComponent(transport)}`),
   childSessionStatus: (refreshEnv = false) => request(`/api/child-session/status${refreshEnv ? '?refresh_env=1' : ''}`),
   checkChildSessionEnv: () => request('/api/child-session/check-env', { method: 'POST' }),
   repairChildSession: (payload = {}) => request('/api/child-session/repair', { method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload) }),

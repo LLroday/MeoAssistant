@@ -75,13 +75,13 @@ function resolveConnection({ dataDir, api, token }, candidates) {
 // re-read its endpoint and per-boot credential on every call.
 function createToolTransport(options) {
   let dataDir = options.dataDir;
-  return async function send(route, body, signal) {
+  return async function send(route, body, signal, requiredCapability = '') {
     const conn = resolveConnection({ ...options, dataDir });
     dataDir = conn.dataDir;
-    const post = async ({ api, token }) => {
+    const request = async ({ api, token }, payload) => {
       try {
         return await fetch(api + route, {
-          method: 'POST', redirect: 'error', body, signal,
+          method: 'POST', redirect: 'error', body: payload, signal,
           headers: { 'Content-Type': 'application/json', ...(token && { 'X-Meo-Token': token }) },
         });
       } catch (e) {
@@ -89,6 +89,19 @@ function createToolTransport(options) {
         // Malformed fetch inputs may include headers in the exception message.
         throw new Error('后端连接异常，无法确认操作是否执行。请检查对应实例的运行记录，避免重复操作。');
       }
+    };
+    // Pin the read-only check and the action to the same endpoint and token.
+    // A credential change requires a new check, never a cached capability.
+    const post = async target => {
+      if (requiredCapability) {
+        const check = await request(target, JSON.stringify({ name: 'get_handoff_context', args: {} }));
+        if (check.status === 401) return check;
+        const info = await check.json().catch(() => null);
+        if (!check.ok || info?.ok !== true || info.capabilities?.[requiredCapability] !== true) {
+          throw new Error('当前运行实例未确认支持 ' + requiredCapability + '，未发送操作。请更新并重启对应实例。');
+        }
+      }
+      return request(target, body);
     };
     let response = await post(conn);
     if (response.status !== 401) return response;

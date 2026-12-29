@@ -71,7 +71,7 @@ const TOOL_GROUPS = {
     desc: 'explore_action 试探操作、probe_action_effect 因果测速、test_vision_offline 多图正负样本批测、eval_flow_snippet 只读脚本沙盒试跑、evaluate_scan_on_capture 单图校验、save_asset_from_capture 无损切图与素材袋读取',
     tools: [
       'explore_action', 'probe_action_effect', 'test_vision_offline', 'eval_flow_snippet', 'evaluate_scan_on_capture', 'save_asset_from_capture',
-      'probe_window_background', 'list_cdp_targets', 'inspect_ui_controls', 'ui_control_action', 'compare_flow_offline',
+      'probe_window_background', 'probe_adb_target', 'list_cdp_targets', 'inspect_ui_controls', 'ui_control_action', 'compare_flow_offline',
       'list_collections', 'get_collection', 'promote_collection_item', 'save_extracted_config',
     ],
   },
@@ -150,6 +150,7 @@ const READ_ONLY_TOOLS = new Set([
   'eval_flow_snippet',
   'web_fetch',
   'probe_window_background',
+  'probe_adb_target',
   'list_cdp_targets',
   'list_collections',
   'get_collection',

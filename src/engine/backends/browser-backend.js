@@ -45,10 +45,11 @@ const FAKE_POINTER_LOCK_JS = `(() => {
   return true;
 })()`;
 
-async function listCdpTargets(port = 9222, host = '127.0.0.1') {
+async function listCdpTargets(port = 9222, host = '127.0.0.1', signal) {
   const url = `http://${host}:${port}/json/list`;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    const timeout = AbortSignal.timeout(3000);
+    const res = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const list = await res.json();
     const pages = (Array.isArray(list) ? list : [])
@@ -56,6 +57,7 @@ async function listCdpTargets(port = 9222, host = '127.0.0.1') {
       .map((t) => ({ id: t.id, title: t.title || '', url: t.url || '', wsUrl: t.webSocketDebuggerUrl }));
     return { ok: true, available: true, targets: pages };
   } catch (e) {
+    if (require('../primitives').isStopError(e)) throw e;
     return { ok: false, available: false, targets: [], error: e.message || String(e) };
   }
 }

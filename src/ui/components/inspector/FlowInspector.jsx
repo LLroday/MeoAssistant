@@ -382,7 +382,7 @@ export default function FlowInspector({
           {legacyChannelOpen && (
             <div className="legacy-channel-body">
               <div className="muted-sm mb-6" style={{ display: 'block', lineHeight: 1.45 }}>
-                通常无需修改。推荐使用「本机前台点击穿透」或「子会话模式」实现稳定真后台；仅在特殊窗口/网页需要兼容时调整下方底层通道。
+                本机前台点击会占用鼠标。需要后台运行时，可验证窗口消息或网页 CDP，或在独立的 Windows 子会话中运行。
               </div>
               <div className="field">
                 <label>底层输入通道（仅本机模式生效）</label>
@@ -398,6 +398,7 @@ export default function FlowInspector({
 
               {settings.input_mode === 'background_msg' && (
                 <div className="field">
+                  <div className="muted-sm">可在「鼠标点击」节点关闭后台模拟激活消息。投递回执只记录消息和前台窗口、指针的前后采样，应用响应需核对目标状态。</div>
                   <button
                     type="button"
                     className="btn small w-full"
@@ -415,14 +416,14 @@ export default function FlowInspector({
                       }
                     }}
                   >
-                    {probing ? '检测中…' : '实测目标窗口传统后台兼容性'}
+                    {probing ? '检测中…' : '检查后台截屏（不发送输入）'}
                   </button>
                   {probeRes && (
-                    <div className={`alert mt-6 ${probeRes.ok && probeRes.print_window_ok ? 'success' : 'warn'}`}>
+                    <div className="alert mt-6 warn">
                       {probeRes.ok ? (
                         <>
-                          <div><b>{probeRes.window?.title}</b>（子句柄: <code>{probeRes.child_class}</code>）</div>
-                          <div>PrintWindow 截屏：{probeRes.print_window_ok ? '✓ 正常' : '✕ 黑帧/失败'} · 推荐：<code>{probeRes.recommended_mode}</code></div>
+                          <div><b>{probeRes.window?.title}</b>（中心子窗口类名 <code>{probeRes.child_class}</code>）</div>
+                          <div>PrintWindow {probeRes.minimized ? '窗口最小化，未采样' : probeRes.print_window_ok ? '未判为黑帧' : '黑帧或截屏失败'} · 候选通道 <code>{probeRes.recommended_mode}</code></div>
                           <div className="muted-sm mt-4">{probeRes.note}</div>
                         </>
                       ) : (
@@ -531,6 +532,9 @@ export default function FlowInspector({
             <option value="printwindow">PrintWindow</option>
             <option value="screen">屏幕区域 (Screen)</option>
           </Select>
+          {['wgc', 'wgc_hdr'].includes(settings.capture_mode) && <div className="muted-sm mt-4">
+            请勿最小化窗口。WGC 截图可退回 PrintWindow，批量扫描失败时直接报错。可用「采集来源」输出核对实际通道和帧序号。
+          </div>}
         </div>
 
         <div className="field mt-6">

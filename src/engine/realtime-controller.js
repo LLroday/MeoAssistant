@@ -1,6 +1,8 @@
 'use strict';
 
 const { isStopError } = require('./primitives');
+const { captureSource, sameCaptureSource, nextObservation, needsPixels } = require('./capture-source');
+const { CAPTURE_MODES } = require('../shared/scan-contract');
 const { compileRealtimePlan } = require('./realtime-plan');
 const { createReceipts, checkVerification } = require('./realtime-receipts');
 const { checkFields, checkCallbacks, checkInputSteps } = require('../shared/realtime-schema');
@@ -58,6 +60,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
   const hz = Math.max(1, Math.min(120, Number(config.hz ?? 30)));
   const tickBudgetMs = 1000 / hz;
   const captureMode = String(config.captureMode || 'fast_screen').trim().toLowerCase();
+  if (!CAPTURE_MODES.includes(captureMode)) throw new Error('未知 captureMode ' + captureMode);
   const ephemeral = config.ephemeral !== false;
   const maxDurationSec = Math.max(0, Number(config.maxDurationSec ?? 120));
   const maxTicks = Math.max(0, Math.floor(Number(config.maxTicks ?? 0)));
@@ -181,7 +184,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
 
   // Signal conditioning state per sensor
   const sigState = new Map();
-  function processSignals(scanResults) {
+  function processSignals(scanResults, repeat) {
     const out = {};
     for (const sensor of sensors) {
       const sid = String(sensor.id || '');
@@ -200,6 +203,14 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
       }
 
       const rawMatched = Boolean(raw.matched ?? raw.found);
+      if (repeat && needsPixels(sensor)) {
+        out[sid] = {
+          active: st.active, raw: rawMatched, rising: false, falling: false,
+          streak: st.active ? st.trueStreak : st.falseStreak,
+          value: st.ema ?? (valueKey && Number.isFinite(Number(raw[valueKey])) ? Number(raw[valueKey]) : null),
+        };
+        continue;
+      }
       if (rawMatched) {
         st.trueStreak += 1;
         st.falseStreak = 0;
@@ -582,6 +593,8 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
     const ruleEffStats = Object.create(null);
     const receipts = createReceipts(ruleEffStats, plan, () => ++lastAttemptId);
     let lastState = { nowMs: startMs, context: sharedContext };
+    let previousSource;
+    const usesPixels = sensors.some(needsPixels);
     for (const rule of rules) {
       ruleEffStats[rule.id] = {
         hits: 0,
@@ -732,8 +745,22 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
         }
 
         // 2. Signal conditioning + Cross-Modal Temporal Fusion (GAP-55)
-        const signals = processSignals(scanResults);
-        const fusions = processFusions(signals, tickStartMs);
+        const source = captureSource(scanOut);
+        const sameStream = previousSource && sameCaptureSource(previousSource, source);
+        if (previousSource && !sameStream) {
+          sigState.clear();
+          sensorLastActiveAt.clear();
+          fusionPrevActive.clear();
+        }
+        const repeat = usesPixels && (source.source_frame?.reused || (sameStream && !nextObservation(previousSource, source)));
+        previousSource = source;
+        const signals = processSignals(scanResults, repeat);
+        const fusions = repeat
+          ? Object.fromEntries(fusionSpecs.map(({ id }) => [id, {
+              active: false, matchedSensors: [], matchedCount: 0, lastAt: 0,
+              ...(sameStream ? lastState.fusions?.[id] : null), risingEdge: false,
+            }]))
+          : processFusions(signals, tickStartMs);
 
         ticks += 1;
         const primarySeq = activeSeqs.get('action') || [...activeSeqs.values()][0] || null;
@@ -747,6 +774,7 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
           width: Number(scanOut?.width || 0),
           height: Number(scanOut?.height || 0),
           scan: scanResults,
+          captureSource: source,
           signals,
           fusions,
           probes: probeResults,
@@ -762,8 +790,10 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
         lastState = state;
         plan?.attach(state);
         if (onTick) await onTick(state);
-        plan?.tick(state);
-        await receipts.sample(state);
+        if (!repeat) {
+          plan?.tick(state);
+          await receipts.sample(state);
+        }
         if (plan?.aborted) { stopReason = 'plan_aborted'; break; }
         if (stopWhen) {
           const stopVal = await stopWhen(state);
@@ -791,6 +821,11 @@ function createRealtimeController(sdk, config = {}, hooks = {}) {
           await advanceSequence(tr, tickStartMs, state);
         }
 
+        // Continue servicing timed releases above; repeated pixel evidence cannot start another action.
+        if (repeat) {
+          await sdk.sleep(Math.max(1, tickBudgetMs - (Date.now() - tickStartMs)) / 1000);
+          continue;
+        }
         plan?.select(state);
         if (plan?.aborted) { stopReason = 'plan_aborted'; break; }
 
