@@ -14,6 +14,25 @@
 
 ---
 
+## [1.2.1] - 2026-12-29
+
+### 后台采集来源与源帧新鲜度保障（GAP-147 · GAP-149）
+
+- **后台窗口探测诚实化（`probe_window_background`）**：明确区分画面采样与输入验证，统一返回 `input_tested: false` 并保留候选通道提示（自动兼容旧版原生助手结果），杜绝仅凭单次 PrintWindow 非黑帧误判后台输入兼容或自动切回前台。
+- **采集来源溯源与源帧新鲜度（`source_frame` / `readiness.capture`）**：窗口采集、扫描及蓝图 `vision.screenshot` / `vision.multi_check` / `vision.detect_state` 统一透出 `requested_backend`、`effective_backend`、`fallback_reason`、`hdr_to_sdr` 与 `source_frame`（`session`、`seq`、`timestamp_ms`、`age_ms`、`reused`、`cold_start`）；WGC 过期旧帧限时刷新且最多重建会话一次，重复帧不推进 `roi_diff` / `wait_stable` / `detect_state` / 反应器 / 哨兵证据计数，设置页与 `get_ai_status` 被动展示最近一次采集状态。
+
+### 后台点击模拟激活控制与投递回执（GAP-150）
+
+- **全链路统一 `activate` 与投递回执**：脚本 `meo.click(x, y, { mode: "background_msg", activate: false })`、蓝图 `input.click` 节点（新增 `activate` 属性与 `receipt` 输出引脚）及 MCP `explore_action` / `probe_action_effect` 统一支持按需关闭后台模拟激活消息，并在 `get_handoff_context` 暴露 `capabilities.background_click_probe` 供 stdio 传输前置校验。
+- **可核验回执与防误补点**：`winhelper` 校验每次 `PostMessageW` 返回值并在异常时释放按键，回执显式返回 `posted`、`effect: "unverified"`、`rootHwnd`、`targetHwnd` 及前后前台窗口/光标采样；`input.click_until` 与探针在回执未知时直接停止而不换通道重试，新增经典配方 `background_click_once`。
+
+### Android 多屏设备定位、通道复用与原生二进制图像导入（GAP-148 · GAP-151）
+
+- **Android 多屏设备绑定与同帧检测（`window.device` / `probe_adb_target` / `meo.device.createBackend("adb", ...)`）**：显式按 `serial`、`packageName`、`userId`（可选 `activity` / `taskId` / `displayId` / `physicalId`）核验活动与视口映射，支持本机 ADB server（`transport: "server"`）复用、同项目回环渲染适配器（`frameSource: "adapter"`）、单帧批量 `scan` 与分段计时 `timing`，以及父进程生命周期/输入租约托管；资源包导出自动清理设备绑定与适配器本地启动字段并将最低引擎版本提升至 `1.2.1`。
+- **原生二进制附件图像导入（`import_capture`）**：`winhelper` 新增单读取器 `FrameWire` 定长二进制附件协议（上限 32 MiB、待导入队列 64 MiB、`trim_memory` 自动回收暂存缓冲），按原生进程自动协商 `import_backend: "binary"`（旧版自动回退 `base64` 并在状态中标明降级），大幅降低同帧导入与 JSON 解析开销。
+
+---
+
 ## [1.2.0] - 2026-12-29
 
 ### 通用实时感知与声明式视觉管线（GAP-141）
