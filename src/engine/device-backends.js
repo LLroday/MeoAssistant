@@ -18,8 +18,9 @@ const { listAdbDevices, createAdbBackend } = require('./backends/adb-backend');
 const { listCdpTargets, createBrowserBackend } = require('./backends/browser-backend');
 
 const { deviceBackends: SUPPORTED_BACKENDS } = require('../shared/input-contract');
+const { checkProbeField } = require('../shared/adb-contract');
 
-function createDeviceBackend(kind = 'auto', opts = {}) {
+function createDeviceBackend(kind = 'auto', opts = {}, host = {}) {
   const mode = String(kind || 'auto').trim().toLowerCase();
   const o = opts && typeof opts === 'object' ? opts : {};
 
@@ -36,12 +37,15 @@ function createDeviceBackend(kind = 'auto', opts = {}) {
   }
 
   if (mode === 'adb') {
-    const adb = createAdbBackend(o);
+    const adb = createAdbBackend(o, host);
     return {
       kind: 'adb',
       capture: () => adb.capture(),
-      input: adb,
-      release: async () => {},
+      inspect: () => adb.inspect(),
+      status: () => adb.status(),
+      scan: checks => adb.scan(checks),
+      input: Object.fromEntries(['click', 'drag', 'key', 'text'].map(name => [name, (...args) => adb[name](...args)])),
+      release: id => id === undefined ? adb.close() : adb.release(id),
     };
   }
 
@@ -68,30 +72,61 @@ function createDeviceBackend(kind = 'auto', opts = {}) {
 
   // Default native Win32 / WGC / WGC-HDR capture backend
   const hdrToSdr = mode === 'wgc_hdr' || mode === 'hdr' || Boolean(o.hdrToSdr);
-  const captureMode = mode === 'bitblt' ? 'bitblt' : 'auto';
+  const captureMode = ['bitblt', 'wgc', 'wgc_hdr'].includes(mode) ? mode : 'auto';
+  // In script workers the existing parent host owns the native process and
+  // its capture budget. Standalone clients release their own live IDs.
+  const viaHost = typeof host.captureClient === 'function';
+  const captures = new Set();
+  let generation = winhelper.restartCount();
   return {
-    kind: hdrToSdr ? 'wgc_hdr' : 'win32',
+    kind: captureMode === 'auto' ? 'win32' : captureMode,
     hdrToSdr,
-    capture: async (hwnd) => winhelper.call('capture_client', {
-      hwnd: Number(hwnd || o.hwnd || 0),
-      mode: captureMode,
-      hdrToSdr,
-      hdrExposure: o.hdrExposure,
-    }, 15000),
-    ensureForegroundUnblocked: async (hwnd, pt = null) => winhelper.call('ensure_foreground_unblocked', {
-      hwnd: Number(hwnd || o.hwnd || 0),
-      ...(pt ? { x: pt.x, y: pt.y } : {}),
-      dismissDialogs: o.dismissDialogs !== false,
-    }, 5000),
-    release: async () => {},
+    capture: async (hwnd) => {
+      const target = Number(hwnd || o.hwnd || 0);
+      if (!Number.isSafeInteger(target) || target <= 0) throw new Error('窗口采集需要有效 hwnd');
+      const options = { hdrToSdr, hdrExposure: o.hdrExposure };
+      const cap = viaHost
+        ? await host.captureClient(target, captureMode, '', options)
+        : await winhelper.call('capture_client', { hwnd: target, mode: captureMode, ...options }, 15000);
+      if (!cap?.captureId) throw new Error('窗口采集未返回有效画面');
+      if (!viaHost && generation !== winhelper.restartCount()) {
+        captures.clear();
+        generation = winhelper.restartCount();
+      }
+      captures.add(cap.captureId);
+      // Older handles were already evicted by the native 12-frame store.
+      if (captures.size > 12) captures.delete(captures.values().next().value);
+      return cap;
+    },
+    ensureForegroundUnblocked: async (hwnd, pt = null) => {
+      const target = Number(hwnd || o.hwnd || 0);
+      const dismissDialogs = o.dismissDialogs !== false;
+      if (viaHost) return host.ensureForegroundUnblocked(target, pt, { dismissDialogs });
+      return winhelper.call('ensure_foreground_unblocked', {
+        hwnd: target, ...(pt ? { x: pt.x, y: pt.y } : {}), dismissDialogs,
+      }, 5000);
+    },
+    release: async () => {
+      const ids = [...captures];
+      captures.clear();
+      if (viaHost) return host.releaseDeviceCaptures?.(ids);
+      if (winhelper.isRunning() && generation === winhelper.restartCount()) {
+        await Promise.all(ids.map(captureId => winhelper.call('release_capture', { captureId }, 3000)));
+      }
+    },
   };
 }
 
-async function probeAvailableBackends(opts = {}) {
+async function probeAvailableBackends(opts = {}, signal) {
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) throw new Error('后端探测需要配置对象');
+  for (const [key, value] of Object.entries(opts)) checkProbeField(key, value);
+  if (opts.transport === 'server' && opts.adbPath) throw new Error('ADB server 模式不使用 adbPath');
+  signal?.throwIfAborted();
   const [adb, cdp] = await Promise.all([
-    listAdbDevices(opts.adbPath || 'adb'),
-    listCdpTargets(opts.cdpPort || 9222, opts.cdpHost || '127.0.0.1'),
+    listAdbDevices(opts.adbPath || 'adb', { transport: opts.transport || 'cli' }, { signal }),
+    listCdpTargets(opts.cdpPort || 9222, opts.cdpHost || '127.0.0.1', signal),
   ]);
+  signal?.throwIfAborted();
   return {
     win32: { available: process.platform === 'win32', hdrLut: true },
     mock: { available: true },

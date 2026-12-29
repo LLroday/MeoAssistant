@@ -1,6 +1,7 @@
 'use strict';
 
 const { NodeError, Result, ok } = require('../primitives');
+const { captureSource, sameCaptureSource, nextObservation } = require('../capture-source');
 const { num, integer, boolean, text, parseRegion, safeName, extractJson } = require('../../shared/util');
 const { buildScanChecks, evalWhen, scanFrame } = require('../scan-utils');
 const { selectUiControl } = require('../../shared/ui-control');
@@ -42,6 +43,46 @@ HANDLERS['vision.ui_control'] = async (ctx, node, p) => {
     throw new NodeError('控件中心位于参考坐标区域之外');
   }
   return new Result(null, output);
+};
+
+HANDLERS['vision.ui_control_action'] = async (ctx, node, p, inputs) => {
+  if (!ctx.flow.target?.window_title?.trim() || !ctx.windowTitle() || ctx.isChildSession || ctx.effectiveInputMode() === 'cdp') {
+    throw new NodeError('控件操作需要明确绑定本机非 CDP 目标窗口');
+  }
+  const action = text(p.action, 'invoke').trim().toLowerCase();
+  const value = (inputs?.value !== undefined && inputs?.value !== null) ? String(inputs.value) : text(p.value, '');
+  const rawIdx = p.index !== undefined && p.index !== null && String(p.index).trim() !== '' ? Number(p.index) : undefined;
+  if (ctx.dryRun) {
+    return new Result('done', {
+      ok: true, found: true, dryRun: true, action, method: 'dry_run',
+      selectedIndex: -1, selectedValue: '', items: [], matchCount: 1,
+    });
+  }
+  const win = await ctx.requireWindow();
+  const res = await ctx.host.uiControlAction({
+    hwnd: win.hwnd,
+    process_id: win.pid,
+    action,
+    automationId: text(p.automationId, '').trim(),
+    name: text(p.name, '').trim(),
+    controlType: text(p.controlType, '').trim(),
+    className: text(p.className, '').trim(),
+    value,
+    ...(rawIdx !== undefined && Number.isInteger(rawIdx) && rawIdx >= 0 ? { index: rawIdx } : {}),
+    matchIndex: integer(p.matchIndex, -1),
+    includeChildDialogs: boolean(p.includeChildDialogs, false),
+  }, ctx.activeStepCancel?.signal);
+  ctx.checkStop();
+  const succeeded = Boolean(res?.ok && res?.found);
+  return new Result(succeeded ? 'done' : 'not_found', {
+    ok: Boolean(res?.ok),
+    found: Boolean(res?.found),
+    selectedIndex: Number.isInteger(res?.selectedIndex) ? res.selectedIndex : -1,
+    selectedValue: text(res?.selectedValue, ''),
+    items: Array.isArray(res?.items) ? res.items : [],
+    method: text(res?.method, ''),
+    matchCount: integer(res?.matchCount, 0),
+  });
 };
 
 HANDLERS['vision.find_image'] = async (ctx, node, p, inputs) => {
@@ -182,23 +223,23 @@ HANDLERS['vision.wait_stable'] = async (ctx, node, p, inputs) => {
     ctx.checkStop();
     const cap = await tryCapture(ctx, node);
     const waited = Math.round((Date.now() - start) / 10) / 100;
-    if (cap && prev) {
+    if (cap && prev && nextObservation(prev, cap)) {
       const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
       const res = await ctx.host.regionDiff(prev.captureId, cap.captureId, toPhysicalRegion(region, sc));
       if (Number(res.meanDiff) <= diffThreshold) return ok('stable', { waited });
     }
-    if (cap) prev = cap;
+    prev = cap;
     if (waited >= timeout) return ok('timeout', { waited });
     await ctx.sleep(interval);
   }
 };
 
 HANDLERS['vision.screenshot'] = async (ctx, node, p) => {
-  if (ctx.dryRun) return ok('then', { path: '', url: '' });
+  if (ctx.dryRun) return ok('then', { path: '', url: '', capture: {} });
   const cap = captureOrThrow(ctx, boolean(p.fullWindow) ? await ctx.captureFull() : await ctx.capture(true));
   const region = text(p.region).trim();
   const saved = await ctx.saveCapture(cap, region, text(p.name));
-  return ok('then', { path: saved.name, url: saved.url });
+  return ok('then', { path: saved.name, url: saved.url, capture: captureSource(cap) });
 };
 
 HANDLERS['vision.check_pixels'] = async (ctx, node, p) => {
@@ -383,10 +424,11 @@ HANDLERS['vision.detect_state'] = async (ctx, node, p) => {
   if (ctx.dryRun) return ok('unknown', { state: 'unknown', matched: false, x: 0, y: 0, text: '', detail: {}, consecutiveCount: 0 });
   if (!ctx._detectStateStreaks) ctx._detectStateStreaks = new Map();
   const streakKey = node?.id || '__detect_state__';
-  const recordStreak = (stateName) => {
+  const recordStreak = (stateName, cap) => {
     const prev = ctx._detectStateStreaks.get(streakKey);
-    const count = (prev && prev.state === stateName) ? (prev.count + 1) : 1;
-    ctx._detectStateStreaks.set(streakKey, { state: stateName, count });
+    const sameState = prev?.state === stateName && sameCaptureSource(prev, cap);
+    const count = sameState ? prev.count + Number(nextObservation(prev, cap)) : 1;
+    ctx._detectStateStreaks.set(streakKey, { state: stateName, count, ...captureSource(cap) });
     return count;
   };
   let rules = p.rules;
@@ -433,7 +475,7 @@ HANDLERS['vision.detect_state'] = async (ctx, node, p) => {
         }
         if (ruleHit) {
           const stateName = String(rule.name);
-          const consecutiveCount = recordStreak(stateName);
+          const consecutiveCount = recordStreak(stateName, cap);
           ctx.log(`状态识别命中：${stateName}${rtext ? `（${rtext}）` : ''}`, 'info', node.id);
           return ok('matched', {
             state: stateName,
@@ -441,7 +483,7 @@ HANDLERS['vision.detect_state'] = async (ctx, node, p) => {
             x: rx,
             y: ry,
             text: rtext,
-            detail: { rule: rule.name, consecutiveCount },
+            detail: { rule: rule.name, consecutiveCount, ...captureSource(cap) },
             consecutiveCount,
           });
         }
@@ -473,10 +515,11 @@ HANDLERS['vision.multi_check'] = async (ctx, node, p) => {
     try { checks = JSON.parse(checks); } catch { throw new NodeError('checks 必须是合法 JSON 数组'); }
   }
   if (!Array.isArray(checks) || !checks.length) {
-    return ok('none', { results: {}, first: '' });
+    return ok('none', { results: {}, first: '', capture: {} });
   }
   const { nativeChecks, specList } = await buildScanChecks(ctx, checks);
-  const { results: scanResults } = await scanFrame(ctx, nativeChecks, { ephemeral: true });
+  const frame = await scanFrame(ctx, nativeChecks, { ephemeral: true });
+  const { results: scanResults } = frame;
   const scope = ctx.evalScope({ scan: scanResults });
   const results = {};
   let first = '';
@@ -490,7 +533,7 @@ HANDLERS['vision.multi_check'] = async (ctx, node, p) => {
     }
   }
   const hit = mode === 'all' ? (specList.length > 0 && matchedCount === specList.length) : matchedCount > 0;
-  return ok(hit ? 'matched' : 'none', { results, first });
+  return ok(hit ? 'matched' : 'none', { results, first, capture: captureSource(frame) });
 };
 
 HANDLERS['vision.hsv_analyze'] = async (ctx, node, p, inputs) => {

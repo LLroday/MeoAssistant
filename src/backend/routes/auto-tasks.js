@@ -89,6 +89,19 @@ function registerAutoTaskRoutes(router) {
     sendJson(ctx.res, 200, { ok: true, task, ...autoTaskManager.getSnapshot() });
   });
 
+  router.add('POST', /^\/api\/auto-tasks\/([^/]+)\/profile$/, async (ctx, match) => {
+    const { autoTaskManager } = ctx.services;
+    const id = decodeURIComponent(match[1]);
+    try {
+      const body = await ctx.body();
+      const task = autoTaskManager.setActiveProfile(id, body?.profile_id ?? body?.profile ?? '');
+      if (!task) { sendError(ctx.res, 404, '自动任务不存在'); return; }
+      sendJson(ctx.res, 200, { ok: true, task, ...autoTaskManager.getSnapshot() });
+    } catch (e) {
+      sendError(ctx.res, e.status || 400, e.message || String(e));
+    }
+  });
+
   router.add('POST', /^\/api\/auto-tasks\/([^/]+)\/stop$/, async (ctx, match) => {
     const { autoTaskManager } = ctx.services;
     const id = decodeURIComponent(match[1]);

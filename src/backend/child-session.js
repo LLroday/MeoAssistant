@@ -19,7 +19,10 @@ const os = require('node:os');
 const http = require('node:http');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawn, spawnSync, exec, execFile } = require('node:child_process');
+const { spawn, spawnSync, execFile } = require('node:child_process');
+const { runProgramCommand } = require('../engine/program');
+const { captureSource } = require('../engine/capture-source');
+const { windowsPowerShellEnv } = require('../shared/program-environment');
 const winhelper = require('../engine/winhelper');
 
 const VALID_RESOLUTIONS = ['1920x1080', '1600x900', '1280x720', '2560x1440'];
@@ -190,6 +193,7 @@ function runNativeCliElevated(exePath, args, timeoutMs = 45000) {
     const argListPs = fullArgs.map((a) => `'${String(a).replace(/'/g, "''")}'`).join(', ');
     const ps = `$p = Start-Process -FilePath '${exePath.replace(/'/g, "''")}' -ArgumentList @(${argListPs}) -Verb RunAs -WindowStyle Hidden -PassThru -Wait; exit $p.ExitCode`;
     execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], {
+      env: windowsPowerShellEnv(),
       windowsHide: true,
       encoding: 'utf8',
       timeout: timeoutMs,
@@ -289,7 +293,7 @@ function resolveWindowsShortcut(lnkPath) {
   try {
     const esc = String(lnkPath).replace(/'/g, "''");
     const ps = `$s=(New-Object -ComObject WScript.Shell).CreateShortcut('${esc}'); [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; @{target=$s.TargetPath;args=$s.Arguments;cwd=$s.WorkingDirectory} | ConvertTo-Json -Compress`;
-    const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, encoding: 'utf8', timeout: 5000 });
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], { env: windowsPowerShellEnv(), windowsHide: true, encoding: 'utf8', timeout: 5000 });
     if (r.status === 0 && r.stdout) {
       const parsed = JSON.parse(String(r.stdout).trim());
       if (parsed && parsed.target) return parsed;
@@ -442,12 +446,14 @@ function createChildSessionAgentServer({
         mode: String(params?.mode || 'auto'),
         region: params?.region || undefined,
         hdrToSdr: Boolean(params?.hdrToSdr),
+        hdrExposure: params?.hdrExposure,
         encode: true,
         format: 'png',
       }, 20000);
       if (res?.captureId) await winhelper.call('release_capture', { captureId: res.captureId }, 3000);
       return {
         ok: true,
+        ...captureSource(res),
         image: res?.png || '',
         width: Number(res?.width || 0),
         height: Number(res?.height || 0),
@@ -464,6 +470,7 @@ function createChildSessionAgentServer({
       if (res?.captureId) await winhelper.call('release_capture', { captureId: res.captureId }, 3000);
       return {
         ok: true,
+        ...captureSource(res),
         image: res?.png || '',
         width: Number(res?.width || 0),
         height: Number(res?.height || 0),
@@ -522,36 +529,15 @@ function createChildSessionAgentServer({
       const cmd = resolved.command || rawCmd;
       const cwd = String(params?.cwd || '').trim() || undefined;
       const wait = Boolean(params?.wait);
-      const env = { ...process.env, MEO_EXECUTION_MODE: 'child_session' };
-      // The agent itself runs with ELECTRON_RUN_AS_NODE=1; launched Electron apps (e.g. game launchers)
-      // would inherit it, start as a bare Node runtime and exit at once.
-      delete env.ELECTRON_RUN_AS_NODE;
-      const meta = {
-        session: 'child_session',
+      const timeout = Math.max(1, Math.min(600, Number(params?.timeout || 30)));
+      const result = await runProgramCommand(cmd, { cwd, wait, timeout, session: 'child_session' });
+      return {
+        ...result,
         rewritten: Boolean(resolved.rewritten),
         ...(resolved.kind ? { rewriteKind: resolved.kind } : {}),
         ...(resolved.resolvedUrl ? { resolvedUrl: resolved.resolvedUrl } : {}),
         ...(resolved.profileDir ? { profileDir: resolved.profileDir } : {}),
       };
-      if (!wait) {
-        // Do not pass SW_HIDE to launched apps: GUI programs such as Chromium-based game launchers honor the
-        // initial show state and stay invisible (or quit). The child session desktop is off-screen anyway.
-        const child = spawn(cmd, { shell: true, cwd, env, detached: true, stdio: 'ignore', windowsHide: false });
-        child.unref();
-        return { ok: true, exitCode: 0, stdout: '', stderr: '', ...meta };
-      }
-      const timeoutMs = Math.max(1000, Math.min(600000, Number(params?.timeout || 30) * 1000));
-      return new Promise((resolve) => {
-        exec(cmd, { cwd, env, timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
-          resolve({
-            ok: !err,
-            exitCode: err && typeof err.code === 'number' ? err.code : (err ? -1 : 0),
-            stdout: String(stdout || '').slice(-10000),
-            stderr: String(stderr || '').slice(-5000),
-            ...meta,
-          });
-        });
-      });
     },
     closeSessionApps: async (params) => {
       // Gracefully close user applications strictly within THIS Child Session (WM_CLOSE via CloseMainWindow,
@@ -574,7 +560,7 @@ function createChildSessionAgentServer({
         `@{ ok = $true; sessionId = $curSid; closed = $closed } | ConvertTo-Json -Compress`,
       ].filter(Boolean).join(' ');
       return new Promise((resolve) => {
-        execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, encoding: 'utf8', timeout: waitMs + 6000 }, (_err, stdout) => {
+        execFile('powershell.exe', ['-NoProfile', '-Command', ps], { env: windowsPowerShellEnv(), windowsHide: true, encoding: 'utf8', timeout: waitMs + 6000 }, (_err, stdout) => {
           try {
             const parsed = JSON.parse(String(stdout || '').trim());
             resolve(parsed);
@@ -979,7 +965,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       "$s.Description = 'MeoAssistant Child Session Agent (headless node wrapper, exits outside child/RDP session)';",
       '$s.Save();',
     ].join(' ');
-    const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, encoding: 'utf8' });
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], { env: windowsPowerShellEnv(), windowsHide: true, encoding: 'utf8' });
     if (r.status !== 0) {
       throw new Error(`安装子会话启动项失败: ${(r.stderr || r.stdout || '').trim()}`);
     }
@@ -1479,6 +1465,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     const ps = `Start-Process -FilePath '${exe.replace(/'/g, "''")}' -ArgumentList @(${argListPs}) -Verb RunAs -WindowStyle Hidden`;
     return new Promise((resolve) => {
       execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], {
+        env: windowsPowerShellEnv(),
         windowsHide: true,
         timeout: 15000,
       }, (err) => {
@@ -1701,6 +1688,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
           client_width: Number(imported.width || res.width || 0),
           client_height: Number(imported.height || res.height || 0),
           title: res.title || '',
+          ...captureSource(res),
           backend: 'child_session',
         };
       },
@@ -1713,6 +1701,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
           width: Number(imported.width || res.width || 0),
           height: Number(imported.height || res.height || 0),
           title: res.title || '',
+          ...captureSource(res),
           backend: 'child_session',
         };
       },

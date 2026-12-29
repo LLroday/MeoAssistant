@@ -13,8 +13,8 @@
 ## [Unreleased]
 
 ### 新增能力
-- **子会话忙碌时排队等待**：自动任务的子会话步骤遇到子会话正被其他任务占用时，改为等待对方结束再启动，不再立即失败。等待上限为子会话配置 `busyWaitMinutes`（默认 240 分钟，`0` = 不等待），可在子会话工作区「子会话忙碌时：」调整；等待中的步骤名会显示正在等待的任务（GAP-130）。
-- **繁体中文界面 OCR**：新增环境变量 `MEO_OCR_TEXT_VARIANT=zh-Hans`（把 OCR 结果按字转为简体，依赖 `opencc-js`）与 `MEO_OCR_DEFAULT_PROFILE=fast|accurate`（替换隐式 `auto` 默认档位）；设置了但转换未生效时，会在 `readiness` 中以 `ocr_text_variant` 降级项披露（GAP-131）。
+- **子会话忙碌时排队等待**：自动任务的子会话步骤遇到子会话正被其他任务占用时，改为等待对方结束再启动，不再立即失败。等待上限为子会话配置 `busyWaitMinutes`（默认 240 分钟，`0` = 不等待），可在子会话工作区「子会话忙碌时：」调整；等待中的步骤名会显示正在等待的任务（GAP-152）。
+- **繁体中文界面 OCR**：新增环境变量 `MEO_OCR_TEXT_VARIANT=zh-Hans`（把 OCR 结果按字转为简体，依赖 `opencc-js`）与 `MEO_OCR_DEFAULT_PROFILE=fast|accurate`（替换隐式 `auto` 默认档位）；设置了但转换未生效时，会在 `readiness` 中以 `ocr_text_variant` 降级项披露（GAP-153）。
 - **子会话预览窗**：默认「仅观看」模式，防止鼠标经过时误操作；预览隐藏或关闭时自动静音子会话内应用。
 
 ### 缺陷修复
@@ -28,6 +28,51 @@
 - 截屏失败时只静默返回空结果，现会输出包含原因的警告日志。
 - 子会话忙碌时被拒绝的启动请求仍计入运行数，导致空闲策略（自动登出等）不再触发；现仅在任务真正启动后计数。
 - 路线录制会把小地图短暂认错位置的跳点存进路线；现于停止录制时剔除，并在保存提示中显示数量（被剔除的点保留在路线文件 `meta.jumpFilter`）。
+
+---
+
+## [1.2.1] - 2026-12-29
+
+### 后台采集来源与源帧新鲜度保障（GAP-147 · GAP-149）
+
+- **后台窗口探测诚实化（`probe_window_background`）**：明确区分画面采样与输入验证，统一返回 `input_tested: false` 并保留候选通道提示（自动兼容旧版原生助手结果），杜绝仅凭单次 PrintWindow 非黑帧误判后台输入兼容或自动切回前台。
+- **采集来源溯源与源帧新鲜度（`source_frame` / `readiness.capture`）**：窗口采集、扫描及蓝图 `vision.screenshot` / `vision.multi_check` / `vision.detect_state` 统一透出 `requested_backend`、`effective_backend`、`fallback_reason`、`hdr_to_sdr` 与 `source_frame`（`session`、`seq`、`timestamp_ms`、`age_ms`、`reused`、`cold_start`）；WGC 过期旧帧限时刷新且最多重建会话一次，重复帧不推进 `roi_diff` / `wait_stable` / `detect_state` / 反应器 / 哨兵证据计数，设置页与 `get_ai_status` 被动展示最近一次采集状态。
+
+### 后台点击模拟激活控制与投递回执（GAP-150）
+
+- **全链路统一 `activate` 与投递回执**：脚本 `meo.click(x, y, { mode: "background_msg", activate: false })`、蓝图 `input.click` 节点（新增 `activate` 属性与 `receipt` 输出引脚）及 MCP `explore_action` / `probe_action_effect` 统一支持按需关闭后台模拟激活消息，并在 `get_handoff_context` 暴露 `capabilities.background_click_probe` 供 stdio 传输前置校验。
+- **可核验回执与防误补点**：`winhelper` 校验每次 `PostMessageW` 返回值并在异常时释放按键，回执显式返回 `posted`、`effect: "unverified"`、`rootHwnd`、`targetHwnd` 及前后前台窗口/光标采样；`input.click_until` 与探针在回执未知时直接停止而不换通道重试，新增经典配方 `background_click_once`。
+
+### Android 多屏设备定位、通道复用与原生二进制图像导入（GAP-148 · GAP-151）
+
+- **Android 多屏设备绑定与同帧检测（`window.device` / `probe_adb_target` / `meo.device.createBackend("adb", ...)`）**：显式按 `serial`、`packageName`、`userId`（可选 `activity` / `taskId` / `displayId` / `physicalId`）核验活动与视口映射，支持本机 ADB server（`transport: "server"`）复用、同项目回环渲染适配器（`frameSource: "adapter"`）、单帧批量 `scan` 与分段计时 `timing`，以及父进程生命周期/输入租约托管；资源包导出自动清理设备绑定与适配器本地启动字段并将最低引擎版本提升至 `1.2.1`。
+- **原生二进制附件图像导入（`import_capture`）**：`winhelper` 新增单读取器 `FrameWire` 定长二进制附件协议（上限 32 MiB、待导入队列 64 MiB、`trim_memory` 自动回收暂存缓冲），按原生进程自动协商 `import_backend: "binary"`（旧版自动回退 `base64` 并在状态中标明降级），大幅降低同帧导入与 JSON 解析开销。
+
+---
+
+## [1.2.0] - 2026-12-29
+
+### 通用实时感知与声明式视觉管线（GAP-141）
+
+- **声明式可组合视觉预处理管线（`meo.vision.runPipeline`）**：在原生 `MeoVisionPro` 中新增 12 种通用图像预处理算子（`rgb_range` / `hsv_range` / `ring_mask` / `grayscale` / `invert` / `blur` / `threshold` / `adaptive_threshold` / `canny` / `morphology` / `scale` / `pad`）与 6 类输出头（`mask_ratio` / `color_rects` / `profile_1d` 含 OpenCV 一维 DFT / `match_template` / `match_best_template` / `ocr`），支持由外部流程自由配置特异 UI 识别逻辑，引擎零游戏特化。
+- **单次 IPC 批量多模板匹配（`meo.vision.matchTemplates`）**：单帧 ROI 一次跨进程调用完成 N 张模板比对与 Top-K 排序，并保持模板池「256 条 + 64MB 字节预算」双上限受控。
+
+### 模块化脚本与后台常驻并行伴侣（GAP-142 · GAP-143）
+
+- **MeoScript 受控模块化加载器（`meo.require`）**：在隔离 Worker 内支持项目级 CommonJS `.js`/`.json` 模块加载（限定 `data/user-data/scripts/`，支持嵌套相对路径、循环依赖安全防护与单次运行内缓存，严格拦截路径逃逸与系统模块）；`.meobundle.json` 导出自动递归打包传递依赖模块。
+- **常驻哨兵并行触发器组（`meo.rt.runSentinelGroup`）**：新增单帧共享采帧总线（Frame Hub）+ 批扫复用 + `frame.memo` 缓存 + 优先级输入租约安全抢占（抢占时自动释放冲突键鼠）+ 基于 Win32 `GetLastInputInfo`（自注入键鼠时间戳过滤）的 `humanYieldMs` 人工输入让权守卫（`meo.lastInputAgeMs`）+ 独立触发器运行时热开关（`POST /api/runs/:id/sentinel-toggle`）。
+
+### 原生 WGC 遮挡采集、目标进程静音、控件写入与高速网页流（GAP-144 · GAP-145）
+
+- **纯 COM WinRT WGC 窗口捕获（`captureMode: "wgc"` / `"wgc_hdr"`）**：在 `winhelper` 中零第三方依赖接入 `Windows.Graphics.Capture`，支持被其他窗口遮挡的 DX11/DX12/浏览器窗口高帧率抓帧与原生 `Scan()`，支持 DWM 客户区裁切与 `trim_memory` 空闲释放。
+- **WASAPI 目标进程自动静音（`meo.audio.setProcessMute` / `getProcessMute`）**：基于 `IAudioSessionManager2` + `ISimpleAudioVolume` 按 PID 控制目标进程静音，并挂载于父进程运行清理钩子确保任务结束或急停时自动恢复原静音状态。
+- **原生控件写入动作（`meo.ui.controlAction`）**：双轨支持现代 UIA Pattern（`Invoke` / `Value` / `ExpandCollapse` / `SelectionItem`）与传统 Win32/WinForms 控件（`CB_SETCURSEL+CBN_SELCHANGE` / `WM_SETTEXT` / `BM_CLICK` 及 `#32770` 子对话框），提供 `invoke` / `select_item` / `set_value` / `list_items` 四类操作。
+- **高帧率 CDP Screencast 帧流（`captureMode: "screencast"`）**：升级 `src/engine/cdp.js` 支持 `Page.startScreencast` 持续热帧缓冲与自动 Ack，任务结束或中止时自动调用 `Page.stopScreencast` 释放。
+
+### 选项缩略图与自动任务多配置预设（GAP-146）
+
+- **选项条目缩略图预览**：`options.js` 与 `OptionForm` / `Select` 支持通过 `asset` 字段安全渲染素材库缩略图，`.meobundle.json` 导出自动采集选项及候选项引用的缩略图素材。
+- **AutoTask 多配置预设（`profiles[]` / `active_profile`）**：支持在同一条自动任务队列下维护多套命名配置预设（覆写运行环境及各步骤开关/参数/重复次数），支持 `POST /api/auto-tasks/:id/profile` 一键切换与单次运行/预演定向指定 `profile`，100% 向下兼容旧任务。
 
 ---
 

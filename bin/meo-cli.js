@@ -14,11 +14,9 @@
  */
 
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { checkConnectionArg, resolveConnection, createToolTransport } = require('./runtime-connection');
 const { TOOL_SCHEMAS } = require('../src/backend/tools');
-
-const ROOT_DIR = path.resolve(__dirname, '..');
 
 function printHelp() {
   const lines = [
@@ -34,7 +32,7 @@ function printHelp() {
     '  --save-images <dir>    Decode image_base64 / image fields to <dir> and replace with file paths',
     '  --api <url>            Override MeoAssistant API base URL (default: auto-discover .runtime-session.json)',
     '  --token <token>        Override API auth token',
-    '  --data-dir <dir>       Override data directory for .runtime-session.json discovery',
+    '  --data-dir <dir>       Bind to the active .runtime-session.json in this directory (no port fallback)',
     '  --timeout <ms>         HTTP timeout in milliseconds (default: 120000)',
     '  --pretty               Pretty-print JSON output',
     '  -h, --help             Show this help message',
@@ -60,6 +58,7 @@ function parseCliArgs(argv) {
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
+    checkConnectionArg(a, argv[i + 1]);
     if (a === '-h' || a === '--help') opts.help = true;
     else if (a === '--stdin') opts.stdin = true;
     else if (a === '--pretty') opts.pretty = true;
@@ -77,38 +76,6 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-function candidateSessionFiles(explicitDataDir) {
-  if (explicitDataDir) {
-    return [path.join(path.resolve(explicitDataDir), '.runtime-session.json')];
-  }
-  const files = [path.join(ROOT_DIR, 'data', '.runtime-session.json')];
-  const appData = process.env.APPDATA || (process.platform === 'win32' ? path.join(os.homedir(), 'AppData', 'Roaming') : '');
-  if (appData) {
-    files.push(path.join(appData, '妙妙助手', 'data', '.runtime-session.json'));
-    files.push(path.join(appData, 'meo-assistant', 'data', '.runtime-session.json'));
-  }
-  return files;
-}
-
-function resolveConnection(opts) {
-  let best = null;
-  let bestMtime = 0;
-  for (const fp of candidateSessionFiles(opts.dataDir)) {
-    try {
-      if (!fs.existsSync(fp)) continue;
-      const st = fs.statSync(fp);
-      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      if (parsed && typeof parsed === 'object' && st.mtimeMs >= bestMtime) {
-        best = parsed;
-        bestMtime = st.mtimeMs;
-      }
-    } catch { /* ignore */ }
-  }
-  const api = (opts.api ? opts.api.replace(/\/+$/, '') : '')
-    || (best?.baseUrl ? String(best.baseUrl).replace(/\/+$/, '') : 'http://127.0.0.1:8737');
-  const token = opts.token || (best?.token ? String(best.token) : '');
-  return { api, token };
-}
 
 async function readStdinText() {
   return new Promise((resolve, reject) => {
@@ -152,7 +119,12 @@ function extractAndSaveImages(obj, saveDir, prefix = 'shot') {
 }
 
 async function main() {
-  const opts = parseCliArgs(process.argv.slice(2));
+  let opts;
+  try { opts = parseCliArgs(process.argv.slice(2)); }
+  catch (e) {
+    process.stderr.write(`${e.message}\n`);
+    process.exit(2);
+  }
   if (opts.help || !opts.tool) {
     printHelp();
     process.exit(opts.help ? 0 : 1);
@@ -189,18 +161,9 @@ async function main() {
     }
   }
 
-  const { api, token } = resolveConnection(opts);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
   try {
-    const headers = { 'Content-Type': 'application/json' };
-    if (token) headers['X-Meo-Token'] = token;
-    const resp = await fetch(`${api}/api/tools/execute`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ name: opts.tool, args: args || {} }),
-      signal: controller.signal,
-    });
+    const send = createToolTransport(opts);
+    const resp = await send('/api/tools/execute', JSON.stringify({ name: opts.tool, args }), AbortSignal.timeout(opts.timeoutMs));
     const textBody = await resp.text();
     let parsed = null;
     try { parsed = JSON.parse(textBody); } catch { parsed = { ok: false, raw: textBody }; }
@@ -211,13 +174,11 @@ async function main() {
     process.stdout.write(`${JSON.stringify(payload, null, opts.pretty ? 2 : 0)}\n`);
     if (!resp.ok || payload?.ok === false) process.exit(1);
   } catch (e) {
-    const msg = e?.name === 'AbortError'
-      ? `请求超时 (>${opts.timeoutMs}ms): ${api}`
-      : `无法连接妙妙助手服务 (${api}): ${e.message || e}`;
+    const msg = e?.name === 'TimeoutError'
+      ? `请求超时 (>${opts.timeoutMs}ms)`
+      : `妙妙助手后端请求失败，${e.message || e}`;
     process.stderr.write(`${msg}\n`);
     process.exit(3);
-  } finally {
-    clearTimeout(timer);
   }
 }
 

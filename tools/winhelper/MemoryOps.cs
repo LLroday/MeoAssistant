@@ -65,6 +65,12 @@ internal static partial class Program
             dxgiActive = (_dxgiDevice != IntPtr.Zero || _dxgiStaging != IntPtr.Zero || _dxgiReuseBuf != null);
         }
 
+        bool wgcActive;
+        lock (WgcLock)
+        {
+            wgcActive = (_wgcSession != IntPtr.Zero || _wgcD3dDevice != IntPtr.Zero || _wgcStaging != IntPtr.Zero || _wgcReuseBuf != null);
+        }
+
         bool dibActive;
         lock (FastDibLock)
         {
@@ -98,6 +104,8 @@ internal static partial class Program
             "sourceImageByteLimit", MaxSourceImageBudgetBytes,
             "templateByteLimit", MaxTemplateBudgetBytes,
             "scanScratchBytes", _scanBgraScratch == null ? 0 : _scanBgraScratch.Length,
+            "importScratchBytes", _importScratch == null ? 0 : _importScratch.Length,
+            "importScratchLimit", ImportScratchLimit,
             "scanBufferGrows", _scanBufferGrows,
             "roiDiffCount", RoiDiffSlots.Count,
             "roiDiffBytes", _roiDiffBytes,
@@ -109,12 +117,14 @@ internal static partial class Program
             "shmSlotLimit", MaxShmSlots,
             "shmByteLimit", MaxShmBytes,
             "dxgiActive", dxgiActive,
+            "wgcActive", wgcActive,
             "dibActive", dibActive
         );
     }
 
     private static Dictionary<string, object> TrimMemoryRpc(Dictionary<string, object> p)
     {
+        _importScratch = null;
         int keepCaptures = Math.Max(0, GetInt(p, "keepCaptures", 0));
         bool clearCaches = GetBool(p, "clearCaches", false);
         bool clearFftCache = GetBool(p, "clearFftCache", true);
@@ -148,11 +158,13 @@ internal static partial class Program
         int clearedSourceImages = clearCaches ? ClearSourceImageCache() : 0;
         int clearedShm = 0;
         bool releasedDxgi = false;
+        bool releasedWgc = false;
 
         if (releaseCaptureDevices)
         {
             clearedShm = ReleaseIdleShmSlots();
             releasedDxgi = ReleaseIdleDxgi();
+            releasedWgc = ReleaseIdleWgc();
             ReleaseIdleFastDib();
             ReleaseRealtimeScratchBuffers();
             ReleaseGuideNavScratch();
@@ -209,6 +221,7 @@ internal static partial class Program
             "clearedSourceImages", clearedSourceImages,
             "clearedShmSlots", clearedShm,
             "releasedDxgi", releasedDxgi,
+            "releasedWgc", releasedWgc,
             "beforeManagedBytes", beforeManaged,
             "afterManagedBytes", afterManaged,
             "beforePrivateBytes", beforePrivate,

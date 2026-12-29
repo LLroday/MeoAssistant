@@ -3,6 +3,13 @@
 const { taskFields, taskRunFields, tableFields } = require('../../shared/auto-task-contract');
 const { acceptanceRulesSchema } = require('../../shared/acceptance');
 const { STATIC_SCAN_KINDS } = require('../../shared/scan-contract');
+const probeClickFields = {
+  input_mode: { type: 'string', enum: ['foreground', 'background_msg'], description: '默认 foreground 会占用所在桌面的前台。仅本机 click 可显式用 background_msg，必须绑定目标并给出 x、y。不主动聚焦、不切前台补点。action.receipt 记录投递和前后采样。' },
+  activate: { type: 'boolean', description: '仅本机 background_msg 点击，默认 true。false 关闭模拟激活消息。核对 action.receipt 的 posted、targetHwnd、foregroundChanged、cursorChanged。入队或画面变化不能证明业务响应，效果未确认时禁止重发。参阅 background_click_once 配方。' },
+};
+const { adbOptionsSchema } = require('../../shared/adb-contract');
+const adbProbeFields = Object.fromEntries(Object.entries(adbOptionsSchema.properties)
+  .filter(([k]) => !['adbPath', 'frameSource', 'adapterId'].includes(k)));
 const staticChecks = {
   type: 'array',
   description: '每条规则须启用并有唯一 id，使用 {id,kind,...} 或 {id,when:{kind,...}}。静态类型 ' +
@@ -72,7 +79,7 @@ const flowCoordinateOptions = {
 
 const TOOL_SCHEMAS = [
   schema('get_engine_guide', '获取妙妙助手引擎核心开发指南（必读：5步标准建流闭环、三层数据模型、本机前台穿透 vs Windows 子会话、跨分辨率虚拟坐标空间、视觉成本分级与自愈护栏）。', {
-    topic: { type: 'string', description: '可选主题：all（默认全部）/ quickstart / execution_modes / coord_space / data_layers / vision_hierarchy / error_recovery' },
+    topic: { type: 'string', description: '可选主题：all（默认全部）/ quickstart / execution_modes / devices / coord_space / data_layers / vision_hierarchy / error_recovery' },
   }),
   schema('search_sdk', '按关键词或分类查询 MeoScript 全部 meo.* SDK 接口的精确函数签名、参数说明、返回值、代码示例与避坑提示（严禁凭记忆编造 meo.* 方法）。', {
     query: { type: 'string', description: '支持完整名称精确检索（区分 meo.Box 与 meo.box），或搜索关键词（如 "子会话" / "withSession" / "卡条" / "ocr" / "readNumber" / "followRoute"，留空返回全量）' },
@@ -83,7 +90,7 @@ const TOOL_SCHEMAS = [
     mode: { type: 'string', description: '可选模式过滤：blueprint / script' },
   }),
   schema('get_recipe', '获取指定经典配方的完整可运行模板（含 options、params、target 参考分辨率、完整节点连线或 MeoScript 代码），可直接作为 build_flow 或 create_script_flow 的样板。', {
-    id: { type: 'string', description: '配方 ID（如 state_machine_loop / verified_click_retry / high_freq_reactor / card_grid_scanner / scheduled_cycle_runner / cross_session_coop / spatial_route_nav）' },
+    id: { type: 'string', description: '配方 ID（如 state_machine_loop / background_click_once / verified_click_retry / high_freq_reactor / card_grid_scanner / scheduled_cycle_runner / cross_session_coop / spatial_route_nav）' },
   }, ['id']),
   schema('list_node_types', '列出可用节点类型、端口与参数定义。可按分类筛选（流程控制/鼠标键盘/图像识别/数据运算/AI 智能/窗口系统/文件与网络）。', {
     category: { type: 'string', description: '可选分类过滤，如 图像识别 / 鼠标键盘 / 流程控制' },
@@ -209,7 +216,12 @@ const TOOL_SCHEMAS = [
     reason: { type: 'string', description: '本次修改原因说明（用于历史快照记录）' },
     ops: {
       type: 'array',
-      description: '操作列表，每项 op 可为 add_node / update_node / delete_node / connect / delete_edge / set_variable / delete_variable / set_options / set_params / reclassify_config / set_script / update_flow',
+      minItems: 1,
+      items: {
+        type: 'object', additionalProperties: true,
+        properties: { op: { type: 'string' }, type: { type: 'string', description: '兼容旧写法，优先使用 op' } },
+      },
+      description: '直接传操作对象数组，例如 [{"op":"set_script","script":"return 1"}]。不要把单条操作编码成字符串。op 可为 add_node / update_node / delete_node / connect / delete_edge / set_variable / delete_variable / set_options / set_params / reclassify_config / set_script / update_flow',
     },
   }, ['flow_id', 'ops']),
   schema('move_flow', '移动任务流到指定项目/文件夹，或修改其类型（main/sub/tool）与标签。', {
@@ -243,7 +255,7 @@ const TOOL_SCHEMAS = [
   schema('update_flow_settings', '更新任务流的运行设置（settings，含 execution_mode: local|child_session、input_mode、防遮挡穿透 occlusion_policy、拟人化 humanize、CDP 地址等）、supports_child_session、AI 监督配置或中断监视器。', {
     flow_id: { type: 'string', description: '任务流 ID' },
     supports_child_session: { type: 'boolean', description: '可选：是否支持 Windows 子会话后台运行' },
-    settings: { type: 'object', description: '运行设置（如 execution_mode: local|child_session, input_mode: foreground|cdp|background_msg, occlusion_policy: penetrate_msg|topmost_raise|skip_error|ignore, humanize: { mode: inherit|off|light|medium|heavy|custom, ... }, cdp_endpoint, step_delay_ms, capture_mode, node_timeout）' },
+    settings: { type: 'object', description: '运行设置（如 execution_mode: local|child_session, input_mode: foreground|cdp|background_msg, occlusion_policy: penetrate_msg|topmost_raise|skip_error|ignore, humanize: { mode: inherit|off|light|medium|heavy|custom, ... }, cdp_endpoint, step_delay_ms, capture_mode: auto|fast_screen|dxgi|wgc|wgc_hdr|screencast|background|bitblt|printwindow|screen, node_timeout）' },
     supervisor: { type: 'object', description: '流程级 AI 监督覆写配置' },
     watchers: { type: 'array', description: '中断监视器列表' },
   }, ['flow_id']),
@@ -428,6 +440,7 @@ const TOOL_SCHEMAS = [
     execution_mode: { type: 'string', description: '可选：local（本机主桌面，默认）或 child_session（Windows 子会话桌面）' },
   }),
   schema('explore_action', '【实机交互式探索探针】在建流前对目标窗口执行单步试探操作（capture 截屏 / click 点开菜单并自动返回 click_effect 前后差分验效 / key 按键 / combo 组合键 / drag 拖拽 / scroll 滚轮 / wait 等待）并自动回传操作后的高清画面、参考客户区尺寸、可选坐标校准网格（grid_overlay）及全图 OCR 文字与精确坐标框。', {
+    ...probeClickFields,
     window_title: { type: 'string', description: '目标窗口标题（去尾空格精确匹配优先，再部分匹配；执行交互动作时必填以防误点其他软件）' },
     class_name: { type: 'string', description: '可选：窗口类名消歧（如 UnrealWindow），防止同名浏览器/IDE 标签页撞标题' },
     process_name: { type: 'string', description: '可选：进程名消歧（不含 .exe 亦可）' },
@@ -513,7 +526,10 @@ const TOOL_SCHEMAS = [
     image_base64: { type: 'string', description: '可选：直接基于已有截图的 base64 裁剪，免去重复截屏' },
     include_preview: { type: 'boolean', description: '是否返回裁剪后的预览图块（默认 true）' },
   }, ['asset_name', 'region']),
-  schema('probe_action_effect', '【高频动作-效果因果探针】对目标窗口执行单次候选操作（key / hold_key / combo / click / mouse_button / hold_mouse / move_relative / noop），并以 5~30 FPS 连续抓取动作前/中/后画面，自动量化全图与关注区域(watch_regions)的像素变化曲线、首次响应延迟(onset_ms)、峰值变化时间(peak_ms)及可选传感器(sensors)前后状态翻转，1 秒实证某按键/操作是否真正有效，杜绝盲写无效键。', {
+  schema('probe_action_effect', '【动作效果探针】执行单次操作，以 5~30 FPS 目标频率采集操作后画面，与基准帧比较全图和关注区域差分、首次变化时间及传感器状态。effect_detected 仅代表检测到变化，业务结果需另验。默认前台，后台试点须明确指定 input_mode。', {
+    ...probeClickFields,
+    focus: { type: 'boolean', description: '前台操作默认先聚焦，false 只跳过聚焦，不会改为后台。background_msg 禁止设置 true。' },
+    capture_mode: { type: 'string', description: '本机前台默认 fast_screen。后台点击默认 background，支持 background / wgc / wgc_hdr / bitblt / printwindow。查看 baseline_source 和 timeline 的实际来源，skipped_reused_frames 为跳过的重复帧数。' },
     window_title: { type: 'string', description: '目标窗口标题（部分匹配）' },
     class_name: { type: 'string', description: '可选：窗口类名精确消歧（如 UnrealWindow），自动排除 IDE/自身窗口' },
     process_name: { type: 'string', description: '可选：进程名消歧' },
@@ -547,7 +563,7 @@ const TOOL_SCHEMAS = [
     pre_ms: { type: 'number', description: '事件前置关键帧提前毫秒数（默认 300）' },
     post_ms: { type: 'number', description: '事件后置关键帧延后毫秒数（默认 300）' },
     track_keys: { type: 'array', items: { type: 'string' }, description: '可选：监听的键鼠按键列表（默认含 mouse_left/mouse_right/shift/space/q/e/r/f/v/1-4/wasd）' },
-    capture_mode: { type: 'string', enum: ['fast_screen','fast','dxgi','screen','auto','background','printwindow','bitblt'], description: '默认 fast_screen。前五种模式要求前台，未指定窗口标题时先将目标置前。' },
+    capture_mode: { type: 'string', enum: ['fast_screen','fast','dxgi','wgc','wgc_hdr','screen','auto','background','printwindow','bitblt'], description: '默认 fast_screen。前五种模式中 wgc/wgc_hdr 支持遮挡窗口捕获，其余要求前台；未指定窗口标题时先将目标置前。' },
     record_audio: { type: 'boolean', description: '是否同步开启 WASAPI 进程级音频回环并保存对齐的 audio.wav（默认 true）' },
     audio_mode: { type: 'string', description: '音频抓取模式：auto（默认，优先进程独占回环，自动回退系统回环）/ process / system' },
   }),
@@ -605,14 +621,15 @@ const TOOL_SCHEMAS = [
     metrics: { type: 'object', description: '可选：额外或直接传入的候选指标键值对' },
     lower_is_better: { type: 'array', items: { type: 'string' }, description: '可选：额外指定“越低越好”的指标名数组' },
   }, ['baseline_id']),
-  schema('probe_window_background', '检测指定目标窗口的后台截屏与后台输入兼容性（检测 PrintWindow 画面是否黑帧、渲染子句柄类名，并推荐 background_msg / cdp / foreground）。', {
+  schema('probe_window_background', '只读检查窗口最小化状态、中心子窗口类名与 PrintWindow 黑帧特征。print_window_ok 不证明截到目标内容。未测试后台输入（input_tested=false），recommended_mode 仅为候选，不能据此自动改用前台输入。', {
     window_title: { type: 'string', description: '窗口标题（支持部分匹配）' },
     hwnd: { type: 'number', description: '可选：直接指定窗口句柄' },
   }),
+  schema('probe_adb_target', '只读探测 Android 设备。留空列出本机 ADB 设备，提供 serial、packageName、userId 一起核实活动、任务与屏幕映射。不会发送触控。详见 devices 主题及 window.device 节点。', adbProbeFields),
   schema('list_cdp_targets', '列出浏览器 CDP 调试端口中可用的网页/云游戏标签页，用于配置 input_mode="cdp"、cdp_endpoint、cdp_target。实时控制校验页面和主帧身份，cursor_state 仅支持 expectPointerLocked。', {
     endpoint: { type: 'string', description: 'CDP 地址，默认 http://127.0.0.1:9222' },
   }),
-  schema('capture_screenshot', '截取目标窗口客户区画面并保存；include_image=true 时一并返回图片内容，支持可选 grid_overlay 坐标校准网格与 class_name/process_name 防误截消歧。', {
+  schema('capture_screenshot', '截取目标窗口客户区画面并保存；include_image=true 时一并返回图片内容，支持可选 grid_overlay 坐标校准网格与 class_name/process_name 防误截消歧。capture 包含 requested_backend、effective_backend、fallback_reason、hdr_to_sdr 和 source_frame。WGC 截图可回退到 PrintWindow，reused 帧不作新证据。', {
     window_title: { type: 'string', description: '窗口标题（支持部分匹配，留空表示当前前台窗口）' },
     class_name: { type: 'string', description: '可选：窗口类名精确消歧（如 UnrealWindow），默认自动排除 IDE 与自身窗口' },
     process_name: { type: 'string', description: '可选：进程名消歧' },
@@ -630,7 +647,7 @@ const TOOL_SCHEMAS = [
     project: { type: 'string', description: '可选：按项目 ID 过滤（空或 all 表示全部，unassigned 表示未归属）' },
     usage: { type: 'string', description: '可选：按引用状态过滤：all / in_use / unused / knowledge_only' },
   }),
-  schema('get_ai_status', '检查妙妙助手当前 AI 模型、本地 ONNX/WinRT OCR 与视觉内核就绪状态。请核对 readiness.degradations、ocr_shm_enabled 及 match_backend。', {}),
+  schema('get_ai_status', '检查妙妙助手当前 AI 模型、本地 ONNX/WinRT OCR 与视觉内核就绪状态。请核对 readiness.degradations、ocr_shm_enabled 及 match_backend。readiness.capture 为最近一次本机采集的实际来源、降级原因和源帧信息，空值表示尚未观测。readiness.adb 含最近设备操作的 effective_backend、capture_backend、import_backend、timing 及独立就绪状态。', {}),
   schema('get_child_session_status', '查询 Windows 子会话隔离桌面连接状态、会话 ID、分辨率配置与预览状态。', {}),
   schema('connect_child_session', '主动连接并确保 Windows 子会话代理就绪（支持指定分辨率/帧率/是否显示预览），连接后即可在子会话静默探索或运行任务流。', {
     resolution: { type: 'string', description: '可选：分辨率，如 1920x1080 / 1600x900 / 1280x720' },
@@ -656,6 +673,24 @@ const TOOL_SCHEMAS = [
     hwnd: { type: 'integer', minimum: 1 }, process_id: { type: 'integer', minimum: 1 },
     max_results: { type: 'integer', minimum: 1, maximum: 100 },
   }, ['hwnd']),
+  schema('ui_control_action', '对本机指定 HWND 的原生桌面控件执行操作（invoke 触发按钮 / list_items 枚举列表 / select_item 选中下拉项 / set_value 写输入框），双轨支持现代 UIA 与传统 Win32/WinForms 及 #32770 模态子对话框。', {
+    hwnd: { type: 'integer', minimum: 1, description: '目标窗口句柄 HWND（通过 list_windows 获取）' },
+    process_id: { type: 'integer', minimum: 1, description: '可选：目标进程 PID 二次校验' },
+    action: { type: 'string', enum: ['invoke', 'select_item', 'set_value', 'list_items'], description: '控件动作类型' },
+    automationId: { type: 'string', description: '可选：UIA AutomationId' },
+    name: { type: 'string', description: '可选：控件名称/显示文本' },
+    controlType: { type: 'string', description: '可选：Button / ComboBox / Edit 等' },
+    className: { type: 'string', description: '可选：原生窗口类名，支持 * 通配符' },
+    value: { type: 'string', description: 'set_value 写入文本，或 select_item 按文本匹配项' },
+    index: { type: 'integer', minimum: 0, description: 'select_item 按 0 基序号选中项' },
+    matchIndex: { type: 'integer', minimum: -1, description: '命中多个控件时显式消歧下标，默认 -1 拒绝歧义' },
+    includeChildDialogs: { type: 'boolean', description: '是否同步扫描同进程可见 #32770 子对话框（默认 false）' },
+  }, ['hwnd', 'action']),
+  schema('toggle_sentinel_trigger', '对正在运行中的哨兵并行触发器组（meo.rt.runSentinelGroup）实时热切换单个触发器的启停状态，不中断主运行。', {
+    run_id: { type: 'string', description: '运行中的任务流 run_id' },
+    trigger_id: { type: 'string', description: '哨兵组内触发器的唯一 id' },
+    enabled: { type: 'boolean', description: 'true 启用，false 暂停该触发器' },
+  }, ['run_id', 'trigger_id', 'enabled']),
   schema('review_bundle_export', '导出审查，恰选一个范围，返回去重图片和风险位置。指定 image_sha256 可查看单个原图，可能含个人信息，请先核实权限。', {
     ...bundleScope, image_sha256: {type:'string'},
   }),
@@ -675,7 +710,7 @@ const TOOL_SCHEMAS = [
   schema('undo_bundle', '仅经用户确认后回滚最近一次导入。导入后发生新修改时拒绝覆盖。', {
     rollback_id: { type: 'string' }, confirm: { type: 'boolean' },
   }, ['rollback_id', 'confirm']),
-  schema('get_handoff_context', '省略 flow_id 核对本机实例。指定后读取目标、限制、未决事项、当前修订最近验收通过记录和下一项检查。不启动运行。', { flow_id: { type: 'string' } }),
+  schema('get_handoff_context', '省略 flow_id 核对本机实例。capabilities.background_click_probe=true 表示当前运行器支持后台点击探针，不能证明目标应用会响应。指定 flow_id 后读取目标、限制、未决事项、当前修订最近验收通过记录和下一项检查。不启动运行。', { flow_id: { type: 'string' } }),
   schema('table_batch', '将本地 CSV/JSON 映射到流程。先 preview，再按原参数附 preview_id 创建手动队列。不自动运行。导出用 task_id。', tableFields, ['action']),
   schema('list_auto_tasks', '列出任务队列和当前状态。include_schedule=true 同时预判未来 24 小时的占用冲突。', { include_schedule: { type: 'boolean' } }),
   schema('create_auto_task', '创建一个「自动任务队列」（可将多个已验收的主/子任务流编排为一条龙顺序队列，配置运行环境 local/child_session/follow_flow、定时触发器、失败重试与收尾通知/关机动作）。', {
@@ -688,10 +723,14 @@ const TOOL_SCHEMAS = [
   schema('delete_auto_task', '删除指定自动任务。', {
     task_id: { type: 'string', description: '自动任务 ID' },
   }, ['task_id']),
-  schema('run_auto_task', '建议先 plan_only=true 只读预演。补跑需使用预演返回的最新 plan_id 和逐项核实决定。实跑 wait=true 时等待完成。', {
+  schema('run_auto_task', '建议先 plan_only=true 只读预演。补跑需使用预演返回的最新 plan_id 和逐项核实决定。实跑 wait=true 时等待完成。支持通过 profile 指定本次使用的命名预设。', {
     task_id: { type: 'string', description: '自动任务 ID' },
     ...taskRunFields,
   }, ['task_id']),
+  schema('set_auto_task_profile', '切换指定自动任务队列当前激活的命名配置预设（active_profile）；传空字符串恢复基础默认配置。', {
+    task_id: { type: 'string', description: '自动任务 ID（autotask_xxxx）' },
+    profile_id: { type: 'string', description: '预设 ID 或名称；传空字符串 "" 恢复基础默认配置' },
+  }, ['task_id', 'profile_id']),
   schema('generate_flow_from_demo', '从已录制示教的动作和视觉信号生成可编辑蓝图。默认只预览，候选规则仍待验证。可另选独立示教复测。不会执行。', {
     demo_id: { type: 'string' }, name: { type: 'string' },
     steps: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'object', required: ['event_idx', 'sensor'], properties: {
@@ -1054,7 +1093,8 @@ const MUTATING = new Set([
   'complete_agent_task', 'submit_review_result', 'promote_collection_item', 'save_extracted_config',
   'start_live_debug', 'record_debug_round', 'complete_live_debug',
   'save_asset_from_capture', 'connect_child_session', 'start_demo_recording', 'stop_demo_recording', 'save_baseline_benchmark',
-  'create_auto_task', 'update_auto_task', 'delete_auto_task', 'run_auto_task',
+  'create_auto_task', 'update_auto_task', 'delete_auto_task', 'run_auto_task', 'set_auto_task_profile',
+  'ui_control_action', 'toggle_sentinel_trigger',
   'create_ui_graph', 'update_ui_graph', 'delete_ui_graph', 'upsert_ui_screen', 'save_ui_screen_ref', 'merge_ui_screens', 'delete_ui_screen', 'upsert_ui_edge', 'delete_ui_edge', 'start_ui_graph_recording', 'stop_ui_graph_recording',
 ]);
 

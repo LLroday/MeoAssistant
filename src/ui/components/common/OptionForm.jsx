@@ -4,7 +4,7 @@ import {
   Plus, Trash2, ChevronDown, ChevronRight, CheckSquare, Square, GripVertical,
 } from 'lucide-react';
 import { Select } from './Select.jsx';
-import { evalShowIf } from '../../../shared/options.js';
+import { evalShowIf, assetThumbnailUrl } from '../../../shared/options.js';
 import { strategyFields, strategyValues } from '../../../shared/catalog-extension.js';
 import CatalogBar from './CatalogBar.jsx';
 import PlanListField from './PlanListField.jsx';
@@ -176,6 +176,15 @@ function PriorityListField({
               <span className={`rank-badge ${idx === 0 && on ? 'top' : ''}`}>#{idx + 1}</span>
               <label className="priority-check">
                 <input type="checkbox" checked={on} onChange={() => toggle(idx)} />
+                {assetThumbnailUrl(it.asset) && (
+                  <img
+                    src={assetThumbnailUrl(it.asset)}
+                    alt=""
+                    className="meo-opt-thumb"
+                    loading="lazy"
+                    onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                  />
+                )}
                 <span className="priority-name">{it.name}</span>
                 <span className={`enable-chip ${on ? 'on' : 'off'}`}>{on ? toggleLabelOn : toggleLabelOff}</span>
               </label>
@@ -351,6 +360,15 @@ function StrategyListField({
                 <span className={`rank-badge ${idx === 0 && on ? 'top' : ''}`}>#{idx + 1}</span>
                 <label className="priority-check">
                   <input type="checkbox" checked={on} onChange={() => updateItem(idx, { enabled: !on })} />
+                  {assetThumbnailUrl(it.asset) && (
+                    <img
+                      src={assetThumbnailUrl(it.asset)}
+                      alt=""
+                      className="meo-opt-thumb"
+                      loading="lazy"
+                      onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                    />
+                  )}
                   <span className="priority-name">{it.name}</span>
                   <span className={`enable-chip ${on ? 'on' : 'off'}`}>{on ? '已启用' : '已跳过'}</span>
                 </label>
@@ -532,11 +550,16 @@ export default function OptionForm({
             const hit = (opt.choices || []).find((c) => String(c.value) === raw);
             setVal(opt.key, hit ? hit.value : raw);
           }}
-        >
-          {(opt.choices || []).map((c) => (
-            <option key={String(c.value)} value={String(c.value)}>{c.label || String(c.value)}</option>
-          ))}
-        </Select>
+          options={(opt.choices || []).map((c) => ({
+            value: String(c.value),
+            label: c.label || String(c.value),
+            icon: c.icon || undefined,
+            color: c.color || undefined,
+            badge: c.badge || undefined,
+            description: c.description || undefined,
+            thumb: assetThumbnailUrl(c.asset) || undefined,
+          }))}
+        />
       );
     }
     if (opt.type === 'boolean') {
@@ -615,7 +638,18 @@ export default function OptionForm({
               return (
                 <div key={opt.key} className={`option-item ${isWide ? 'full-width' : ''}`} title={opt.help || ''}>
                   <label className="option-label">
-                    <span>{opt.label || opt.key}</span>
+                    <span className="row gap-6">
+                      {assetThumbnailUrl(opt.asset) && (
+                        <img
+                          src={assetThumbnailUrl(opt.asset)}
+                          alt=""
+                          className="meo-opt-thumb"
+                          loading="lazy"
+                          onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                        />
+                      )}
+                      <span>{opt.label || opt.key}</span>
+                    </span>
                     {opt.help && <span className="option-help">{opt.help}</span>}
                   </label>
                   {renderControl(opt)}

@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
+const { checkConnectionArg, createToolTransport } = require('./runtime-connection');
 const readline = require('node:readline');
 const { TOOL_SCHEMAS } = require('../src/backend/tools');
 const {
@@ -14,13 +12,12 @@ const {
 } = require('../src/shared/sdk-registry');
 const pkg = require('../package.json');
 
-const ROOT_DIR = path.resolve(__dirname, '..');
-
 function parseArgs(argv) {
   let api = process.env.MEO_ASSISTANT_API || '';
   let token = process.env.MEO_API_TOKEN || '';
   let dataDir = process.env.MEO_ASSISTANT_DATA || '';
   for (let i = 0; i < argv.length; i += 1) {
+    checkConnectionArg(argv[i], argv[i + 1]);
     if (argv[i] === '--api' && argv[i + 1]) {
       api = argv[i + 1];
       i += 1;
@@ -32,51 +29,10 @@ function parseArgs(argv) {
       i += 1;
     }
   }
-  return {
-    explicitApi: api ? api.replace(/\/+$/, '') : '',
-    explicitToken: token,
-    explicitDataDir: dataDir ? path.resolve(dataDir) : '',
-  };
+  return { api, token, dataDir };
 }
 
-const CLI_OPTS = parseArgs(process.argv.slice(2));
-
-function candidateSessionFiles() {
-  if (CLI_OPTS.explicitDataDir) {
-    return [path.join(CLI_OPTS.explicitDataDir, '.runtime-session.json')];
-  }
-  const files = [path.join(ROOT_DIR, 'data', '.runtime-session.json')];
-  const appData = process.env.APPDATA || (process.platform === 'win32' ? path.join(os.homedir(), 'AppData', 'Roaming') : '');
-  if (appData) {
-    files.push(path.join(appData, '妙妙助手', 'data', '.runtime-session.json'));
-    files.push(path.join(appData, 'meo-assistant', 'data', '.runtime-session.json'));
-  }
-  return files;
-}
-
-function discoverRuntimeSession() {
-  let best = null;
-  let bestMtime = 0;
-  for (const fp of candidateSessionFiles()) {
-    try {
-      if (!fs.existsSync(fp)) continue;
-      const st = fs.statSync(fp);
-      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      if (parsed && typeof parsed === 'object' && st.mtimeMs >= bestMtime) {
-        best = parsed;
-        bestMtime = st.mtimeMs;
-      }
-    } catch { /* ignore */ }
-  }
-  return best;
-}
-
-function resolveConnection() {
-  const session = discoverRuntimeSession();
-  const api = CLI_OPTS.explicitApi || (session?.baseUrl ? String(session.baseUrl).replace(/\/+$/, '') : 'http://127.0.0.1:8737');
-  const token = CLI_OPTS.explicitToken || (session?.token ? String(session.token) : '');
-  return { api, token };
-}
+let send;
 
 function writeJson(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
@@ -90,43 +46,39 @@ function errorReply(id, code, message) {
   return { jsonrpc: '2.0', id, error: { code, message } };
 }
 
-async function postToolOnce(conn, name, args) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (conn.token) headers['X-Meo-Token'] = conn.token;
-  // Share the desktop's bounded 140 MiB preview endpoint. All other tools
-  // retain the smaller general-purpose request limit.
-  const preview = name === 'preview_bundle';
-  return fetch(conn.api + (preview ? '/api/bundles/preview' : '/api/tools/execute'), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(preview ? {bundle: args?.bundle} : { name, args: args || {} }),
-    signal: AbortSignal.timeout(180000),
-  });
-}
-
 async function postTool(name, args) {
-  let conn = resolveConnection();
   try {
-    let resp = await postToolOnce(conn, name, args);
-    // If Electron desktop restarted with a new per-boot token, re-discover and retry once
-    if (resp.status === 401 && !CLI_OPTS.explicitToken) {
-      conn = resolveConnection();
-      resp = await postToolOnce(conn, name, args);
-    }
+    send ||= createToolTransport(parseArgs(process.argv.slice(2)));
+    // Only preview accepts the desktop's larger request limit.
+    const preview = name === 'preview_bundle';
+    // Older desktop versions ignore the route and actively focus the target.
+    const needsBackgroundProbe = ['explore_action', 'probe_action_effect'].includes(name)
+      && (args?.activate !== undefined || args?.mode !== undefined
+        || [args?.input_mode, args?.inputMode].some(value => value !== undefined && value !== 'foreground'));
+    const resp = await send(
+      preview ? '/api/bundles/preview' : '/api/tools/execute',
+      JSON.stringify(preview ? {bundle: args?.bundle} : { name, args: args || {} }),
+      AbortSignal.timeout(180000),
+      needsBackgroundProbe ? 'background_click_probe' : '',
+    );
     const text = await resp.text();
     if (!resp.ok) {
       return { ok: false, error: `后端返回 HTTP ${resp.status}: ${text.slice(0, 500)}` };
     }
-    return JSON.parse(text);
+    try { return JSON.parse(text); }
+    catch { return { ok: false, error: '后端返回格式异常，请核对实例和操作记录。' }; }
   } catch (e) {
-    return {
-      ok: false,
-      error: `无法连接妙妙助手（Meo Assistant）后端 (${conn.api})：${e.message || e}。请先启动妙妙助手桌面端或后端服务。`,
-    };
+    return { ok: false, error: `妙妙助手后端请求失败，${e.message || e}` };
   }
 }
 
 const MCP_RESOURCES = [
+  {
+    uri: 'meo://guide/devices',
+    name: '设备绑定、后台采集及输入回执',
+    description: 'ADB 多屏来源、渲染适配器、同帧检测与释放方式。',
+    mimeType: 'text/markdown',
+  },
   {
     uri: 'meo://guide/overview',
     name: '妙妙助手引擎核心开发指南',
@@ -201,6 +153,10 @@ const MCP_PROMPTS = [
 ];
 
 function readResourceContent(uri) {
+  if (uri === 'meo://guide/devices') {
+    const section = ENGINE_GUIDE_SECTIONS.find(s => s.id === 'devices');
+    return { uri, mimeType: 'text/markdown', text: section.content };
+  }
   if (uri === 'meo://guide/overview') {
     const md = ENGINE_GUIDE_SECTIONS.map((s) => `## ${s.title}\n${s.summary}\n\n${s.content}`).join('\n\n---\n\n');
     return { uri, mimeType: 'text/markdown', text: `# 妙妙助手（Meo Assistant）闭源引擎开发指南\n\n${md}` };
@@ -354,7 +310,7 @@ function buildPromptMessages(name, args = {}) {
             type: 'text',
             text: [
               `请将任务流 ${args.flow_id || ''} 适配为支持 Windows 子会话真后台与跨分辨率缩放：`,
-              '1. 调用 get_flow 检查是否设置了 reference_width/height、supports_child_session、以及是否误用旧版 background_msg。',
+              '1. 调用 get_flow 检查 reference_width/height、supports_child_session 和实际输入通道。需要本机后台时参考 get_recipe({id:"background_click_once"})，核实窗口、回执和预期效果。禁止切换通道补点。',
               '2. 调用 get_child_session_status 查看当前子会话环境，必要时调用 get_recipe({ id: "cross_session_coop" }) 参考跨会话写法。',
               '3. 通过 update_flow / update_flow_settings 补全参考分辨率并将输入通道切回推荐前台穿透（子会话内自动隔离运行），最后 validate_flow 验收。',
             ].join('\n'),
@@ -367,6 +323,8 @@ function buildPromptMessages(name, args = {}) {
 }
 
 const MCP_INSTRUCTIONS = [
+  '【本机后台点击】探针默认前台。需要后台时仅对可撤销操作使用 explore_action 或 probe_action_effect，明确传 action="click"、execution_mode="local"、input_mode="background_msg"、activate=false、hwnd、x、y。先看 get_recipe({id:"background_click_once"})。脚本用 meo.click(x,y,{mode:"background_msg",activate:false})，蓝图 input.click 的通道是 inputMode。posted 仅表示入队，核对实际子窗口、焦点与光标，另验目标状态。效果不明禁止重发。',
+  'Android 多屏设备先用 probe_adb_target 只读核验。参见 get_engine_guide({topic:"devices"})、window.device 及 meo.device.createBackend。用 get_ai_status 的 readiness.adb 查看分段耗时及图像导入降级。回执未知时不得补发。',
   '妙妙助手（Meo Assistant）通用 Windows 桌面自动化引擎与本机 Agent 协作工作台。',
   '先查 get_handoff_context、get_engine_guide、search_sdk、list_recipes、get_recipe 和 list_node_types。task_lifecycle 含示教、验收、补跑、实时策略和调度。generate_flow_from_demo 先预览，run_auto_task 用 plan_only:true，核实 get_run_report.acceptance 后再结案。回归使用 compare_flow_offline，图谱适配用 adapt_ui_graph 的 preview，升级先 preview_bundle，控件用 inspect_ui_controls，表格用 table_batch。',
   '分享先用 review_bundle_export 逐图检查，默认不带路线。核实图片和遮挡范围再用 export_bundle 保存到本机。导入大包可用 preview_bundle。',
@@ -377,6 +335,7 @@ const MCP_INSTRUCTIONS = [
   '【实机盯屏自愈闭环】当用户要求“实机调试/盯屏审查/一直修到跑通”时，禁止只做静态阅读，更禁止只看纯文本日志盲跑！应先隔离验收底层 2D 导航/进本底座再叠上层业务；调用 start_live_debug → run_flow → watch_run(include_screenshot=true) 亲眼看图，15~20 秒未进入预期画面立刻止损修复，严禁盲等超时或用无脑 else{按ESC} 兜底！',
   '【模糊需求自主探索建流】面对“帮我弄一个 XX 一条龙自动任务”等无前置流程的模糊需求时，严禁盲猜坐标！请先调 get_engine_guide({ topic: "fuzzy_discovery" })，再按「环境侦察 → 3~5 题澄清拆模块 → explore_action 实机探索 + inspect_screen_region 实测采样 + evaluate_scan_on_capture 离线批量校验阈值/网格矩阵 + save_asset_from_capture 无损切图 → 逐模块建流(含 flow.spec)并 start_live_debug 盯屏验收 → create_auto_task 编排一条龙」闭环交付。',
   '离线评测使用 test_vision_offline，仅提交启用且 id 唯一的静态视觉条件，核对 checks_requested、checks_evaluated 和 evaluated_ids。网格需 grid.assertions（tag 加 matched_count 或 min_matches/max_matches）。invalid_samples、缺少参考图或检测模型降级都不能作为放行依据，先检查 get_ai_status 和 get_ocr_status。eval_flow_snippet 用 flow_id 和 capture_name 回放，meo.findImage 使用 list_assets 的原始文件名。roi_diff 需要连续帧，同名槽在当前运行内有效。',
+  '窗口采集先查 get_ai_status 的 readiness.capture。meo.capture 和 meo.scan 返回 requested_backend、effective_backend、fallback_reason、hdr_to_sdr 及 source_frame。WGC 窗口截图可能回退 PrintWindow，WGC 扫描失败即报错。多帧确认须同一 session、更新的 seq、reused=false，timestamp_ms 为系统相对毫秒时间。',
   '【目录同步】sync_catalog 只支持明确项目。先展示差异，确认后携带 preview_id 和 confirm=true。',
   '【并发编辑】用 get_flow 读取 revision，作为 expected_revision 传给 apply_ops、update_flow、validate_flow 或 run_flow。版本冲突须重新读取并核对变更。',
   '【来源守卫】fast_screen 默认核验本机或来源子会话前景。CDP 请用 list_cdp_targets 绑定目标，按页面及主帧标识校验，导航后重新采样。不得以缺信号代替通过。',
@@ -476,9 +435,6 @@ async function handleMessage(msg) {
   if (id === undefined || id === null) return null;
   return errorReply(id, -32601, `Unknown method: ${method}`);
 }
-
-const initConn = resolveConnection();
-process.stderr.write(`[meo-assistant-mcp] API = ${initConn.api}${initConn.token ? ' (authenticated)' : ''}\n`);
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {

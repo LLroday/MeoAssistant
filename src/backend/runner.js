@@ -2,8 +2,10 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { exec, spawn } = require('node:child_process');
+const { runProgramCommand } = require('../engine/program');
 const winhelper = require('../engine/winhelper');
+const { captureSource, sameCaptureSource, nextObservation } = require('../engine/capture-source');
+const { assertCheckResults } = require('../shared/scan-contract');
 const { createScanScope } = require('../engine/scan-scope');
 const visionBackend = require('../engine/vision-backend');
 const cdp = require('../engine/cdp');
@@ -17,7 +19,8 @@ const { resolveWindowTitleExpr } = require('../engine/window-target');
 const { effectiveOptions, effectiveParams, splitOverrides } = require('../shared/options');
 const { createMockCaptureBackend } = require('../engine/mock-capture');
 const { computeCoordScale, toPhysicalPoint, toLogicalPoint, toPhysicalRegion, toLogicalOcrLines } = require('../engine/coord-space');
-const { StopRun } = require('../engine/primitives');
+const { StopRun, isStopError, sdkSleep } = require('../engine/primitives');
+const { clickReceipt, postBackgroundClick, probeClickRoute, probeClickTargetError } = require('./background-click');
 const { createRunAdmission } = require('./run-admission');
 const { createAcceptanceSnapshot, trackArtifact, finishAcceptance, createRunAcceptanceStore } = require('./run-acceptance');
 const { resolveProbeWindow } = require('./probe-window');
@@ -741,6 +744,10 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         if (cs || run.record.dry_run) throw new Error('只支持本机实跑读取窗口控件');
         return require('./ui-automation').inspectUiControls(args, { signal });
       },
+      async uiControlAction(args, signal) {
+        if (cs || run.record.dry_run) throw new Error('只支持本机实跑操作原生窗口控件');
+        return require('./ui-automation').performUiControlAction(args, { signal });
+      },
       async windowInfo(hwnd) {
         const res = cs ? await cs.windowInfo(hwnd) : await winhelper.call('window_info', { hwnd });
         if (res && res.title) run.stats.last_window_title = res.title;
@@ -764,7 +771,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
           return false;
         }
       },
-      async captureClient(hwnd, mode, region = '') {
+      async captureClient(hwnd, mode, region = '', options = {}) {
         const t0 = Date.now();
         try {
           if (run.mockCapture) {
@@ -780,7 +787,8 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
           // instead of slow PrintWindow (20-45ms) that also risks DX12/Vulkan black frames.
           if (cs && (effMode === 'background' || effMode === 'auto')) effMode = 'fast_screen';
           const hdrToSdr = Boolean(cfgSettings.hdr_to_sdr || effMode === 'wgc_hdr' || effMode === 'hdr');
-          const params = { hwnd, mode: effMode, hdrToSdr };
+          const params = { hwnd, mode: effMode, hdrToSdr: hdrToSdr || Boolean(options.hdrToSdr) };
+          if (options.hdrExposure != null) params.hdrExposure = options.hdrExposure;
           if (region) params.region = region;
           const res = cs
             ? await cs.capture(params)
@@ -789,11 +797,20 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
           if (res && res.title) run.stats.last_window_title = res.title;
           if (res && res.captureId) trackRunCapture(run, res.captureId);
           return res;
-        } catch (e) {
+        } catch (err) {
+          if (isStopError(err) || /^wgc/.test(mode) || /WGC/.test(err.message)) throw err;
           // Report why: callers only see a null capture.
-          emitEvent(run, { type: 'log', level: 'warn', message: `截屏失败（${cs ? 'child_session' : 'local'} · hwnd=${hwnd}）：${e?.message || e}` });
+          emitEvent(run, { type: 'log', level: 'warn', message: `截屏失败（${cs ? 'child_session' : 'local'} · hwnd=${hwnd}）：${err?.message || err}` });
           return null;
         }
+      },
+      async releaseDeviceCaptures(ids) {
+        if (run.mockCapture || !winhelper.isRunning() || run.captureGeneration !== winhelper.restartCount()) return;
+        const owned = new Set(run.recentCaptureIds || []);
+        const releasing = ids.filter(id => owned.has(id));
+        if (releasing.includes(run.lastCaptureId)) run.lastCaptureId = 0;
+        run.recentCaptureIds = (run.recentCaptureIds || []).filter(id => !releasing.includes(id));
+        await Promise.all(releasing.map(captureId => winhelper.call('release_capture', { captureId }, 3000)));
       },
       async captureFull(hwnd, mode) {
         const t0 = Date.now();
@@ -802,8 +819,10 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
             ? await cs.captureFull({ hwnd, mode: mode || 'auto' })
             : await winhelper.call('capture_full', { hwnd, mode: mode || 'auto' }, 30000);
           recordCaptureTiming(run, Date.now() - t0);
+          if (res?.captureId) trackRunCapture(run, res.captureId);
           return res;
-        } catch {
+        } catch (err) {
+          if (isStopError(err) || /^wgc/.test(mode) || /WGC/.test(err.message)) throw err;
           return null;
         }
       },
@@ -835,6 +854,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
               sentTemplateKeys.add(c.templateKey);
             }
           }
+          if (res?.captureId && !params.captureId) trackRunCapture(run, res.captureId);
           recordCaptureTiming(run, res?.capture_ms ?? (Date.now() - t0));
           return res;
         } catch (e) {
@@ -848,6 +868,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
                 sentTemplateKeys.add(c.templateKey);
               }
             }
+            if (res?.captureId && !params.captureId) trackRunCapture(run, res.captureId);
             recordCaptureTiming(run, res?.capture_ms ?? (Date.now() - t0));
             return res;
           }
@@ -926,7 +947,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
             message: `检测到上方遮挡窗口${res.occluder ? `「${res.occluder}」` : ''}，已自动穿透投递到目标窗口`,
           });
         }
-        return res;
+        return res?.mode === 'background_msg' ? clickReceipt(res, true, params.hwnd) : res;
       },
       async mouseMove(x, y, duration, opts = null) {
         const params = { x, y, duration, hwnd: opts?.hwnd || 0 };
@@ -973,6 +994,10 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         if (cs) return cs.cursorState(opts);
         return winhelper.call('cursor_state', opts || {}, 4000);
       },
+      async lastInputInfo() {
+        if (cs && typeof cs.lastInputInfo === 'function') return cs.lastInputInfo();
+        return winhelper.call('last_input_info', {}, 2500);
+      },
       async audioStart(opts = {}) {
         return winhelper.call('audio_start', opts || {}, 8000);
       },
@@ -991,6 +1016,29 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
       async audioCheck(method, opts = {}) {
         return winhelper.call(String(method || 'audio_rms_spike'), opts || {}, 5000);
       },
+      async audioSetProcessMute(opts = {}) {
+        const res = await winhelper.call('audio_set_process_mute', opts || {}, 5000);
+        if (res?.ok && res.found && res.pid > 0 && opts?.autoRestore !== false) {
+          const pid = Number(res.pid);
+          const prevMuted = Boolean(res.previousMuted);
+          const prevVolume = typeof res.previousVolume === 'number' ? res.previousVolume : undefined;
+          run.runtime.registerRunEndHook(`process_mute:${pid}`, async () => {
+            try {
+              return await winhelper.call('audio_set_process_mute', {
+                pid,
+                muted: prevMuted,
+                ...(prevVolume !== undefined ? { volume: prevVolume } : {}),
+              }, 4000);
+            } catch (e) {
+              return { ok: false, error: e?.message || String(e) };
+            }
+          }, `恢复进程 ${pid} 音量`);
+        }
+        return res;
+      },
+      async audioGetProcessMute(opts = {}) {
+        return winhelper.call('audio_get_process_mute', opts || {}, 5000);
+      },
       async drag(x1, y1, x2, y2, duration, button, meta = null) {
         const params = { x1, y1, x2, y2, duration, button };
         if (meta && meta.hwnd) params.hwnd = meta.hwnd;
@@ -1006,13 +1054,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         return res;
       },
       async bgClick(hwnd, x, y, button, double, hold, opts = null) {
-        const params = { hwnd, x, y, button, double, hold, activate: true };
-        if (opts && opts.hoverSteps) params.hoverSteps = opts.hoverSteps;
-        if (opts && opts.fast) params.fast = true;
-        if (opts && opts.settleMs !== undefined && opts.settleMs >= 0) params.settleMs = opts.settleMs;
-        if (opts && opts.doubleGapMs > 0) params.doubleGapMs = opts.doubleGapMs;
-        if (cs) return cs.bgClick(hwnd, x, y, button, double, hold, opts || {});
-        return winhelper.call('bg_click', params);
+        return postBackgroundClick(winhelper, cs, hwnd, x, y, button, double, hold, opts);
       },
       async bgMove(hwnd, x, y, duration) {
         if (cs) return cs.bgMove(hwnd, x, y, duration);
@@ -1240,23 +1282,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         if (cs && typeof cs.runProgram === 'function') {
           return cs.runProgram({ command: cmd, cwd, wait, timeout });
         }
-        const env = { ...process.env, MEO_EXECUTION_MODE: 'local' };
-        if (!wait) {
-          const child = spawn(cmd, { shell: true, cwd, env, detached: true, stdio: 'ignore', windowsHide: true });
-          child.unref();
-          return { ok: true, exitCode: 0, stdout: '', stderr: '', session: 'local' };
-        }
-        return new Promise((resolve) => {
-          exec(cmd, { cwd, env, timeout: timeout * 1000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
-            resolve({
-              ok: !err,
-              exitCode: err && typeof err.code === 'number' ? err.code : (err ? -1 : 0),
-              stdout: String(stdout || '').slice(-10000),
-              stderr: String(stderr || '').slice(-5000),
-              session: 'local',
-            });
-          });
-        });
+        return runProgramCommand(cmd, { cwd, wait, timeout });
       },
       async hudUpdate(text, opts = null) {
         run.usedHud = true;
@@ -1814,6 +1840,31 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     return true;
   }
 
+  function toggleSentinelTrigger(runId = '', triggerId = '', enabled = true) {
+    const tid = String(triggerId || '').trim();
+    if (!tid) return { ok: false, error: '缺少 trigger_id' };
+    const id = runId || activeRunId;
+    const run = id ? runs.get(id) : currentRun();
+    if (!run || !['running', 'paused'].includes(run.record.status)) {
+      return { ok: false, error: '目标运行不存在或未处于活跃状态' };
+    }
+    const key = `sentinel.${tid}.enabled`;
+    const val = Boolean(enabled);
+    run.runtime.variables[key] = val;
+    if (run.runtime._varPushListeners) {
+      for (const fn of run.runtime._varPushListeners) {
+        try { fn(key, val); } catch { /* ignore */ }
+      }
+    }
+    queueBroadcastEvent({
+      type: 'sentinel_toggle',
+      run_id: run.record.run_id,
+      trigger_id: tid,
+      enabled: val,
+    });
+    return { ok: true, run_id: run.record.run_id, trigger_id: tid, enabled: val };
+  }
+
   async function triggerHotkeyAction(action, combo = '') {
     const act = String(action || '').trim().toLowerCase();
     let ok = false;
@@ -1870,7 +1921,14 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
   });
 
   async function probeWindow({ hwnd = 0, window_title = '' } = {}) {
-    return winhelper.call('probe_window', { hwnd: Number(hwnd) || 0, title: String(window_title || '') }, 15000);
+    const result = await winhelper.call('probe_window', { hwnd: Number(hwnd) || 0, title: String(window_title || '') }, 15000);
+    if (!result?.ok || typeof result.input_tested === 'boolean') return result;
+    // Older helpers inferred input compatibility from a single screenshot. Both HTTP and MCP use this result.
+    return {
+      ...result,
+      input_tested: false,
+      note: '旧版探测未测试后台输入。非黑帧也可能不含目标内容。候选通道仅供参考，探测不会自动切换到前台。',
+    };
   }
 
   async function captureCdpScreenshot(flow) {
@@ -1901,7 +1959,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     }
     const cap = await winhelper.call('capture_client', {
       hwnd: info.hwnd,
-      mode: configStore.getSettings().capture_mode || 'auto',
+      mode: ex.captureMode || configStore.getSettings().capture_mode || 'auto',
       encode: true,
       maxWidth: 1200,
       format: 'jpeg',
@@ -1943,6 +2001,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         client_height: info.client_height,
       },
       capture: {
+        ...captureSource(cap),
         name: saved.name,
         width: cap.encodedWidth || cap.width,
         height: cap.encodedHeight || cap.height,
@@ -2372,6 +2431,8 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
       ? 'child_session'
       : 'local';
     const action = String(opts.action || 'capture').trim().toLowerCase();
+    const route = probeClickRoute(opts, action, mode);
+    if (route.error) return { ok: false, error: route.error };
     if (!['capture', 'click', 'key', 'combo', 'drag', 'scroll', 'wait'].includes(action)) {
       return { ok: false, error: `不支持的探索动作: ${action}（支持 capture/click/key/combo/drag/scroll/wait）` };
     }
@@ -2413,6 +2474,10 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
       if (!res.found) resolveErr = res.error || '';
     }
 
+    if (route.background) {
+      const error = probeClickTargetError(win, Math.round(opts.x), Math.round(opts.y), reqHwnd);
+      if (error) return { ok: false, error: resolveErr || error };
+    }
     if (hasFilter && !win && !allowScreen) {
       return {
         ok: false,
@@ -2449,6 +2514,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
 
     const actionDetail = { action };
     let beforeClickCapId = 0;
+    let clickBaseline;
     let clickEffect = null;
     try {
       if (action === 'wait') {
@@ -2456,25 +2522,36 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         await new Promise((r) => setTimeout(r, waitMs));
         actionDetail.waited_ms = waitMs;
       } else if (action !== 'capture') {
-        if (win?.hwnd) {
+        if (!route.background && win?.hwnd) {
           if (bridge) await bridge.focusWindow(win.hwnd).catch(() => {});
           else await winhelper.call('focus_window', { hwnd: win.hwnd }, 5000).catch(() => {});
           await new Promise((r) => setTimeout(r, 120));
         }
         if (action === 'click') {
-          if (mode === 'local' && win?.hwnd && !opts.skip_click_effect) {
+          if (mode === 'local' && win?.hwnd && (route.background || !opts.skip_click_effect)) {
             const pre = await winhelper.call('capture_client', {
               hwnd: win.hwnd,
-              mode: configStore.getSettings().capture_mode || 'auto',
+              mode: route.background ? 'background' : configStore.getSettings().capture_mode || 'auto',
               encode: false,
-            }, 8000).catch(() => null);
-            if (pre?.captureId > 0) beforeClickCapId = Number(pre.captureId);
+            }, 8000).catch(e => {
+              if (isStopError(e) || route.background) throw e;
+              return null;
+            });
+            if (pre?.captureId > 0) {
+              beforeClickCapId = Number(pre.captureId);
+              clickBaseline = captureSource(pre);
+            }
+            if (route.background && (!beforeClickCapId || pre.width !== win.client_width || pre.height !== win.client_height)) {
+              throw new Error('未取得尺寸匹配的后台基准帧，已取消点击');
+            }
           }
           const { sx, sy } = toScreen(opts.x, opts.y);
           const btn = String(opts.button || 'left');
           const double = Boolean(opts.double);
           const hold = Math.max(0.02, Math.min(2, Number(opts.hold || 0.06)));
-          if (bridge) await bridge.click(sx, sy, { button: btn, double, hold });
+          if (route.background) {
+            actionDetail.receipt = await postBackgroundClick(winhelper, null, win.hwnd, Math.round(opts.x), Math.round(opts.y), btn, double, hold, { activate: opts.activate });
+          } else if (bridge) await bridge.click(sx, sy, { button: btn, double, hold });
           else await winhelper.call('click', { x: sx, y: sy, button: btn, double, hold }, 8000);
           actionDetail.client = { x: Math.round(Number(opts.x) || 0), y: Math.round(Number(opts.y) || 0) };
           actionDetail.screen = { x: sx, y: sy };
@@ -2518,9 +2595,13 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
           try {
             const post = await winhelper.call('capture_client', {
               hwnd: win.hwnd,
-              mode: configStore.getSettings().capture_mode || 'auto',
+              mode: route.background ? 'background' : configStore.getSettings().capture_mode || 'auto',
               encode: false,
-            }, 8000).catch(() => null);
+            }, 8000).catch(e => {
+              if (isStopError(e) || route.background) throw e;
+              return null;
+            });
+            if (route.background && !post?.captureId) clickEffect = { ok: false, changed: null, error: '后台点击后采样失败，请核对目标状态，勿补点' };
             if (post?.captureId > 0) {
               afterCapId = Number(post.captureId);
               const cw = Math.max(1, Number(post.width || win.client_width || 1920));
@@ -2534,11 +2615,15 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
               const rh = Math.max(1, Math.min(ch - ry, half * 2));
               const localRegion = `${rx},${ry},${rw},${rh}`;
               try {
+                if (route.background && (post.width !== win.client_width || post.height !== win.client_height || !nextObservation(clickBaseline, post))) {
+                  throw new Error('前后采样尺寸、来源不一致或没有新帧');
+                }
                 const [locDiff, globDiff] = await Promise.all([
                   winhelper.call('region_diff', { captureId: beforeClickCapId, otherCaptureId: afterCapId, region: localRegion }, 5000),
                   winhelper.call('region_diff', { captureId: beforeClickCapId, otherCaptureId: afterCapId, region: '' }, 5000),
                 ]);
-                const localMeanDiff = Math.round(Number(locDiff?.meanDiff || 0) * 100) / 100;
+                if (!Number.isFinite(locDiff?.meanDiff) || !Number.isFinite(globDiff?.meanDiff)) throw new Error('无有效差分样本');
+                const localMeanDiff = Math.round(Number(locDiff.meanDiff) * 100) / 100;
                 const globalMeanDiff = Math.round(Number(globDiff?.meanDiff || 0) * 100) / 100;
                 const changed = localMeanDiff >= 2.0 || globalMeanDiff >= 1.2;
                 clickEffect = {
@@ -2552,6 +2637,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
                   }),
                 };
               } catch (diffErr) {
+                if (isStopError(diffErr)) throw diffErr;
                 clickEffect = {
                   ok: false,
                   changed: null,
@@ -2563,15 +2649,32 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
             }
           } finally {
             if (beforeClickCapId > 0) void winhelper.call('release_capture', { captureId: beforeClickCapId }, 2000).catch(() => {});
+            beforeClickCapId = 0;
             if (afterCapId > 0) void winhelper.call('release_capture', { captureId: afterCapId }, 2000).catch(() => {});
           }
         }
       }
     } catch (e) {
       if (beforeClickCapId > 0) void winhelper.call('release_capture', { captureId: beforeClickCapId }, 2000).catch(() => {});
+      if (isStopError(e)) throw e;
       return { ok: false, execution_mode: mode, action: actionDetail, error: `探索操作失败：${e.message || e}` };
     }
 
+    if (route.background) {
+      // Keep the bound HWND. A concurrent foreground/CDP run or a vanished
+      // target must never substitute another screen for the post-click sample.
+      try {
+        const shot = await captureScreenshot('', includeImage, { hwnd: win.hwnd }, {
+          gridOverlay, gridStep, includeOcr, needCleanForOcr: includeOcr, captureMode: 'background',
+        });
+        if (shot?.ok && shot.window?.hwnd !== win.hwnd) throw new Error('后台截图与点击窗口不符');
+        return { ...shot, execution_mode: mode, action: actionDetail, click_effect: clickEffect,
+          reference_width: win.client_width, reference_height: win.client_height };
+      } catch (e) {
+        if (isStopError(e)) throw e;
+        return { ok: false, execution_mode: mode, action: actionDetail, click_effect: clickEffect, error: '后台点击后截图失败，请核实状态，勿补点。' + e.message };
+      }
+    }
     const shot = await captureRunScreenshot('', {
       windowTitle: win?.title || title,
       hwnd: win?.hwnd || reqHwnd || 0,
@@ -2874,11 +2977,16 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
       : 'local';
     const title = String(opts.window_title || opts.windowTitle || '').trim();
     const action = String(opts.action || 'key').trim().toLowerCase();
+    const route = probeClickRoute(opts, action, mode);
+    if (route.error) return { ok: false, error: route.error };
     const observeMs = Math.max(150, Math.min(4000, Number(opts.observe_ms ?? 900)));
     const fps = Math.max(5, Math.min(30, Number(opts.fps ?? 15)));
     const diffThreshold = Math.max(0.2, Math.min(80, Number(opts.diff_threshold ?? 2.5)));
     const includeKeyframes = opts.include_keyframes !== false;
-    const captureMode = mode === 'child_session' ? 'auto' : String(opts.capture_mode || 'fast_screen').trim().toLowerCase();
+    const captureMode = mode === 'child_session' ? 'auto' : String(opts.capture_mode || (route.background ? 'background' : 'fast_screen')).trim().toLowerCase();
+    if (route.background && !['background', 'wgc', 'wgc_hdr', 'bitblt', 'printwindow'].includes(captureMode)) {
+      return { ok: false, error: '后台点击仅允许目标窗口采样，请使用 background 或 wgc' };
+    }
 
     const refW = Math.max(0, Math.round(Number(opts.reference_width || 0)));
     const refH = Math.max(0, Math.round(Number(opts.reference_height || 0)));
@@ -2899,6 +3007,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
       ...(opts.exact_title || opts.exactTitle ? { exact_title: true } : {}),
     };
     const hasProbeFilter = Boolean(probeQuery.title || probeQuery.class_name || probeQuery.process_name || probeQuery.hwnd);
+    if (route.background && !hasProbeFilter) return { ok: false, error: '后台点击必须指定目标窗口' };
     const allowIde = Boolean(opts.allow_ide_windows || opts.allowIdeWindows);
     let win = null;
     let probeResolveErr = '';
@@ -2933,6 +3042,10 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     const ch = Number(win.client_height || win.height || 1080);
     const sx = (refW > 0 && cw > 0) ? (cw / refW) : 1;
     const sy = (refH > 0 && ch > 0) ? (ch / refH) : 1;
+    if (route.background) {
+      const error = probeClickTargetError(win, Math.round(opts.x * sx), Math.round(opts.y * sy), opts.hwnd);
+      if (error) return { ok: false, error };
+    }
 
     function scaleRegionStr(rawReg) {
       const parsed = parseExploreRegion(rawReg);
@@ -2976,14 +3089,14 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
       }
       const cap = await winhelper.call('capture_client', { hwnd: win.hwnd, mode: captureMode }, 8000);
       if (!cap || !cap.captureId) throw new Error('目标窗口抓帧失败');
-      return { captureId: Number(cap.captureId), width: Number(cap.width || cw), height: Number(cap.height || ch) };
+      return { captureId: Number(cap.captureId), width: Number(cap.width || cw), height: Number(cap.height || ch), ...captureSource(cap) };
     }
 
     async function releaseId(id) {
       if (id > 0) await winhelper.call('release_capture', { captureId: id }, 3000).catch(() => {});
     }
 
-    if (opts.focus !== false) {
+    if (!route.background && opts.focus !== false) {
       if (bridge) await bridge.focusWindow(win.hwnd).catch(() => {});
       else await winhelper.call('focus_window', { hwnd: win.hwnd }, 4000).catch(() => {});
       await new Promise((r) => setTimeout(r, 90));
@@ -2994,17 +3107,22 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     let lastCapId = 0;
     const heldReleaseFns = [];
     const scanScope = createScanScope(winhelper);
+    const actionDetail = { action };
+    let samplingCapId = 0;
 
     try {
       beforeCap = await grabFrame();
+      if (route.background && (beforeCap.source_frame?.reused || beforeCap.width !== cw || beforeCap.height !== ch)) {
+        throw new Error('基准帧未更新或客户区尺寸不符，已取消点击');
+      }
       let beforeSensors = null;
       if (sensors.length > 0) {
         const scRes = await winhelper.call('scan', scanScope.stamp({ captureId: beforeCap.captureId, checks: sensors }), 8000);
         beforeSensors = scRes?.results || null;
+        if (route.background) assertCheckResults(sensors, beforeSensors, { exact: true, requirePixelCount: true });
       }
 
       const t0 = Date.now();
-      const actionDetail = { action };
 
       // Dispatch candidate action
       if (action === 'key' || action === 'hold_key') {
@@ -3060,7 +3178,9 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         const holdSec = Math.max(0.02, Math.min(1.5, Number(opts.hold_ms ?? 60) / 1000));
         actionDetail.x = lx;
         actionDetail.y = ly;
-        if (bridge) await bridge.click(screenX, screenY, { button: btn, hold: holdSec });
+        if (route.background) {
+          actionDetail.receipt = await postBackgroundClick(winhelper, null, win.hwnd, px, py, btn, false, holdSec, { activate: opts.activate });
+        } else if (bridge) await bridge.click(screenX, screenY, { button: btn, hold: holdSec });
         else await winhelper.call('click', { x: screenX, y: screenY, button: btn, hold: holdSec, hwnd: win.hwnd, occlusionPolicy: 'topmost_raise' }, 8000);
       } else if (action === 'move_relative') {
         const dx = Math.round(Number(opts.dx || 0));
@@ -3088,16 +3208,30 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
       }
 
       const deadline = Date.now() + observeMs;
+      let previous = beforeCap, skipped = 0;
       while (Date.now() <= deadline) {
         const loopStart = Date.now();
         const cur = await grabFrame();
+        samplingCapId = cur.captureId;
+        if (route.background && (!sameCaptureSource(previous, cur) || cur.width !== cw || cur.height !== ch)) {
+          throw new Error('点击后采集来源或客户区尺寸已变化');
+        }
+        if (route.background && !nextObservation(previous, cur)) {
+          skipped++;
+          await releaseId(samplingCapId);
+          samplingCapId = 0;
+          await sdkSleep(null, (intervalMs - (Date.now() - loopStart)) / 1000);
+          continue;
+        }
+        previous = cur;
         const tMs = Date.now() - t0;
 
         const fullDiffRes = await winhelper.call('region_diff', {
           captureId: beforeCap.captureId,
           otherCaptureId: cur.captureId,
-        }, 4000).catch(() => ({ meanDiff: 0 }));
-        const fullDiff = Number(fullDiffRes?.meanDiff || 0);
+        }, 4000);
+        if (!Number.isFinite(fullDiffRes?.meanDiff)) throw new Error('全图差分采样失败');
+        const fullDiff = fullDiffRes.meanDiff;
         if (onsetMs === null && fullDiff >= diffThreshold) onsetMs = tMs;
 
         const roiEntry = {};
@@ -3106,8 +3240,9 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
             captureId: beforeCap.captureId,
             otherCaptureId: cur.captureId,
             region: wr.region,
-          }, 4000).catch(() => ({ meanDiff: 0 }));
-          const rd = Number(rDiffRes?.meanDiff || 0);
+          }, 4000);
+          if (!Number.isFinite(rDiffRes?.meanDiff)) throw new Error('区域差分采样失败 ' + wr.id);
+          const rd = rDiffRes.meanDiff;
           roiEntry[wr.id] = rd;
           const st = roiStats[wr.id];
           if (st.onsetMs === null && rd >= diffThreshold) st.onsetMs = tMs;
@@ -3117,7 +3252,8 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
           }
         }
 
-        timeline.push({ t_ms: tMs, meanDiff: fullDiff, ...(watchRegions.length ? { rois: roiEntry } : {}) });
+        timeline.push({ t_ms: tMs, meanDiff: fullDiff, ...(watchRegions.length ? { rois: roiEntry } : {}),
+          ...(route.background ? captureSource(cur) : {}) });
 
         if (fullDiff > peakFullDiff) {
           if (peakCapId > 0 && peakCapId !== lastCapId) await releaseId(peakCapId);
@@ -3129,17 +3265,20 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
           await releaseId(lastCapId);
         }
         lastCapId = cur.captureId;
+        samplingCapId = 0;
 
         const rem = intervalMs - (Date.now() - loopStart);
-        if (rem > 5) await new Promise((r) => setTimeout(r, rem));
+        if (rem > 5) await sdkSleep(null, rem / 1000);
       }
 
       // Run sensors on peak & final frame for before->after causal comparison
+      if (!timeline.length) throw new Error('没有可验证的动作后采样帧');
       let afterSensors = null;
       const evalCapId = lastCapId || peakCapId;
       if (sensors.length > 0 && evalCapId > 0) {
         const scAfter = await winhelper.call('scan', scanScope.stamp({ captureId: evalCapId, checks: sensors }), 8000);
         afterSensors = scAfter?.results || null;
+        if (route.background) assertCheckResults(sensors, afterSensors, { exact: true, requirePixelCount: true });
       }
 
       const sensorDeltas = [];
@@ -3184,6 +3323,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         window: { title: win.title, hwnd: win.hwnd, client_width: cw, client_height: ch },
         action: actionDetail,
         effect_detected: effectDetected,
+        ...(route.background ? { baseline_source: captureSource(beforeCap), skipped_reused_frames: skipped } : {}),
         diff_threshold: diffThreshold,
         onset_ms: onsetMs,
         peak_ms: peakMs,
@@ -3193,12 +3333,17 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         sensor_deltas: sensorDeltas,
         timeline: timeline.slice(0, 40),
         verdict: effectDetected
-          ? `检测到明确因果响应（首次变化 ${onsetMs ?? peakMs}ms，峰值全图变化 ${Math.max(0, peakFullDiff).toFixed(2)} @ ${peakMs}ms）`
+          ? `检测到画面或传感器变化，需另验目标状态（峰值全图变化 ${Math.max(0, peakFullDiff).toFixed(2)} @ ${peakMs}ms）`
           : `未检测到显著画面或传感器变化（峰值全图变化 ${Math.max(0, peakFullDiff).toFixed(2)} < 阈值 ${diffThreshold}），该按键/操作在当前状态下可能无效`,
         ...(beforeImg ? { before_image_base64: beforeImg, mime: 'image/jpeg' } : {}),
         ...(peakImg ? { peak_image_base64: peakImg } : {}),
       };
+    } catch (e) {
+      if (isStopError(e) || !route.background) throw e;
+      return { ok: false, execution_mode: mode, action: actionDetail, effect_detected: null,
+        error: '后台点击或采样失败，请核对状态，勿补点。' + e.message };
     } finally {
+      if (samplingCapId) await releaseId(samplingCapId);
       for (const rel of heldReleaseFns) {
         try { await rel(); } catch { /* ignore */ }
       }
@@ -3583,7 +3728,9 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     const [ocr, status] = await Promise.all([
       ocrStatus(false).catch(unavailable), visionStatus().catch(unavailable),
     ]);
-    return describeReadiness({ settings, ocr, status });
+    const summary = describeReadiness({ settings, ocr, status, captureStatus: winhelper.captureStatus() });
+    summary.readiness.adb = require('../engine/device-session').deviceStatus();
+    return summary;
   }
 
   async function shutdown() {
@@ -3805,6 +3952,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     activeRuns,
     hasUnfinishedRuns: () => admission.pendingCount > 0 || [...runs.values()].some(run => !run.finalized),
     listRuns,
+    toggleSentinelTrigger,
     probeWindow,
     listCdpTargets: (endpoint = '') => cdp.listTargets(endpoint),
     captureScreenshot,
@@ -3813,6 +3961,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     watchRun,
     getRunPerfProfile,
     listSessionWindows,
+    supportsBackgroundClickProbe: true,
     exploreAction,
     inspectScreenRegion,
     evaluateScanOnCapture,

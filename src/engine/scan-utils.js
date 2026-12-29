@@ -1,6 +1,6 @@
 'use strict';
 
-const { inspectChecks, inspectCompiledCheck, assertCheckResults } = require('../shared/scan-contract');
+const { CAPTURE_MODES, inspectChecks, inspectCompiledCheck, assertCheckResults } = require('../shared/scan-contract');
 const { isStopError } = require('./primitives');
 const { evaluate, isExpr, exprSource } = require('../shared/expr');
 const { num, integer, boolean, text } = require('../shared/util');
@@ -271,6 +271,9 @@ function evalWhen(spec, scanResults, scope) {
 // One route for SDK, watcher, reactor and blueprint checks. Only callers retaining a
 // capture explicitly may request a persistent frame.
 async function scanFrame(ctx, nativeChecks, opts = {}) {
+  if (Object.hasOwn(opts, 'capture_mode')) throw new Error('meo.scan 采集参数请用 mode 或 captureMode');
+  let mode = text(opts.mode || opts.captureMode, ctx.flow?.settings?.capture_mode || ctx.settings?.capture_mode || 'auto').trim().toLowerCase();
+  if (!CAPTURE_MODES.includes(mode)) throw new Error('未知采集模式 ' + mode);
   if (!nativeChecks.length) return { results: {}, capture_ms: 0, total_ms: 0, width: 0, height: 0 };
   const input = ctx.effectiveInputMode?.() || 'foreground';
   const cdp = input === 'cdp';
@@ -281,12 +284,11 @@ async function scanFrame(ctx, nativeChecks, opts = {}) {
     ephemeral: opts.ephemeral !== false,
     region: toPhysicalRegion(text(opts.region, ''), sc),
   };
-  let mode = text(opts.mode || opts.captureMode, ctx.flow?.settings?.capture_mode || ctx.settings?.capture_mode || 'auto');
   if (input === 'background_msg' && mode === 'auto') mode = 'background';
   let result;
   if (cdp) {
     if (!ctx.host?.cdpScan) throw new Error('浏览器目标不支持画面检测');
-    result = await ctx.host.cdpScan(ctx.cdpConfig(), common);
+    result = await ctx.host.cdpScan(ctx.cdpConfig(), { ...common, mode });
   } else {
     if (!ctx.host?.scan) throw new Error('当前宿主未提供画面检测');
     result = await ctx.host.scan({ ...common, mode, hwnd: win?.hwnd || 0 });

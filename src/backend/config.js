@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { CAPTURE_MODES } = require('../shared/scan-contract');
 const {
   DEFAULT_HOTKEYS,
   normalizeHotkeyCombo,
@@ -234,7 +235,7 @@ function createConfigStore(dataDir = '') {
     next.node_timeout = clamp(next.node_timeout, 5, 3600, 300);
     next.default_timeout = clamp(next.default_timeout, 1, 600, 10);
     next.data_cache_ms = clamp(next.data_cache_ms, 0, 5000, 120);
-    if (!['auto', 'printwindow', 'bitblt', 'screen'].includes(next.capture_mode)) next.capture_mode = 'auto';
+    if (!CAPTURE_MODES.includes(next.capture_mode)) next.capture_mode = 'auto';
     if (!['auto', 'onnx', 'winrt'].includes(next.ocr_backend)) next.ocr_backend = 'auto';
     next.ocr_model_dir = String(src.ocr_model_dir !== undefined ? src.ocr_model_dir : (next.ocr_model_dir || '')).trim();
     next.ocr_model_dir_accurate = String(
@@ -539,6 +540,9 @@ function createConfigStore(dataDir = '') {
       delete incomingVlm._clear_key;
       delete incomingVlm.has_key;
       rawSettings.ocr_vlm = incomingVlm;
+    }
+    if (rawSettings?.capture_mode && !CAPTURE_MODES.includes(rawSettings.capture_mode)) {
+      throw new Error('无效 capture_mode，支持 ' + CAPTURE_MODES.join(' / '));
     }
     const settings = rawSettings ? sanitizeSettings(rawSettings) : current.settings;
 

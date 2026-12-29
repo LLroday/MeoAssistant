@@ -9,7 +9,7 @@ const INPUT_MODE_PROP = () => prop('inputMode', '输入通道', 'select', 'inher
     { value: 'background_msg', label: '后台窗口消息（免置顶/遮挡穿透）' },
     { value: 'cdp', label: '浏览器/云玩后台 (CDP)' },
   ],
-  help: '后台模式不移动真实鼠标、无需置顶且天然穿透上方遮挡窗口',
+  help: '后台消息直接向目标窗口投递。应用可能不处理消息，需另验目标状态。',
 });
 
 const JITTER_PX_PROP = () => prop('jitterPx', '落点随机偏移(px)', 'number', -1, {
@@ -26,7 +26,7 @@ add({
   description: '在目标窗口客户区坐标处点击鼠标。坐标来自找图/找字节点的 x、y 输出。',
   execOutputs: [exec('then', '完成'), exec('failed', '失败')],
   dataInputs: [pin('x', 'X', 'number', null), pin('y', 'Y', 'number', null)],
-  dataOutputs: [pin('screenX', '屏幕X', 'number'), pin('screenY', '屏幕Y', 'number')],
+  dataOutputs: [pin('screenX', '屏幕X', 'number'), pin('screenY', '屏幕Y', 'number'), pin('receipt', '投递回执', 'json')],
   props: [
     prop('button', '按键', 'select', 'left', { options: [
       { value: 'left', label: '左键' }, { value: 'right', label: '右键' }, { value: 'middle', label: '中键' },
@@ -35,13 +35,14 @@ add({
     prop('hold', '按住时长(秒)', 'number', 0.04, { min: 0.005, max: 5, step: 0.005 }),
     prop('fast', '极速确定性点击', 'bool', false, { help: '开启后跳过拟人前摇与 35ms 移鼠停顿（默认 8ms/hold=15ms），适合高频网格/连点场景' }),
     prop('focus', '点击前激活窗口', 'bool', false),
+    prop('activate', '后台模拟激活消息', 'bool', true, { help: '默认发送窗口激活、焦点消息。关闭仅支持本机 background_msg，通道不符时拒绝点击。此项不保证应用不会自行抢焦点。' }),
     prop('after', '点击后等待(秒)', 'number', 0.0, { min: 0, max: 60, step: 0.05 }),
     JITTER_PX_PROP(),
     INPUT_MODE_PROP(),
   ],
   keywords: 'click mouse 点击 鼠标 左键 右键',
-  doc: 'X/Y 是相对于目标窗口客户区的像素坐标。不填坐标时在鼠标当前位置点击。',
-  aiHint: '把 find_image/find_text 的 x、y 输出接到本节点的 X、Y。',
+  doc: 'X/Y 为客户区参考坐标。不填时前台使用当前鼠标位置，后台消息使用客户区中心。receipt.posted=true 仅代表消息已入队。核对 targetHwnd、foregroundChanged 和 cursorChanged，后两项只比较投递前后两个采样点。',
+  aiHint: '把 find_image/find_text 的 x、y 输出接到本节点。inputMode=background_msg、activate=false 关闭模拟激活。用后续目标特征核实效果，回执或效果未知时勿补点或改用前台。',
 });
 
 add({
@@ -149,7 +150,7 @@ add({
     INPUT_MODE_PROP(),
   ],
   keywords: 'click retry until verify 点击 重试 防吞点击',
-  doc: '解决游戏卡顿吞点击问题。每次点击后在 retryInterval 内持续检查验证条件，未生效自动重点击。',
+  doc: '仅用于可安全重复的操作。每次点击后在 retryInterval 内持续验证效果，未满足条件按配置重试。后台消息投递异常或回执未知时停止。不可重复的动作请用 input.click 和只读状态检查。',
 });
 
 add({

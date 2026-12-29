@@ -124,6 +124,10 @@ class CdpSession {
     this.connectPromise = null;
     this.seq = 0;
     this.pending = new Map();
+    this.screencastActive = false;
+    this.screencastFrame = null;
+    this.screencastSeq = 0;
+    this.screencastWaiters = [];
   }
 
   ensureConnected() {
@@ -153,6 +157,30 @@ class CdpSession {
       ws.on('message', (data) => {
         let msg;
         try { msg = JSON.parse(String(data)); } catch { return; }
+        if (msg && msg.method === 'Page.screencastFrame' && msg.params?.data) {
+          this.screencastSeq += 1;
+          this.screencastFrame = {
+            data: msg.params.data,
+            metadata: msg.params.metadata || {},
+            receivedAt: Date.now(),
+            seq: this.screencastSeq,
+            target: this.target,
+          };
+          if (msg.params.sessionId !== undefined && this.ws && this.ws.readyState === WebSocket.OPEN) {
+            try {
+              this.ws.send(JSON.stringify({
+                id: ++this.seq,
+                method: 'Page.screencastFrameAck',
+                params: { sessionId: msg.params.sessionId },
+              }));
+            } catch { /* ignore */ }
+          }
+          if (this.screencastWaiters.length) {
+            const list = this.screencastWaiters.splice(0);
+            for (const w of list) w(this.screencastFrame);
+          }
+          return;
+        }
         if (msg && msg.id && this.pending.has(msg.id)) {
           const item = this.pending.get(msg.id);
           this.pending.delete(msg.id);
@@ -164,6 +192,9 @@ class CdpSession {
       ws.on('close', () => {
         this.ws = null;
         this.connectPromise = null;
+        this.screencastActive = false;
+        this.screencastFrame = null;
+        for (const w of this.screencastWaiters.splice(0)) w(null);
         for (const item of this.pending.values()) {
           clearTimeout(item.timer);
           item.reject(new Error('CDP 连接已关闭'));
@@ -227,6 +258,63 @@ class CdpSession {
     const res = await this.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, 20000);
     if (!res || !res.data) throw new Error('CDP 截图返回空数据');
     return { data: res.data, target: this.target };
+  }
+
+  async startScreencast(opts = {}) {
+    if (this.screencastActive) return { ok: true, alreadyActive: true };
+    const format = String(opts.format || 'jpeg').toLowerCase() === 'png' ? 'png' : 'jpeg';
+    const quality = Math.max(20, Math.min(100, Math.round(num(opts.quality, 85))));
+    const everyNthFrame = Math.max(1, Math.min(10, Math.trunc(num(opts.everyNthFrame, 1))));
+    const params = { format, quality, everyNthFrame };
+    if (num(opts.maxWidth, 0) > 0) params.maxWidth = Math.round(num(opts.maxWidth, 0));
+    if (num(opts.maxHeight, 0) > 0) params.maxHeight = Math.round(num(opts.maxHeight, 0));
+    await this.send('Page.startScreencast', params, 8000);
+    this.screencastActive = true;
+    return { ok: true, format, quality, everyNthFrame };
+  }
+
+  async stopScreencast() {
+    if (!this.screencastActive) return { ok: true };
+    this.screencastActive = false;
+    this.screencastFrame = null;
+    for (const w of this.screencastWaiters.splice(0)) w(null);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      await this.send('Page.stopScreencast', {}, 3000).catch(() => {});
+    }
+    return { ok: true };
+  }
+
+  async getScreencastFrame(maxAgeMs = 150, waitTimeoutMs = 450) {
+    const now = Date.now();
+    if (this.screencastFrame && (now - this.screencastFrame.receivedAt) <= maxAgeMs) {
+      return this.screencastFrame;
+    }
+    if (!this.screencastActive) return null;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (frame) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(frame || this.screencastFrame);
+      };
+      const timer = setTimeout(() => {
+        const idx = this.screencastWaiters.indexOf(done);
+        if (idx >= 0) this.screencastWaiters.splice(idx, 1);
+        done(this.screencastFrame);
+      }, Math.max(20, waitTimeoutMs));
+      this.screencastWaiters.push(done);
+    });
+  }
+
+  async verifiedScreencastCapture(opts = {}) {
+    if (!this.screencastActive) await this.startScreencast(opts);
+    const frame = await this.frameIdentity();
+    const shot = await this.getScreencastFrame(num(opts.maxAgeMs, 150), num(opts.waitTimeoutMs, 450));
+    if (shot && shot.data) {
+      return { data: shot.data, target: this.target, frame, screencast: true, seq: shot.seq };
+    }
+    return this.verifiedCapture();
   }
 
   async click(x, y, button = 'left', double = false, holdSec = 0.04, opts = {}) {
@@ -376,6 +464,12 @@ class CdpSession {
   }
 
   close() {
+    if (this.screencastActive && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try { this.ws.send(JSON.stringify({ id: ++this.seq, method: 'Page.stopScreencast', params: {} })); } catch { /* ignore */ }
+    }
+    this.screencastActive = false;
+    this.screencastFrame = null;
+    for (const w of this.screencastWaiters.splice(0)) w(null);
     if (this.ws) {
       try { this.ws.close(); } catch { /* ignore */ }
       this.ws = null;

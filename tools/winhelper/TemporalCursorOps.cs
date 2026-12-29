@@ -19,6 +19,53 @@ internal static partial class Program
     [DllImport("user32.dll")]
     private static extern bool GetCursorInfo(ref CURSORINFO pci);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    private static uint _lastHumanInputTick = 0;
+    private static uint _lastObservedInputTick = 0;
+
+    private static Dictionary<string, object> LastInputInfoRpc()
+    {
+        var lii = new LASTINPUTINFO();
+        lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+        if (!GetLastInputInfo(ref lii))
+            return Ok("ok", false, "lastInputAgeMs", 999999L, "humanIdleMs", 999999L, "humanActive", false);
+
+        uint now = unchecked((uint)Environment.TickCount);
+        uint lastTick = lii.dwTime;
+        uint lastAge = unchecked(now - lastTick);
+        int injTick = _lastInjectedInputTick;
+        long injAge = injTick != 0 ? (long)unchecked(now - (uint)injTick) : 999999L;
+
+        if (lastTick != _lastObservedInputTick)
+        {
+            _lastObservedInputTick = lastTick;
+            bool nearInjection = injTick != 0 && Math.Abs(unchecked((int)(lastTick - (uint)injTick))) <= 75;
+            if (!nearInjection) _lastHumanInputTick = lastTick;
+        }
+        else if (_lastHumanInputTick == 0 && (injTick == 0 || Math.Abs(unchecked((int)(lastTick - (uint)injTick))) > 75))
+        {
+            _lastHumanInputTick = lastTick;
+        }
+
+        long humanIdleMs = _lastHumanInputTick == 0 ? 999999L : (long)unchecked(now - _lastHumanInputTick);
+        return Ok(
+            "ok", true,
+            "lastInputAgeMs", (long)lastAge,
+            "humanIdleMs", humanIdleMs,
+            "lastInjectedAgeMs", injAge,
+            "humanActive", humanIdleMs < 500
+        );
+    }
+
     private const int CURSOR_SHOWING = 0x00000001;
 
     private static Dictionary<string, object> CursorStateRpc(Dictionary<string, object> p)
@@ -102,6 +149,7 @@ internal static partial class Program
         public long LastUse;
         public float[] BaselineRgb; // downsampled RGB triplets
         public int Frames;
+        public long SourceSeq;
     }
 
     private const int MaxRoiDiffSlots = 64;
@@ -142,7 +190,7 @@ internal static partial class Program
         return Ok("ok", true, "slot", slot, "cleared", keys.Count);
     }
 
-    private static Dictionary<string, object> RoiDiffData(ImageData data, Dictionary<string, object> p, int ox, int oy, string scope, string target)
+    private static Dictionary<string, object> RoiDiffData(ImageData data, Dictionary<string, object> p, int ox, int oy, string scope, string target, long sourceSeq)
     {
         var region = RegionOfOffset(p, data.W, data.H, ox, oy);
         int step = Math.Max(1, Math.Min(12, GetInt(p, "step", 2)));
@@ -218,6 +266,11 @@ internal static partial class Program
                 _roiDiffBytes += buffer.LongLength * sizeof(float);
                 frames = 1;
             }
+            else if (sourceSeq > 0 && st.SourceSeq >= sourceSeq)
+            {
+                // Re-reading an existing source frame must not advance warmup or blend the EMA twice.
+                frames = st.Frames;
+            }
             else
             {
                 double sumDiff = 0.0;
@@ -252,6 +305,7 @@ internal static partial class Program
                 }
                 st.Frames = frames;
             }
+            st.SourceSeq = Math.Max(st.SourceSeq, sourceSeq);
             st.LastUse = ++_roiDiffTick;
         }
 

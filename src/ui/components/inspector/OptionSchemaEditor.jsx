@@ -149,19 +149,28 @@ export default function OptionSchemaEditor({
 
                 {opt.type === 'select' && (
                   <div className="field">
-                    <label>下拉可选项（每行 <code>值:显示名</code>）</label>
+                    <label>下拉可选项（每行 <code>值:显示名</code> 或 <code>值:显示名:缩略图素材名</code>）</label>
                     <textarea
                       className="textarea mono"
                       rows={3}
-                      value={(opt.choices || []).map((c) => `${c.value}:${c.label}`).join('\n')}
+                      value={(opt.choices || []).map((c) => (c.asset ? `${c.value}:${c.label}:${c.asset}` : `${c.value}:${c.label}`)).join('\n')}
                       onChange={(e) => {
+                        const prevByVal = new Map((opt.choices || []).map((c) => [String(c.value), c]));
                         const choices = e.target.value.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
-                          const sep = line.indexOf(':');
-                          const rawVal = sep >= 0 ? line.slice(0, sep).trim() : line;
-                          const label = sep >= 0 ? line.slice(sep + 1).trim() : rawVal;
+                          const parts = line.split(':');
+                          const rawVal = (parts[0] ?? '').trim();
+                          const label = parts.length >= 2 ? parts[1].trim() : rawVal;
+                          const explicitAsset = parts.length >= 3 ? parts.slice(2).join(':').trim() : undefined;
                           const numVal = Number(rawVal);
                           const value = rawVal !== '' && Number.isFinite(numVal) && String(numVal) === rawVal ? numVal : rawVal;
-                          return { value, label };
+                          const prev = prevByVal.get(String(value));
+                          const asset = explicitAsset !== undefined ? explicitAsset : (prev?.asset || '');
+                          return {
+                            ...(prev && typeof prev === 'object' ? prev : {}),
+                            value,
+                            label,
+                            ...(asset ? { asset } : {}),
+                          };
                         });
                         updateOpt(idx, { choices });
                       }}
@@ -179,6 +188,7 @@ export default function OptionSchemaEditor({
 
                 <div className="row gap-6">
                   <input className="input flex-1" value={opt.group || ''} placeholder="分组名（可选）" onChange={(e) => updateOpt(idx, { group: e.target.value })} />
+                  <input className="input flex-1" value={opt.asset || ''} placeholder="缩略图素材名（可选，如 icon.png）" onChange={(e) => updateOpt(idx, { asset: e.target.value.trim() || undefined })} />
                   <input className="input flex-1" value={opt.help || ''} placeholder="说明提示（可选）" onChange={(e) => updateOpt(idx, { help: e.target.value })} />
                 </div>
               </div>

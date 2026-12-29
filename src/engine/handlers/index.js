@@ -8,6 +8,7 @@ const HANDLERS = Object.assign(
   require('./data'),
   require('./ai'),
   require('./window'),
+  require('./device'),
   require('./system'),
   require('./code'),
 );

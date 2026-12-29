@@ -1,6 +1,6 @@
 'use strict';
 
-function describeReadiness({ settings, ocr, status }) {
+function describeReadiness({ settings, ocr, status, captureStatus = null }) {
   const helper = Boolean(status?.tier0?.ok);
   const pro = status?.tier1 || {};
   const info = pro.info;
@@ -46,6 +46,10 @@ function describeReadiness({ settings, ocr, status }) {
   if (/^print_?window$/i.test(capture)) {
     warn('capture', '已配置 PrintWindow 兼容截图', '检查目标窗口是否支持快速截图');
   }
+  if (captureStatus?.fallback_reason) {
+    warn('capture', captureStatus.requested_backend + ' → ' + captureStatus.effective_backend + '，' + captureStatus.fallback_reason,
+      '检查目标窗口、采集权限及驱动，重新采样后核对实际来源');
+  }
   const readiness = {
     status: degradations.length ? 'degraded' : 'full_power',
     ocr_effective_backend: ocr?.effective_backend || 'unavailable',
@@ -59,6 +63,7 @@ function describeReadiness({ settings, ocr, status }) {
     onnx_directml_compiled: vision.onnx_directml_compiled,
     onnx_providers: vision.active_onnx_providers,
     capture_mode: capture,
+    capture: captureStatus,
     degradations,
   };
   return { helper, ocr: Boolean(ocr?.ok), ocr_detail: ocr, vision, readiness };

@@ -21,7 +21,8 @@ async function storedRun(storage, id) {
 
 // Deliberately avoid forwarding raw logs, parameters, captures and per-device paths.
 async function handoffContext({ storage, runner, instanceId }, flowId) {
-  const base = { ok: true, instance_id: instanceId };
+  const base = { ok: true, instance_id: instanceId,
+    capabilities: { background_click_probe: runner?.supportsBackgroundClickProbe === true } };
   if (!flowId) return base;
   const flow = await storage.loadFlow(flowId);
   if (!flow || flow.id !== flowId) throw new Error('没有找到指定的任务流');

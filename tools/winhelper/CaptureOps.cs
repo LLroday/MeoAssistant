@@ -77,28 +77,7 @@ internal static partial class Program
         {
             var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
             bd = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-            long sum = 0, sum2 = 0;
-            int n = 0;
-            int stepX = Math.Max(1, bmp.Width / 16);
-            int stepY = Math.Max(1, bmp.Height / 12);
-            long basePtr = bd.Scan0.ToInt64();
-            for (int y = stepY / 2; y < bmp.Height; y += stepY)
-            {
-                long rowPtr = basePtr + (long)y * bd.Stride;
-                for (int x = stepX / 2; x < bmp.Width; x += stepX)
-                {
-                    int px = Marshal.ReadInt32(new IntPtr(rowPtr + x * 4));
-                    int b = px & 0xFF;
-                    int g = (px >> 8) & 0xFF;
-                    int r = (px >> 16) & 0xFF;
-                    int lum = (b * 114 + g * 587 + r * 299) / 1000;
-                    sum += lum; sum2 += (long)lum * lum; n++;
-                }
-            }
-            if (n == 0) return true;
-            double mean = (double)sum / n;
-            double var = (double)sum2 / n - mean * mean;
-            return var < 1.44 && mean < 6.0;
+            return IsBlankBgra(bd.Scan0.ToInt64(), bd.Stride, bmp.Width, bmp.Height);
         }
         catch { return true; }
         finally { if (bd != null) bmp.UnlockBits(bd); }
@@ -135,85 +114,98 @@ internal static partial class Program
         }
     }
 
-    private static Bitmap CaptureClientBitmap(IntPtr hwnd, string mode)
+    private static bool IsBlankBgra(long basePtr, int stride, int w, int h)
     {
-        var info = WindowInfoOf(hwnd);
-        if (info == null) return null;
-        int cw = Convert.ToInt32(info["client_width"]);
-        int ch = Convert.ToInt32(info["client_height"]);
-        if (cw <= 0 || ch <= 0) return null;
-        Bitmap img = null;
-        if (mode == "background")
+        long sum = 0, sum2 = 0;
+        int n = 0;
+        int stepX = Math.Max(1, w / 16);
+        int stepY = Math.Max(1, h / 12);
+        for (int y = stepY / 2; y < h; y += stepY)
         {
-            var pw = CapturePrintWindow(hwnd);
-            if (pw != null && !IsBlank(pw)) img = pw;
-            else
+            long rowPtr = basePtr + (long)y * stride;
+            for (int x = stepX / 2; x < w; x += stepX)
             {
-                if (pw != null) pw.Dispose();
-                img = CaptureBitBlt(hwnd, cw, ch, true);
+                int px = Marshal.ReadInt32(new IntPtr(rowPtr + x * 4));
+                int b = px & 0xFF;
+                int g = (px >> 8) & 0xFF;
+                int r = (px >> 16) & 0xFF;
+                int lum = (b * 114 + g * 587 + r * 299) / 1000;
+                sum += lum; sum2 += (long)lum * lum; n++;
             }
-            return img;
         }
-        if (mode == "dxgi")
-        {
-            img = CaptureDxgiBitmap(Convert.ToInt32(info["client_x"]), Convert.ToInt32(info["client_y"]), cw, ch);
-            return img;
-        }
-        if (mode == "fast_screen" || mode == "fast")
-        {
-            int sx = Convert.ToInt32(info["client_x"]);
-            int sy = Convert.ToInt32(info["client_y"]);
-            img = CaptureDxgiBitmap(sx, sy, cw, ch);
-            if (img == null) img = CaptureFastScreenBitmap(sx, sy, cw, ch);
-            return img;
-        }
-        if (mode == "bitblt")
-        {
-            img = CaptureBitBlt(hwnd, cw, ch, true);
-        }
-        if (img == null && (mode == "auto" || mode == "printwindow"))
-        {
-            var full = CapturePrintWindow(hwnd);
-            if (full != null && !IsBlank(full))
-            {
-                img = full;
-            }
-            else if (full != null) full.Dispose();
-        }
-        if (img == null && (mode == "auto" || mode == "screen"))
-            img = CaptureScreen(Convert.ToInt32(info["client_x"]), Convert.ToInt32(info["client_y"]), cw, ch);
-        return img;
+        if (n == 0) return true;
+        double mean = (double)sum / n;
+        double var = (double)sum2 / n - mean * mean;
+        return var < 1.44 && mean < 6.0;
     }
 
-    private static Bitmap CaptureFullBitmap(IntPtr hwnd, string mode)
+    private static Bitmap CaptureClientBitmap(IntPtr hwnd, string mode, CaptureSource source = null)
     {
+        return CaptureWindowBitmap(hwnd, mode, true, source ?? new CaptureSource(mode));
+    }
+
+    private static Bitmap CaptureFullBitmap(IntPtr hwnd, string mode, CaptureSource source = null)
+    {
+        return CaptureWindowBitmap(hwnd, mode, false, source ?? new CaptureSource(mode));
+    }
+
+    private static Bitmap CaptureWindowBitmap(IntPtr hwnd, string mode, bool clientOnly, CaptureSource source)
+    {
+        mode = mode == "wgc_hdr" ? "wgc" : (mode == "hdr" ? "auto" : mode);
         var info = WindowInfoOf(hwnd);
-        if (info == null) return null;
-        Bitmap img = null;
-        if (mode == "background")
+        if (info == null) throw new Exception("目标窗口已失效");
+        string prefix = clientOnly ? "client_" : "";
+        int w = Convert.ToInt32(info[prefix + "width"]), h = Convert.ToInt32(info[prefix + "height"]);
+        int x = Convert.ToInt32(info[prefix + "x"]), y = Convert.ToInt32(info[prefix + "y"]);
+        if (w <= 0 || h <= 0) throw new Exception("窗口尺寸无效");
+        if (mode == "wgc")
         {
-            img = CapturePrintWindow(hwnd, false);
-            if (img != null && IsBlank(img)) { img.Dispose(); img = null; }
-            if (img == null) img = CaptureBitBlt(hwnd, Convert.ToInt32(info["width"]), Convert.ToInt32(info["height"]), false);
-            return img;
+            uint pid;
+            uint thread = GetWindowPid(hwnd, out pid);
+            var image = CaptureWgcBitmap(hwnd, clientOnly, source);
+            if (image != null) return image;
+            uint current;
+            if (IsIconic(hwnd) || thread == 0 || pid == 0 || GetWindowPid(hwnd, out current) != thread || current != pid)
+                throw new Exception("WGC 窗口已失效、改变或最小化");
+            source.Reason = String.IsNullOrEmpty(_wgcLastError) ? "WGC 未取得图像" : _wgcLastError;
+            mode = "printwindow";
         }
-        if (mode == "fast_screen" || mode == "fast")
+        if (mode == "dxgi" || mode == "fast_screen" || mode == "fast")
         {
-            img = CaptureFastScreenBitmap(Convert.ToInt32(info["x"]), Convert.ToInt32(info["y"]), Convert.ToInt32(info["width"]), Convert.ToInt32(info["height"]));
-            return img;
+            if (clientOnly || mode == "dxgi")
+            {
+                source.Effective = "dxgi";
+                var image = CaptureDxgiBitmap(x, y, w, h);
+                if (image != null || mode == "dxgi") return image;
+                source.Reason = "DXGI 未取得图像";
+            }
+            source.Effective = "fast_screen";
+            return CaptureFastScreenBitmap(x, y, w, h);
         }
+        if (mode == "auto" || mode == "background" || mode == "printwindow")
+        {
+            source.Effective = "printwindow";
+            var image = CapturePrintWindow(hwnd, clientOnly);
+            if (image != null && !IsBlank(image)) return image;
+            if (image != null) image.Dispose();
+            if (mode == "printwindow")
+                throw new Exception((source.Reason.Length > 0 ? source.Reason + "，" : "") + "PrintWindow 截屏失败或判为黑帧");
+            source.Reason = "PrintWindow 截屏失败或判为黑帧";
+            mode = mode == "background" ? "bitblt" : "screen";
+        }
+        source.Effective = mode;
         if (mode == "bitblt")
         {
-            img = CaptureBitBlt(hwnd, Convert.ToInt32(info["width"]), Convert.ToInt32(info["height"]), false);
+            var image = CaptureBitBlt(hwnd, w, h, clientOnly);
+            if (source.Reason.Length > 0 && IsBlank(image))
+            {
+                if (image != null) image.Dispose();
+                throw new Exception(source.Reason + "，BitBlt 也未取得有效画面");
+            }
+            return image;
         }
-        if (img == null && (mode == "auto" || mode == "printwindow"))
-        {
-            img = CapturePrintWindow(hwnd, false);
-            if (img != null && IsBlank(img)) { img.Dispose(); img = null; }
-        }
-        if (img == null && (mode == "auto" || mode == "screen")) img = CaptureScreen(Convert.ToInt32(info["x"]), Convert.ToInt32(info["y"]),
-            Convert.ToInt32(info["width"]), Convert.ToInt32(info["height"]));
-        return img;
+        if (mode == "screen") return CaptureScreen(x, y, w, h);
+        throw new Exception("未知的窗口采集模式 " + mode);
     }
 
     private static void RemoveCaptureLocked(int id)
@@ -224,6 +216,7 @@ internal static partial class Program
             try { oldBmp.Dispose(); } catch { }
             Captures.Remove(id);
         }
+        CaptureSources.Remove(id);
         CaptureOrder.Remove(id);
         CaptureBgra.Remove(id);
         long bytes;
@@ -254,7 +247,7 @@ internal static partial class Program
         }
     }
 
-    private static int StoreCapture(Bitmap bmp)
+    private static int StoreCapture(Bitmap bmp, CaptureSource source = null)
     {
         lock (CaptureLock)
         {
@@ -266,6 +259,7 @@ internal static partial class Program
                 throw new Exception("capture exceeds byte budget; use a smaller region");
             }
             Captures[id] = bmp;
+            if (source != null) CaptureSources[id] = source;
             CaptureBytes[id] = bmpBytes;
             _totalCaptureBytes += bmpBytes;
             CaptureOrder.AddLast(id);
@@ -333,10 +327,16 @@ internal static partial class Program
             if (comma >= 0 && b64.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) b64 = b64.Substring(comma + 1);
             bytes = Convert.FromBase64String(b64);
         }
+        return ImportCaptureBytes(p, bytes, bytes.Length);
+    }
+
+    private static Dictionary<string, object> ImportCaptureBytes(Dictionary<string, object> p, byte[] bytes, int count)
+    {
         Bitmap bmp = null;
-        using (var ms = new MemoryStream(bytes))
+        using (var ms = new MemoryStream(bytes, 0, count, false))
         using (var src = new Bitmap(ms))
         {
+            if ((long)src.Width * src.Height * 4 > MaxCaptureBudgetBytes) throw new Exception("图像超过截图容量限制");
             bmp = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bmp)) g.DrawImage(src, 0, 0, src.Width, src.Height);
         }
@@ -386,17 +386,16 @@ internal static partial class Program
         bool isChromium = rootClass.IndexOf("Chrome", StringComparison.OrdinalIgnoreCase) >= 0 ||
                           childClass.IndexOf("Chrome", StringComparison.OrdinalIgnoreCase) >= 0;
         string rec = iconic ? "foreground" : (isChromium ? "cdp" : (pwOk ? "background_msg" : "foreground"));
-        string note;
-        if (iconic) note = "目标窗口当前已最小化，Windows 最小化后停止重绘；请取消最小化（可被其他窗口遮挡）。";
-        else if (isChromium) note = "检测到 Chromium/浏览器内核窗口（" + childClass + "）：推荐优先使用「浏览器 CDP 后台」零干扰通道，或尝试「后台窗口消息」。";
-        else if (pwOk) note = "后台 PrintWindow 截屏正常（子句柄类 " + childClass + "），支持「后台窗口消息」免置顶与遮挡穿透运行。";
-        else note = "PrintWindow 截屏返回黑帧（可能是独占全屏或受保护渲染），建议使用「前台物理键鼠（防遮挡保护）」。";
+        string note = iconic ? "窗口已最小化，未采样。请还原窗口后再检查。" :
+            (pwOk ? "PrintWindow 样本未判为黑帧，请核对是否为目标内容。" : "PrintWindow 未取得可用样本，可能是黑帧或截屏失败。");
+        note += "未测试后台输入。候选通道仅供参考，探测不会自动切换到前台。";
         return Ok(
             "ok", true,
             "window", info,
             "child_hwnd", child.ToInt64(),
             "child_class", childClass,
             "print_window_ok", pwOk,
+            "input_tested", false,
             "minimized", iconic,
             "recommended_mode", rec,
             "note", note
@@ -415,73 +414,62 @@ internal static partial class Program
 
     private static Dictionary<string, object> CaptureClient(Dictionary<string, object> p)
     {
-        IntPtr hwnd = GetHwnd(p);
-        string mode = GetString(p, "mode");
-        if (mode.Length == 0) mode = "auto";
-        bool hdrToSdr = GetBool(p, "hdrToSdr", false) || mode.Equals("hdr", StringComparison.OrdinalIgnoreCase) || mode.Equals("wgc_hdr", StringComparison.OrdinalIgnoreCase);
-        string captureMode = hdrToSdr ? "auto" : mode;
-        var bmp = CaptureClientBitmap(hwnd, captureMode);
-        if (bmp == null) throw new Exception("截取窗口客户区失败（窗口可能已最小化或使用受保护渲染）");
-        if (hdrToSdr) ApplyHdrToSdrLut(bmp, GetDouble(p, "hdrExposure", 0.55));
-        if (p.ContainsKey("region") && p["region"] != null && Convert.ToString(p["region"]).Trim().Length > 0)
-        {
-            var r = RegionOf(p, bmp.Width, bmp.Height);
-            if (r.Width > 0 && r.Height > 0 && (r.X != 0 || r.Y != 0 || r.Width != bmp.Width || r.Height != bmp.Height))
-            {
-                var sub = bmp.Clone(r, PixelFormat.Format32bppArgb);
-                bmp.Dispose();
-                bmp = sub;
-            }
-        }
-        var info = WindowInfoOf(hwnd);
-        var result = new Dictionary<string, object>(info);
-        int id = StoreCapture(bmp);
-        result["captureId"] = id;
-        result["width"] = bmp.Width;
-        result["height"] = bmp.Height;
-        if (GetBool(p, "encode", false))
-        {
-            int maxWidth = GetInt(p, "maxWidth", 0);
-            bool gridOverlay = GetBool(p, "gridOverlay", false);
-            int gridStep = GetInt(p, "gridStep", 100);
-            int gridRefW = GetInt(p, "gridRefW", 0);
-            int gridRefH = GetInt(p, "gridRefH", 0);
-            result["png"] = EncodeBase64(bmp, maxWidth, GetString(p, "format"), GetInt(p, "quality", 90), gridOverlay, gridStep, gridRefW, gridRefH);
-            int ew = bmp.Width, eh = bmp.Height;
-            if (maxWidth > 0 && bmp.Width > maxWidth) { ew = maxWidth; eh = Math.Max(1, (int)Math.Round(bmp.Height * (double)maxWidth / bmp.Width)); }
-            result["encodedWidth"] = ew; result["encodedHeight"] = eh;
-            if (gridOverlay) { result["gridOverlay"] = true; result["gridStep"] = gridStep; }
-        }
-        return result;
+        return CaptureWindowRpc(p, true);
     }
 
     private static Dictionary<string, object> CaptureFull(Dictionary<string, object> p)
     {
+        return CaptureWindowRpc(p, false);
+    }
+
+    private static Dictionary<string, object> CaptureWindowRpc(Dictionary<string, object> p, bool clientOnly)
+    {
         IntPtr hwnd = GetHwnd(p);
-        string mode = GetString(p, "mode");
+        string mode = GetString(p, "mode").Trim().ToLowerInvariant();
         if (mode.Length == 0) mode = "auto";
-        var bmp = CaptureFullBitmap(hwnd, mode);
-        if (bmp == null) throw new Exception("截取完整窗口失败");
-        var info = WindowInfoOf(hwnd);
-        var result = new Dictionary<string, object>(info);
-        int id = StoreCapture(bmp);
-        result["captureId"] = id;
-        result["width"] = bmp.Width;
-        result["height"] = bmp.Height;
-        if (GetBool(p, "encode", false))
+        var source = new CaptureSource(mode);
+        var sw = Stopwatch.StartNew();
+        var bmp = CaptureWindowBitmap(hwnd, mode, clientOnly, source);
+        if (bmp == null) throw new Exception("截取窗口失败 " + mode);
+        try
         {
-            int maxWidth = GetInt(p, "maxWidth", 0);
-            bool gridOverlay = GetBool(p, "gridOverlay", false);
-            int gridStep = GetInt(p, "gridStep", 100);
-            int gridRefW = GetInt(p, "gridRefW", 0);
-            int gridRefH = GetInt(p, "gridRefH", 0);
-            result["png"] = EncodeBase64(bmp, maxWidth, GetString(p, "format"), GetInt(p, "quality", 90), gridOverlay, gridStep, gridRefW, gridRefH);
-            int ew = bmp.Width, eh = bmp.Height;
-            if (maxWidth > 0 && bmp.Width > maxWidth) { ew = maxWidth; eh = Math.Max(1, (int)Math.Round(bmp.Height * (double)maxWidth / bmp.Width)); }
-            result["encodedWidth"] = ew; result["encodedHeight"] = eh;
-            if (gridOverlay) { result["gridOverlay"] = true; result["gridStep"] = gridStep; }
+            source.HdrToSdr = GetBool(p, "hdrToSdr", false) || mode == "hdr" || mode == "wgc_hdr";
+            if (source.HdrToSdr)
+                ApplyHdrToSdrLut(bmp, GetDouble(p, "hdrExposure", 0.55));
+            if (clientOnly && GetString(p, "region").Trim().Length > 0)
+            {
+                var r = RegionOf(p, bmp.Width, bmp.Height);
+                if (r.Width > 0 && r.Height > 0 && (r.X != 0 || r.Y != 0 || r.Width != bmp.Width || r.Height != bmp.Height))
+                {
+                    var sub = bmp.Clone(r, PixelFormat.Format32bppArgb);
+                    bmp.Dispose();
+                    bmp = sub;
+                }
+            }
+            var info = WindowInfoOf(hwnd);
+            if (info == null) throw new Exception("目标窗口已失效");
+            var result = new Dictionary<string, object>(info);
+            result["capture_ms"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2);
+            result["width"] = bmp.Width;
+            result["height"] = bmp.Height;
+            if (GetBool(p, "encode", false))
+            {
+                int maxWidth = GetInt(p, "maxWidth", 0);
+                bool gridOverlay = GetBool(p, "gridOverlay", false);
+                int gridStep = GetInt(p, "gridStep", 100);
+                int gridRefW = GetInt(p, "gridRefW", 0);
+                int gridRefH = GetInt(p, "gridRefH", 0);
+                result["png"] = EncodeBase64(bmp, maxWidth, GetString(p, "format"), GetInt(p, "quality", 90), gridOverlay, gridStep, gridRefW, gridRefH);
+                int ew = bmp.Width, eh = bmp.Height;
+                if (maxWidth > 0 && bmp.Width > maxWidth) { ew = maxWidth; eh = Math.Max(1, (int)Math.Round(bmp.Height * (double)maxWidth / bmp.Width)); }
+                result["encodedWidth"] = ew; result["encodedHeight"] = eh;
+                if (gridOverlay) { result["gridOverlay"] = true; result["gridStep"] = gridStep; }
+            }
+            result["captureId"] = StoreCapture(bmp, source);
+            bmp = null;
+            return source.Describe(result);
         }
-        return result;
+        finally { if (bmp != null) bmp.Dispose(); }
     }
 
     private static Dictionary<string, object> CaptureDesktopRpc(Dictionary<string, object> p)

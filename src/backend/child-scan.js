@@ -1,6 +1,7 @@
 'use strict';
 
 const wh = require('../engine/winhelper');
+const { captureSource } = require('../engine/capture-source');
 const { createScanScope } = require('../engine/scan-scope');
 
 // A child HWND has meaning only inside its source desktop. Prefer processing
@@ -31,7 +32,7 @@ async function scanChild({ run, bridge, params, host }) {
   try {
     const out = await host.scan({ ...params, checks: local, captureId: cap.captureId, hwnd: 0, region: '', childTarget: hwnd });
     retained = params.ephemeral === false;
-    return { ...out, results: { ...out.results, ...cursor }, captureId: retained ? cap.captureId : 0, source: 'child_session' };
+    return { ...out, ...captureSource(cap), results: { ...out.results, ...cursor }, captureId: retained ? cap.captureId : 0, source: 'child_session' };
   } finally {
     if (!retained && wh.isRunning()) await wh.call('release_capture', { captureId: cap.captureId }, 3000);
   }

@@ -310,10 +310,48 @@ validate_flow({ flow_id })
 ### 8.6 后台无感运行、遮挡点击穿透与多任务流并行
 
 - 在右侧 **流程配置 → 运行通道、后台与防遮挡**（或运行台卡片右下角通道下拉框、单个 `input.*` 节点的 `输入通道` 属性）可按需选择三种通道：
-  1. **后台窗口消息 (`background_msg`)**：不置顶、不占用真实鼠标，自动定位落点最深子渲染句柄（如模拟器/桌面应用子控件）投递 Win32 消息，截屏自动切换为纯后台 `PrintWindow → BitBlt`（绝不截取上方遮挡层），**100% 穿透上方遮挡窗口**（注意：目标窗口不可最小化到任务栏）。可点击 **「实测目标窗口后台兼容性」** 或让 AI 调用 `probe_window_background` 一键检测。
+  1. **后台窗口消息 (`background_msg`)**向落点处的子窗口投递 Win32 消息，不置顶、不占用真实鼠标。请保持目标窗口未最小化。**「检查后台截屏（不发送输入）」** 和 `probe_window_background` 只检查窗口信息与 PrintWindow 黑帧特征，未测试后台输入（`input_tested=false`）。非黑帧也可能只有窗口边框。先核对目标内容，再在允许操作的界面用可撤销动作确认应用响应和前台焦点。不要根据候选通道自动切回前台。
   2. **浏览器 / 云游戏后台 (`cdp`)**：启动 Chrome/Edge 时附带 `--remote-debugging-port=9222`，填写调试地址与标签页匹配词（可点击 **「探测可用浏览器标签页」** 或调用 `list_cdp_targets`），即可以原生可信事件在后台操控网页/云游戏，100% 遮挡穿透且支持多标签并行。
   3. **前台物理键鼠 + 防遮挡保护 (`foreground`)**：面向锁死 RawInput/DirectInput 的原生 3D 端游，点击/拖拽前通过 `WindowFromPoint` 校验落点是否被其他窗口遮挡；被置顶窗口遮挡时默认启用 **`penetrate_msg`（自动穿透投递）**，也可切换为 **`topmost_raise`（瞬时置顶穿透）** 或 **`skip_error`（安全拦截报错）**，防止误触上方窗口。
 - **多任务流并行**：不同目标窗口（或不同 CDP 标签页）的后台任务流可直接同时启动并行运行，互不抢鼠标、互不干扰；运行台会并行展示每个活跃任务的独立控制条，底部日志面板支持按任务筛选日志、执行轨迹与运行变量，AI 监督看门狗也会同步巡检所有并行运行中的任务。
+
+#### 8.6.1 先验收后台画面，再验收后台点击
+
+- 要在遮挡时识别窗口，可以用 `meo.scan(checks,{mode:"wgc",ephemeral:true})`。窗口应保持未最小化。返回的 `requested_backend` 和 `effective_backend` 表示请求与实际采集通道，`fallback_reason` 解释回退。选择 `wgc_hdr` 时检查 `hdr_to_sdr`。原生 WGC 区域扫描失败会报错。自动或普通窗口截图路径发生回退时应复核画面。
+- WGC 的 `source_frame` 包含会话 `session`、序号 `seq`、系统相对时间 `timestamp_ms`、帧龄 `age_ms`、复用标记 `reused` 和首帧标记 `cold_start`。静态窗口可重复取到同一帧。只在同一会话的序号和源时间都推进时累计新证据。更换来源、尺寸或会话后重新采基线。无帧元数据的路径返回 `null`，无法证明每次读取都是新帧。状态页和 `get_ai_status` 的 `readiness.capture` 只读上次记录。
+- 需要关闭模拟激活消息时，在本机蓝图「鼠标点击」节点选择后台窗口消息，关闭模拟激活，或者使用 `await meo.click(x,y,{mode:"background_msg",activate:false})`。默认保持原有的模拟激活行为。传入 false 和其它通道冲突时会在投递前拒绝。后台通道需要绑定目标窗口。 旧脚本的 `inputMode` 和 `input_mode` 仍可用，同时传入多种写法时值必须一致。
+- `posted` 表示消息是否成功进入队列。核对 `targetHwnd`、`localX`、`localY`、`foregroundChanged` 和 `cursorChanged`。这些采样只能比较起点和终点。应用仍可能自行激活。效果字段 `effect:"unverified"` 提醒调用者独立检查目标。投递回执未知时先核实，禁止自动补点。
+- MCP 中先检查 `get_handoff_context` 返回的 `capabilities.background_click_probe`，再在可恢复的界面中使用 `probe_action_effect` 或 `explore_action`。后台单击的参数为 `{execution_mode:"local",action:"click",input_mode:"background_msg",activate:false,hwnd,x,y}`。普通只读探测使用 `probe_window_background`。完整示例见配方 `background_click_once`。
+
+#### 8.6.2 Android 设备和多屏来源
+
+1. 在设置的「通知与后端」中探测设备。也可以用 MCP `probe_adb_target({transport:"server"})` 列表查询，再附 `serial`、`packageName`、整数 `userId` 验证目标。任务必须显式绑定这三项，旧脚本需要补齐。CLI 模式可配置本地 `adbPath`，探针只用 PATH 中的 adb 或已运行的本机服务。
+2. 选用「Android 设备操作」节点 `window.device`。目标配置可加 `taskId`、`activity`、逻辑输入屏 `displayId`、十进制字符串形式的采集屏 `physicalId`。两个编号不能互换。所有坐标以设备原始像素计。仅支持能够核实活动用户、任务、本地屏映射且视口尺寸相同的系统。遇到不同格式、屏幕切换或断开，停止并重新检查。
+3. 操作 `inspect` 用空对象，`scan` 用 `{"checks":[...]}`。写操作从前序核验或检测节点的 `source` 连到 `expected`。点击参数为 `x,y`，滑动为 `x1,y1,x2,y2,durationMs`，按键为 `keyCode`，文本为 `text`。写操作成功只表示命令投递。先用画面判断目标状态，再继续。
+4. 高频检测使用脚本。下例依赖流程参数，保持本机模式。先用只读配方 `adb_bound_scan` 验证。检测接受 1–512 个带唯一 id 的单帧静态规则，不含声音、光标、时序差分或表达式。
+
+```js
+if (meo.dryRun) return
+const device = meo.device.createBackend("adb", {
+  serial: meo.param.serial, packageName: meo.param.packageName,
+  userId: meo.param.userId, transport: "server", timeoutMs: 5000
+})
+try {
+  const frame = await device.scan([
+    { id: "pixel", kind: "pixels", points: "10,10,#ffffff,15" },
+    { id: "mark", kind: "color_ratio", region: "0,0,80,50", color: "#406080", tolerance: 12 }
+  ])
+  meo.log(JSON.stringify(frame.timing))
+  return frame.results
+} finally {
+  await device.release()
+}
+```
+
+- 直连后端只在本机实跑。默认 `transport:"cli"`。选择 `"server"` 后复用本机 5037 上已运行的服务，每次请求独立选定目标，避免反复启动命令行。超时范围 100–60000 毫秒，默认 15000。不会自动换通道。脚本最多同时持有 8 个会话，必须串行操作同一会话。
+- `await device.inspect()` 读取来源。用 `device.input.click/drag/key/text` 发送对应操作，参数按上面的顺序传递。滑动 50–60000 毫秒，默认 300。按键支持 0–65535 或 KEYCODE_ 名称，文本支持 1–512 个可打印 ASCII 字符，不含字面 %s。`device.capture()` 的每个 captureId 用 `await device.release(id)` 显式释放，`device.scan()` 自行释放。截图按实例限制为 8 张和 128 MiB，另受全局缓存预算约束。
+- 通过 `await device.status()` 查询来源、回执、绑定是否失效、未释放截图数和计时。`timing` 包含 guardMs、actionMs、verifyMs 与 totalMs，采集的 captureMs、importMs、scanMs、releaseMs 已计入 actionMs。`readiness.adb` 是最近一次任务设备操作的独立摘要，不含串号。系统健康查询不主动连接设备。 `import_backend` 为 `binary`（原生二进制直传）、`base64`（旧版助手兼容模式，显示降级）或 `null`（尚未导入）。该路径随原生进程自动协商，没有用户开关。单张编码图像最多 32 MiB，待处理图像队列上限 64 MiB。分享包默认清理设备绑定及项目服务启动信息，导入后要在本机重新配置。
+- 选择 `frameSource:"adapter"` 时，另填 `adapterId` 指向当前项目已经启动的本地渲染服务。只允许带端口的 HTTP 回环地址 127.0.0.1 或 [::1]。引擎向 `/v1/frame` 发 POST JSON `{requestId,source}`。服务必须独立核对目标并抓取新帧，无法核实时应拒绝请求。返回 200、Content-Type 为 image/png、Content-Length 不超过 32 MiB。X-Meo-Request 返回本次请求编号，X-Meo-Source 返回实测完整来源 JSON 的 UTF-8 base64url。来源和尺寸必须匹配。不会启动服务、跟随重定向或改抓其他屏。设备插件与原生依赖由项目独立维护。
 
 ### 8.7 全局紧急快捷键与拟人化防检测输入
 

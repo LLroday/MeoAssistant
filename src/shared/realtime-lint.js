@@ -1,7 +1,8 @@
 'use strict';
 
 const { parse } = require('acorn');
-const { inputModes, deviceBackends } = require('./input-contract');
+const { CAPTURE_MODES } = require('./scan-contract');
+const { inputModes, deviceBackends, resolveClickRoute } = require('./input-contract');
 const { fields, verificationKeys, decisions } = require('./realtime-schema');
 const { suggestClosest } = require('./sdk-registry');
 
@@ -35,6 +36,56 @@ function lintRealtimeCalls(code, report) {
     if (node.type === 'CallExpression' && fn.type === 'MemberExpression') {
       const arg = node.arguments[0];
       const literal = arg?.type === 'Identifier' ? scope.get(arg.name) : arg;
+      if (fn.object?.object?.name === 'meo' && fn.object.property?.name === 'device' && fn.property?.name === 'probeBackends') {
+        require('./adb-lint').lintAdbOptions(arg, scope, report, true);
+      }
+      if (fn.object?.name === 'meo' && fn.property?.name === 'click') {
+        const opts = node.arguments[2];
+        const object = opts?.type === 'Identifier' ? scope.get(opts.name) : opts;
+        if (object?.type === 'ObjectExpression') {
+          const values = {};
+          for (const prop of object.properties) {
+            if (prop.computed || prop.type !== 'Property') continue;
+            const key = prop.key.name ?? prop.key.value;
+            if (['mode', 'inputMode', 'input_mode', 'activate'].includes(key)) {
+              const val = prop.value?.type === 'Identifier' ? scope.get(prop.value.name) : prop.value;
+              if (val?.type === 'Literal') values[key] = val.value;
+            } else if (typeof key === 'string' && suggestClosest(key, ['activate'], 2)) {
+              report('error', 'meo.click 未知字段「' + key + '」，请核对 activate');
+            }
+          }
+          const route = resolveClickRoute(values);
+          if (route.error) report('error', 'meo.click ' + route.error);
+        }
+      }
+      const sdkScan = fn.object?.name === 'meo' && fn.property?.name === 'scan';
+      const realtime = fn.object?.object?.name === 'meo' && fn.object?.property?.name === 'rt'
+        && ['createController', 'runSentinelGroup'].includes(fn.property?.name);
+      if (sdkScan || realtime) {
+        const path = sdkScan ? 'meo.scan' : 'meo.rt.' + fn.property.name;
+        const opts = node.arguments[sdkScan ? 1 : 0];
+        const object = opts?.type === 'Identifier' ? scope.get(opts.name) : opts;
+        for (const prop of object?.type === 'ObjectExpression' ? object.properties : []) {
+          if (prop.computed && prop.key?.type !== 'Literal') continue;
+          const key = prop.key?.name || prop.key?.value;
+          if (key === 'capture_mode' || (realtime && key === 'mode')) report('error', path + ' 采集参数请用 ' + (sdkScan ? 'mode 或 captureMode' : 'captureMode'));
+          if (!['mode', 'captureMode'].includes(key)) continue;
+          const val = prop.value?.type === 'Identifier' ? scope.get(prop.value.name) : prop.value;
+          if (val?.type === 'Literal' && !CAPTURE_MODES.includes(String(val.value).trim().toLowerCase())) {
+            report('error', path + ' 无效 captureMode「' + val.value + '」，支持 ' + CAPTURE_MODES.join(' / '));
+          }
+        }
+      }
+      if (fn.object?.name === 'meo' && fn.property?.name === 'runProgram') {
+        if (!arg || (literal?.type === 'Literal' && !String(literal.value ?? '').trim())) {
+          report('error', 'meo.runProgram 需要非空命令行');
+        }
+        const opts = node.arguments[1];
+        const object = opts?.type === 'Identifier' ? scope.get(opts.name) : opts;
+        if (object?.type === 'ObjectExpression' && object.properties.some(p => !p.computed && (p.key?.name || p.key?.value) === 'env')) {
+          report('warn', 'meo.runProgram 不支持 env 参数。直接启动 powershell.exe 时引擎会自动调整子进程的 PSModulePath');
+        }
+      }
       if (fn.object?.object?.name === 'meo' && fn.object.property?.name === 'audio'
           && ['registerTemplate', 'templateMatch'].includes(fn.property?.name)) {
         const props = literal?.type === 'ObjectExpression' ? literal.properties : [];
@@ -47,6 +98,10 @@ function lintRealtimeCalls(code, report) {
       }
       if (literal?.type === 'Literal' && typeof literal.value === 'string') {
         const value = literal.value.trim();
+        if (fn.object?.object?.name === 'meo' && fn.object.property?.name === 'device' &&
+            fn.property?.name === 'createBackend' && value.toLowerCase() === 'adb') {
+          require('./adb-lint').lintAdbOptions(node.arguments[1], scope, report);
+        }
         if (fn.object?.name === 'meo' && fn.property?.name === 'setInputMode' && !inputModes.includes(value)) {
           report('error', 'meo.setInputMode 未知输入模式「' + value + '」，使用 ' + inputModes.filter(Boolean).join(' / ') + ' 或空字符串');
         }

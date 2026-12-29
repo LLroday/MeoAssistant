@@ -52,6 +52,7 @@ async function runScriptWorker(ctx, code, opts) {
   const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
   const token = createStep(origin, ctx.runtime);
   const owner = createInputOwner(ctx);
+  let deviceScope;
   const methods = new Map();
   const descriptors = [];
   function bind(name, receiver, key, sync = false) {
@@ -61,6 +62,18 @@ async function runScriptWorker(ctx, code, opts) {
   }
   for (const key of syncContext) bind(key, ctx, key, true);
   for (const key of asyncContext) bind(key, ctx, key);
+  bind('deviceProbe', {
+    probe(opts) {
+      if (ctx.dryRun || ctx.isChildSession) throw new NodeError('设备探测仅支持本机实跑');
+      return require('./device-backends').probeAvailableBackends(opts, token.signal);
+    },
+  }, 'probe');
+  bind('deviceRequest', {
+    request(...args) {
+      deviceScope ||= require('./device-session').createDeviceScope(ctx, token.signal);
+      return deviceScope.request(...args);
+    },
+  }, 'request');
   for (const key of Object.keys(ctx.host || {})) {
     bind('host.' + key, ctx.host, key, syncHost.has(key));
   }
@@ -132,6 +145,13 @@ async function runScriptWorker(ctx, code, opts) {
       });
       worker.once('error', e => finish(asError(e)));
       worker.once('exit', code => finish(new NodeError('脚本线程提前退出，退出码 ' + code)));
+      const pushListener = (key, value) => {
+        if (done || !worker) return;
+        try { worker.postMessage({ statePush: { vars: { [key]: value } } }); } catch { /* ignore */ }
+      };
+      const listeners = ctx.runtime ? (ctx.runtime._varPushListeners ||= new Set()) : null;
+      listeners?.add(pushListener);
+      token.signal.addEventListener('abort', () => listeners?.delete(pushListener), { once: true });
       worker.on('message', message => {
         if (done) return;
         const respond = packet => {
@@ -172,15 +192,20 @@ async function runScriptWorker(ctx, code, opts) {
     cancelDeadline?.();
     if (onAbort) token.signal.removeEventListener('abort', onAbort);
     cancelStep(token);
+    ctx.runtime?._varPushListeners?.clear?.();
     for (const cb of callbacks.values()) cb.reject(new StopRun());
     callbacks.clear();
     port1.close();
     port2.close();
     const terminating = worker?.terminate();
     try {
-      await owner.cleanup();
-      if (!ctx.runtime?._executorManaged && typeof ctx.runtime?.runCleanupHooks === 'function') {
-        await ctx.runtime.runCleanupHooks(ctx.runtime.abort ? 'stopped' : 'finished');
+      try {
+        try { await deviceScope?.close(); }
+        finally { await owner.cleanup(); }
+      } finally {
+        if (!ctx.runtime?._executorManaged && typeof ctx.runtime?.runCleanupHooks === 'function') {
+          await ctx.runtime.runCleanupHooks(ctx.runtime.abort ? 'stopped' : 'finished');
+        }
       }
     } finally {
       ctx.activeOcrProfile = previousProfile;

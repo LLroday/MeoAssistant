@@ -336,6 +336,13 @@ function createToolkit({
         return await require('../ui-graph-adaptation').adaptUiGraph({ uiGraphStore, runner, storage, broadcast }, input);
       }
       if (name === 'inspect_ui_controls') return await require('../ui-automation').inspectUiControls(a);
+      if (name === 'ui_control_action') return await require('../ui-automation').performUiControlAction(a);
+      if (name === 'toggle_sentinel_trigger') {
+        if (!runner || typeof runner.toggleSentinelTrigger !== 'function') {
+          return { ok: false, error: '当前运行器不支持哨兵触发器热开关' };
+        }
+        return runner.toggleSentinelTrigger(a.run_id, a.trigger_id, Boolean(a.enabled));
+      }
       if (name === 'review_bundle_export' || name === 'export_bundle') {
         return await require('../bundle-export-tool').exportTool(
           {storage,runner,autoTaskManager,projectStore,customNodeStore,sidecarStore,uiGraphStore},name,a);
@@ -380,6 +387,12 @@ function createToolkit({
         const options = require('../../shared/auto-task-contract').parseTaskRunOptions(input);
         const started = await autoTaskManager.launch(a.task_id, { ...options, source: 'ai' });
         return { ok: true, ...started };
+      }
+      if (name === 'set_auto_task_profile') {
+        if (!autoTaskManager) return { ok: false, error: '自动任务管理器未初始化' };
+        const task = autoTaskManager.setActiveProfile(a.task_id, a.profile_id ?? '');
+        if (!task) return { ok: false, error: `自动任务不存在: ${a.task_id}` };
+        return { ok: true, task_id: task.id, active_profile: task.active_profile || '', task };
       }
 
       if (name === 'list_node_types') return { ok: true, nodes: catalog(a.category) };
@@ -1617,7 +1630,22 @@ function createToolkit({
       }
 
       if (name === 'probe_window_background') {
-        return runner.probeWindow({ hwnd: a.hwnd || 0, window_title: a.window_title || '' });
+        const probe = await runner.probeWindow({ hwnd: a.hwnd || 0, window_title: a.window_title || '' });
+        return probe?.ok ? { ...probe, input_test_recipe: 'background_click_once' } : probe;
+      }
+
+      if (name === 'probe_adb_target') {
+        const { _source, ...options } = a;
+        const { checkField, normalizeAdbOptions } = require('../../shared/adb-contract');
+        const { createAdbBackend, listAdbDevices } = require('../../engine/backends/adb-backend');
+        for (const key of Object.keys(options)) {
+          if (['adbPath', 'frameSource', 'adapterId'].includes(key)) throw new Error('只读探测不支持 ' + key);
+          checkField(key, options[key]);
+        }
+        if (Object.keys(options).every(k => ['transport', 'timeoutMs'].includes(k))) return await listAdbDevices('adb', options);
+        const device = createAdbBackend(normalizeAdbOptions(options));
+        try { return await device.inspect(); }
+        finally { await device.close(); }
       }
 
       if (name === 'list_cdp_targets') {
