@@ -24,6 +24,7 @@ const { runProgramCommand } = require('../engine/program');
 const { captureSource } = require('../engine/capture-source');
 const { windowsPowerShellEnv } = require('../shared/program-environment');
 const winhelper = require('../engine/winhelper');
+const { terminateChildProcess } = require('../engine/process-exit');
 
 const VALID_RESOLUTIONS = ['1920x1080', '1600x900', '1280x720', '2560x1440'];
 const VALID_FPS = [30, 60];
@@ -712,6 +713,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
   let idleTimer = null;
   let idleScheduledAt = 0;
   let activeChildRuns = 0;
+  let shuttingDown = false;
 
   function persist() {
     if (!cfgPath) return;
@@ -802,18 +804,27 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     });
   }
 
+  const SHUTDOWN_ALLOWED_RPC = new Set(['closeSessionApps', 'shutdown', 'releaseAll']);
+
   async function rpc(method, params = {}, timeoutMs = 10000) {
+    if (shuttingDown && !SHUTDOWN_ALLOWED_RPC.has(method)) {
+      throw new Error('子会话正在关闭');
+    }
     const isPingOrShutdown = method === 'ping' || method === 'shutdown';
-    const maxAttempts = isPingOrShutdown ? 1 : 3;
+    const maxAttempts = (isPingOrShutdown || shuttingDown) ? 1 : 3;
     const nonIdempotent = NON_IDEMPOTENT_RPC.has(method);
     let revivedOnce = false;
     let lastErr = null;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (shuttingDown && !SHUTDOWN_ALLOWED_RPC.has(method)) {
+        throw new Error('子会话正在关闭');
+      }
       try {
         return await rpcOnceHttp(method, params, timeoutMs);
       } catch (e) {
         lastErr = e;
+        if (shuttingDown) throw e;
         const code = String(e?.code || '').toUpperCase();
         const msg = String(e?.message || '');
         const isRefused = code === 'ECONNREFUSED';
@@ -830,17 +841,20 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         }
         // Self-heal: if agent dropped while child session is still alive, relaunch agent once before retrying
         const activeSid = Number(childSessionId || lastKnownChildSid || 0);
-        if (isRefused && !revivedOnce && activeSid > 1 && process.platform === 'win32') {
+        if (isRefused && !revivedOnce && activeSid > 1 && process.platform === 'win32' && !shuttingDown) {
           revivedOnce = true;
           await launchAgentInSession(activeSid, { force: true }).catch(() => {});
           for (let waitTry = 0; waitTry < 10; waitTry += 1) {
+            if (shuttingDown) throw new Error('子会话正在关闭');
             await new Promise((r) => setTimeout(r, 350));
+            if (shuttingDown) throw new Error('子会话正在关闭');
             const alive = await rpcOnceHttp('ping', {}, 1200).then(() => true).catch(() => false);
             if (alive) break;
           }
         } else {
           await new Promise((r) => setTimeout(r, attempt * 200));
         }
+        if (shuttingDown) throw new Error('子会话正在关闭');
       }
     }
     throw lastErr;
@@ -949,6 +963,9 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     if (process.platform !== 'win32' || targetSid <= 1) return { ok: false, skipped: true };
     if (agentLaunchedForSid === targetSid && lastAgentConnected) return { ok: true, alreadyRunning: true };
     if (agentLaunchInFlight) return { ok: false, skipped: true, reason: 'in_flight' };
+    if (shuttingDown) {
+      return { ok: false, skipped: true, reason: 'shutting_down' };
+    }
     const now = Date.now();
     if (!force && agentLaunchedForSid === targetSid && (now - agentLaunchAttemptAt) < 4000) {
       return { ok: false, skipped: true, reason: 'cooldown' };
@@ -965,16 +982,19 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         args: `//B //Nologo "${vbsPath}"`,
         cwd: safeCwd,
       }, 8000);
+      if (shuttingDown) {
+        return { ok: false, skipped: true, reason: 'shutting_down' };
+      }
       if (res && res.ok) {
         return res;
       }
       agentLaunchedForSid = 0;
       // Fallback: install Startup shortcut if Task Scheduler RunEx is blocked by local policy
-      try { if (!isAutostartInstalled()) installAutostart(); } catch { /* ignore */ }
+      try { if (!shuttingDown && !isAutostartInstalled()) installAutostart(); } catch { /* ignore */ }
       return res || { ok: false };
     } catch (e) {
       agentLaunchedForSid = 0;
-      try { if (!isAutostartInstalled()) installAutostart(); } catch { /* ignore */ }
+      try { if (!shuttingDown && !isAutostartInstalled()) installAutostart(); } catch { /* ignore */ }
       return { ok: false, error: e.message || String(e) };
     } finally {
       agentLaunchInFlight = false;
@@ -1052,6 +1072,9 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
 
   function ensureHostDaemon() {
     if (hostProc && !hostProc.killed) return hostProc;
+    if (shuttingDown) {
+      throw new Error('子会话正在关闭');
+    }
     const exe = nativeHostPath();
     if (!fs.existsSync(exe)) {
       throw new Error('未找到子会话原生宿主程序 (native/meo-childsession-host.exe)，请先构建或检查安装目录');
@@ -1450,7 +1473,13 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       persist();
     }
 
+    if (shuttingDown) {
+      throw new Error('子会话正在关闭');
+    }
     const curEnv = lastEnv || await checkEnvironment().catch(() => null);
+    if (shuttingDown) {
+      throw new Error('子会话正在关闭');
+    }
 
     // Proactively suppress Win11 CrossDeviceResume multi-session logon error box (HKCU, zero UAC required)
     if (config.suppressCrossDevicePopup !== false && isNativeHostAvailable()) {
@@ -1461,11 +1490,17 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         }
       } catch { /* non-fatal */ }
     }
+    if (shuttingDown) {
+      throw new Error('子会话正在关闭');
+    }
 
     // Optional elevated logon-window guard when user opted in and host is currently non-admin
     const excludedIds = Array.isArray(config.excludedStartupItems) ? config.excludedStartupItems : [];
     if (useCleanStartup && useAdminGuard && !curEnv?.isAdmin) {
       await launchElevatedGuardIfNeeded(excludedIds).catch(() => {});
+    }
+    if (shuttingDown) {
+      throw new Error('子会话正在关闭');
     }
 
     // Prepare headless agent launcher script before connecting (launched instantly on login_complete via Task Scheduler RunEx)
@@ -1495,6 +1530,12 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         guardLogonTasks: config.guardLogonTasks !== false,
         excludedTaskPaths: excludedIds,
       }, 15000);
+      if (shuttingDown) {
+        stopAgentPoll();
+        rdpConnected = false;
+        rdpConnecting = false;
+        throw new Error('子会话正在关闭');
+      }
       if (hostRes?.connected) {
         rdpConnected = true;
         rdpConnecting = false;
@@ -1517,26 +1558,40 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     }
   }
 
-  async function disconnect({ logoff = null } = {}) {
+  async function disconnect({ logoff = null, budgetMs = 0, cancelToken = null } = {}) {
     stopAgentPoll();
     cancelIdleTimer();
+    const isCancelled = () => Boolean(cancelToken && cancelToken.cancelled);
     const doLogoff = logoff !== null && logoff !== undefined
       ? Boolean(logoff)
       : Boolean(config.logoffOnDisconnect);
     const sidToLogoff = Number(childSessionId || lastKnownChildSid || 0);
+    const bounded = Number(budgetMs) > 0;
+    const closeAppsWaitMs = bounded ? Math.min(1000, Math.max(300, Math.floor(budgetMs * 0.25))) : 2200;
+    const closeAppsTimeoutMs = bounded ? Math.min(1400, Math.max(500, Math.floor(budgetMs * 0.35))) : 6000;
+    const rpcStopTimeoutMs = bounded ? Math.min(700, Math.max(300, Math.floor(budgetMs * 0.18))) : 1500;
+    const hostDiscTimeoutMs = bounded ? Math.min(1500, Math.max(500, Math.floor(budgetMs * 0.35))) : 8000;
+    const logoffCliTimeoutMs = bounded ? Math.min(1500, Math.max(500, Math.floor(budgetMs * 0.35))) : 8000;
     // Best-effort release held keys, gracefully close session apps (flushing browser cookies), and stop agent on logoff
-    if (doLogoff) {
-      await rpc('closeSessionApps', { waitMs: 2200, force: false }, 6000).catch(() => {});
-      await rpc('shutdown', {}, 1500).catch(() => rpc('releaseAll', {}, 1500).catch(() => {}));
-    } else {
-      await rpc('releaseAll', {}, 1500).catch(() => {});
+    if (!isCancelled()) {
+      if (doLogoff) {
+        await rpc('closeSessionApps', { waitMs: closeAppsWaitMs, force: false }, closeAppsTimeoutMs).catch(() => {});
+        if (!isCancelled()) {
+          await rpc('shutdown', {}, rpcStopTimeoutMs).catch(() => {
+            if (isCancelled()) return;
+            return rpc('releaseAll', {}, rpcStopTimeoutMs).catch(() => {});
+          });
+        }
+      } else {
+        await rpc('releaseAll', {}, rpcStopTimeoutMs).catch(() => {});
+      }
     }
-    if (hostProc && !hostProc.killed) {
-      await hostCall('disconnect', { logoff: doLogoff }, 8000).catch(() => {});
+    if (!isCancelled() && hostProc && !hostProc.killed) {
+      await hostCall('disconnect', { logoff: doLogoff }, hostDiscTimeoutMs).catch(() => {});
     }
     // Guarantee exact WTS logoff even when RDP host was already disconnected or not spawned in this launch
-    if (doLogoff && sidToLogoff > 1 && process.platform === 'win32' && isNativeHostAvailable()) {
-      await runNativeCli(nativeHostPath(), [`--logoff-session=${sidToLogoff}`], 8000).catch(() => {});
+    if (!isCancelled() && doLogoff && sidToLogoff > 1 && process.platform === 'win32' && isNativeHostAvailable()) {
+      await runNativeCli(nativeHostPath(), [`--logoff-session=${sidToLogoff}`], logoffCliTimeoutMs).catch(() => {});
     }
     rdpConnected = false;
     rdpConnecting = false;
@@ -1734,26 +1789,59 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     };
   }
 
-  async function shutdown() {
+  async function shutdown({ budgetMs = 4500 } = {}) {
+    shuttingDown = true;
     stopAgentPoll();
     cancelIdleTimer();
+    const totalBudget = Math.max(1500, Number(budgetMs) || 4500);
+    const reserveHostKillMs = Math.min(1800, Math.floor(totalBudget * 0.45));
+    const disconnectBudgetMs = Math.max(700, totalBudget - reserveHostKillMs);
+    const cancelToken = { cancelled: false };
     if (config.logoffOnAppExit !== false && (ownedChildSession || rdpConnected)) {
+      let discTimer = null;
       try {
-        await disconnect({ logoff: true });
-      } catch { /* ignore */ }
-    }
-    if (hostProc && !hostProc.killed) {
-      try {
-        await hostCall('quit', {}, 2500);
-      } catch {
-        try { hostProc?.kill(); } catch { /* ignore */ }
+        await Promise.race([
+          disconnect({ logoff: true, budgetMs: disconnectBudgetMs, cancelToken }),
+          new Promise((resolve) => {
+            discTimer = setTimeout(() => {
+              cancelToken.cancelled = true;
+              resolve();
+            }, disconnectBudgetMs);
+            discTimer.unref?.();
+          }),
+        ]);
+      } catch { /* ignore */ } finally {
+        cancelToken.cancelled = true;
+        if (discTimer) clearTimeout(discTimer);
       }
+    }
+    for (const item of hostPending.values()) {
+      clearTimeout(item.timer);
+      item.reject(new Error('子会话宿主正在关闭'));
+    }
+    hostPending.clear();
+    let hostExitResult = { exited: true, forced: false, treeKilled: false };
+    if (hostProc) {
+      const ref = hostProc;
       hostProc = null;
+      const quitId = ++hostSeq;
+      hostExitResult = await terminateChildProcess(ref, {
+        graceMs: Math.min(1200, Math.floor(reserveHostKillMs * 0.5)),
+        forceTimeoutMs: Math.max(500, reserveHostKillMs - 600),
+        sendShutdown: () => {
+          try {
+            if (ref.stdin && ref.stdin.writable) {
+              ref.stdin.write(`${JSON.stringify({ id: quitId, method: 'quit', params: {} })}\n`);
+            }
+          } catch { /* ignore */ }
+        },
+      });
     }
     rdpConnected = false;
     rdpConnecting = false;
     previewVisible = false;
     childSessionId = null;
+    return hostExitResult;
   }
 
   return {

@@ -1,9 +1,13 @@
 'use strict';
 
-const { app, BrowserWindow } = require('electron');
+const fs = require('node:fs');
 
 const REPO_URL = 'https://github.com/LLroday/MeoAssistant';
 const RELEASES_URL = `${REPO_URL}/releases`;
+
+function getDefaultElectron() {
+  return require('electron');
+}
 
 function normalizeMirrorUrl(raw) {
   const s = String(raw || '').trim();
@@ -24,12 +28,22 @@ function formatReleaseNotes(notes) {
   return String(notes);
 }
 
-function createAppUpdater({ getSettings, prepareForInstall } = {}) {
+function createAppUpdater({
+  getSettings,
+  prepareForInstall,
+  onInstallError,
+  electronModule,
+  loadAutoUpdater,
+} = {}) {
+  const { app, BrowserWindow } = electronModule || getDefaultElectron();
   const currentVersion = app.getVersion();
   const isPackaged = Boolean(app.isPackaged);
   let autoUpdater = null;
   let initialized = false;
   let lastMirrorUrl = null;
+  let phase = 'idle'; // 'idle' | 'preparing' | 'dispatching'
+  let activeInstallError = null;
+  let downloadedFilePath = '';
 
   let state = {
     status: isPackaged ? 'idle' : 'dev',
@@ -89,7 +103,9 @@ function createAppUpdater({ getSettings, prepareForInstall } = {}) {
     if (initialized || !isPackaged) return Boolean(autoUpdater);
     initialized = true;
     try {
-      ({ autoUpdater } = require('electron-updater'));
+      autoUpdater = typeof loadAutoUpdater === 'function'
+        ? loadAutoUpdater()
+        : require('electron-updater').autoUpdater;
     } catch (e) {
       patchState({ status: 'error', error: `自动更新模块未加载：${e.message || e}` });
       return false;
@@ -137,6 +153,7 @@ function createAppUpdater({ getSettings, prepareForInstall } = {}) {
     });
 
     autoUpdater.on('update-downloaded', (info) => {
+      downloadedFilePath = String(info?.downloadedFile || autoUpdater?.downloadedUpdateHelper?.file || '');
       patchState({
         status: 'downloaded',
         latestVersion: info?.version || state.latestVersion,
@@ -146,11 +163,25 @@ function createAppUpdater({ getSettings, prepareForInstall } = {}) {
     });
 
     autoUpdater.on('error', (err) => {
+      const msg = err?.message ? String(err.message) : String(err || '未知更新错误');
+      if (phase === 'preparing') {
+        // Ignore unrelated background errors during controlled shutdown/preparation;
+        // do not trigger premature recovery before preparation finishes.
+        return;
+      }
+      const wasDispatching = phase === 'dispatching';
+      if (wasDispatching) {
+        phase = 'idle';
+        activeInstallError = msg;
+      }
       patchState({
         status: 'error',
-        error: err?.message ? String(err.message) : String(err || '未知更新错误'),
+        error: msg,
         checkedAt: Date.now(),
       });
+      if (wasDispatching && typeof onInstallError === 'function') {
+        try { onInstallError(err, msg); } catch { /* ignore */ }
+      }
     });
 
     return true;
@@ -192,18 +223,73 @@ function createAppUpdater({ getSettings, prepareForInstall } = {}) {
     }
   }
 
+  function suppressAutoInstallOnQuit() {
+    if (autoUpdater) {
+      autoUpdater.autoInstallOnAppQuit = false;
+    }
+  }
+
   async function installUpdate() {
     if (!isPackaged || !autoUpdater) return { ok: false, error: '当前没有待安装的更新' };
     if (state.status !== 'downloaded') return { ok: false, error: '更新尚未下载完成' };
+    if (phase !== 'idle') return { ok: true, alreadyInstalling: true };
+
+    // Preflight downloaded artifact before tearing down UI/backend so a missing
+    // installer (NsisUpdater ENOENT -> shell.openPath silent quit) cannot exit cleanly without installing.
+    const candidateFile = downloadedFilePath || String(autoUpdater?.downloadedUpdateHelper?.file || '');
+    if (candidateFile && !fs.existsSync(candidateFile)) {
+      const msg = `已下载的更新安装包不存在或已被清理，请重新下载更新：${candidateFile}`;
+      patchState({ status: 'error', error: msg });
+      return { ok: false, error: msg };
+    }
+
+    phase = 'preparing';
+    activeInstallError = null;
     try {
       if (typeof prepareForInstall === 'function') {
         await prepareForInstall();
       }
+    } catch (e) {
+      const msg = e?.message ? String(e.message) : String(e);
+      phase = 'idle';
+      if (e && (e.cancelled || e.busy)) {
+        return { ok: false, ...(e.cancelled ? { cancelled: true } : { busy: true }), error: msg };
+      }
+      patchState({ status: 'error', error: msg });
+      if (typeof onInstallError === 'function') {
+        try { onInstallError(e, msg); } catch { /* ignore */ }
+      }
+      return { ok: false, error: msg };
+    }
+
+    // Revalidate downloaded artifact immediately before dispatch (it could have been removed during teardown;
+    // electron-updater's NsisUpdater ENOENT fallback via shell.openPath resolves without triggering 'error').
+    const postPrepFile = downloadedFilePath || String(autoUpdater?.downloadedUpdateHelper?.file || '');
+    if (postPrepFile && !fs.existsSync(postPrepFile)) {
+      const msg = `更新安装包在准备阶段丢失或不可用，无法启动安装：${postPrepFile}`;
+      phase = 'idle';
+      patchState({ status: 'error', error: msg });
+      if (typeof onInstallError === 'function') {
+        try { onInstallError(new Error(msg), msg); } catch { /* ignore */ }
+      }
+      return { ok: false, error: msg };
+    }
+
+    phase = 'dispatching';
+    try {
       autoUpdater.quitAndInstall(false, true);
+      if (activeInstallError) {
+        return { ok: false, error: activeInstallError };
+      }
       return { ok: true };
     } catch (e) {
       const msg = e?.message ? String(e.message) : String(e);
+      const wasDispatching = phase === 'dispatching';
+      phase = 'idle';
       patchState({ status: 'error', error: msg });
+      if (wasDispatching && typeof onInstallError === 'function') {
+        try { onInstallError(e, msg); } catch { /* ignore */ }
+      }
       return { ok: false, error: msg };
     }
   }
@@ -222,6 +308,7 @@ function createAppUpdater({ getSettings, prepareForInstall } = {}) {
     checkForUpdates,
     downloadUpdate,
     installUpdate,
+    suppressAutoInstallOnQuit,
     scheduleStartupCheck,
   };
 }

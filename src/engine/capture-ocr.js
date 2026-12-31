@@ -2,7 +2,7 @@
 
 const winhelper = require('./winhelper');
 const vision = require('./vision-backend');
-const { ocrFile, ocrShm } = require('./ocr');
+const { ocrFile, ocrShm, isShuttingDown, getShutdownEpoch } = require('./ocr');
 const { withCaptureFrames } = require('./frame-lease');
 const { isStopError } = require('./primitives');
 
@@ -18,6 +18,10 @@ function saveOcrCrop(captureId, region = '', scale = 0, pad, outPath = '', opts 
 
 async function readCaptureOcr(settings, captureId, region = '', opts = {}) {
   const { scale = 0, pad, lang = '' } = opts;
+  const startEpoch = typeof getShutdownEpoch === 'function' ? getShutdownEpoch() : 0;
+  if (typeof isShuttingDown === 'function' && isShuttingDown()) {
+    return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable' };
+  }
   const config = {
     lang,
     backend: String(settings.ocr_backend || 'auto').trim().toLowerCase(),
@@ -45,12 +49,24 @@ async function readCaptureOcr(settings, captureId, region = '', opts = {}) {
           preprocess: opts.preprocess || '', invert: Boolean(opts.invert), contrast: Number(opts.contrast) || 0,
         });
       });
-      if (res?.ok || (res && !res.skipped && config.strictProfile)) return res;
+      if (res?.ok || res?.shutdown || (res && !res.skipped && config.strictProfile)) return res;
+      if ((typeof isShuttingDown === 'function' && isShuttingDown())
+        || (typeof getShutdownEpoch === 'function' && getShutdownEpoch() !== startEpoch)) {
+        return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable' };
+      }
       fallbackReason = res?.error || res?.reason || 'shm_unavailable';
     } catch (e) {
       if (isStopError(e)) throw e;
+      if ((typeof isShuttingDown === 'function' && isShuttingDown())
+        || (typeof getShutdownEpoch === 'function' && getShutdownEpoch() !== startEpoch)) {
+        return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable' };
+      }
       fallbackReason = e.message;
     }
+  }
+  if ((typeof isShuttingDown === 'function' && isShuttingDown())
+    || (typeof getShutdownEpoch === 'function' && getShutdownEpoch() !== startEpoch)) {
+    return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable' };
   }
   const crop = await saveOcrCrop(captureId, region, scale, pad, '', opts);
   if (!crop?.path) throw new Error(crop?.error || 'OCR 裁图失败');

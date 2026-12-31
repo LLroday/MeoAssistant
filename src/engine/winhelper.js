@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const { observeCapture, captureSource } = require('./capture-source');
+const { terminateChildProcess } = require('./process-exit');
 const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const importProtocols = new WeakMap();
 const importQueue = new WeakMap();
@@ -17,6 +18,8 @@ let child = null;
 let buffer = '';
 let seq = 0;
 let restarts = 0;
+let shuttingDown = false;
+const terminatingProcs = new Set();
 const pending = new Map();
 const hotkeyListeners = new Set();
 let lastHotkeyConfig = null;
@@ -81,6 +84,9 @@ function exePath() {
 }
 
 function ensureChild() {
+  if (shuttingDown) {
+    throw new Error('本机助手正在关闭');
+  }
   if (child && !child.killed) return child;
   restarts += 1;
   latestCapture = null;
@@ -244,7 +250,8 @@ function send(method, params, timeout, attachment) {
   });
 }
 
-function shutdown() {
+async function shutdown({ rejectNewCalls = false } = {}) {
+  if (rejectNewCalls) shuttingDown = true;
   latestCapture = null;
   clearIdleTrimTimer();
   dirtySinceTrim = false;
@@ -255,15 +262,42 @@ function shutdown() {
     item.reject(new Error('本机助手 已关闭'));
   }
   pending.clear();
-  if (ref && !ref.killed) {
-    try {
-      if (ref.stdin && ref.stdin.writable) {
-        ref.stdin.write(`${JSON.stringify({ id: ++seq, method: 'shutdown', params: {} })}\n`);
-      }
-    } catch { /* ignore */ }
-    const t = setTimeout(() => { try { ref?.kill(); } catch { /* ignore */ } }, 300);
-    t.unref?.();
+  try {
+    if (!ref) return { exited: true, forced: false, treeKilled: false };
+    terminatingProcs.add(ref);
+    const res = await terminateChildProcess(ref, {
+      graceMs: 600,
+      forceTimeoutMs: 1200,
+      sendShutdown: () => {
+        if (ref.stdin && ref.stdin.writable) {
+          ref.stdin.write(`${JSON.stringify({ id: ++seq, method: 'shutdown', params: {} })}\n`);
+        }
+      },
+    });
+    if (res?.exited !== false) terminatingProcs.delete(ref);
+    return res;
+  } finally {
+    if (rejectNewCalls) shuttingDown = false;
   }
+}
+
+async function forceKillAll() {
+  const targets = new Set(terminatingProcs);
+  if (child) {
+    targets.add(child);
+    child = null;
+  }
+  if (targets.size === 0) return { exited: true, forced: false, treeKilled: false };
+  const results = await Promise.all(Array.from(targets).map((p) =>
+    terminateChildProcess(p, { graceMs: 50, forceTimeoutMs: 900 }).then((res) => {
+      if (res?.exited !== false) terminatingProcs.delete(p);
+      return res;
+    })));
+  return {
+    exited: results.every((r) => r?.exited !== false),
+    forced: results.some((r) => Boolean(r?.forced)),
+    treeKilled: results.some((r) => Boolean(r?.treeKilled)),
+  };
 }
 
 function onHotkey(fn) {
@@ -286,4 +320,4 @@ function restartCount() {
   return restarts;
 }
 
-module.exports = { call, captureStatus, shutdown, isRunning: () => Boolean(child && !child.killed), restartCount, onHotkey, setHotkeys, setIdleTrimMs };
+module.exports = { call, captureStatus, shutdown, forceKillAll, isRunning: () => Boolean(child && !child.killed), restartCount, onHotkey, setHotkeys, setIdleTrimMs };

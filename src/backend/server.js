@@ -433,38 +433,115 @@ async function startBackendServer({
     } catch { /* ignore */ }
   };
 
-  async function shutdown() {
-    if (closed) return;
+  let shutdownPromise = null;
+
+  async function shutdown({ budgetMs = 5500 } = {}) {
+    if (shutdownPromise) return shutdownPromise;
     closed = true;
-    cleanupRuntimeSessionFile();
-    scheduler?.shutdown();
-    autoTaskManager?.shutdown();
-    notificationService.shutdown();
-    supervisor?.shutdown();
-    agentBridge?.shutdown();
-    routeRecorder?.shutdown();
-    uiGraphRecorder?.shutdown();
-    await demoRecorder?.shutdown();
-    await sidecarStore?.shutdown();
-    await childSession?.shutdown();
-    await runner.shutdown();
-    for (const ws of clients) {
-      try { ws.close(); } catch { /* ignore */ }
-    }
-    clients.clear();
-    if (wss) {
-      await new Promise((resolve) => {
-        try { wss.close(() => resolve()); } catch { resolve(); }
+    shutdownPromise = (async () => {
+      cleanupRuntimeSessionFile();
+      scheduler?.shutdown();
+      autoTaskManager?.shutdown();
+      notificationService.shutdown();
+      supervisor?.shutdown();
+      agentBridge?.shutdown();
+      routeRecorder?.shutdown();
+      uiGraphRecorder?.shutdown();
+
+      const totalBudget = Math.max(2000, Number(budgetMs) || 5500);
+      const consumerBudget = Math.min(2800, Math.max(1000, Math.floor(totalBudget * 0.5)));
+      const daemonBudget = Math.max(1200, totalBudget - consumerBudget);
+      const failures = [];
+
+      const raceBounded = (promise, ms, label) => new Promise((resolve) => {
+        let settled = false;
+        const t = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          resolve({ timedOut: true, label });
+        }, ms);
+        t.unref?.();
+        Promise.resolve(promise).then(
+          (value) => { if (!settled) { settled = true; clearTimeout(t); resolve({ timedOut: false, value }); } },
+          (error) => { if (!settled) { settled = true; clearTimeout(t); resolve({ timedOut: false, error }); } },
+        );
       });
-    }
-    if (server) {
-      await new Promise((resolve) => {
-        try {
-          server.close(() => resolve());
+
+      // Stage 1: stop all native-helper consumers (demoRecorder saves audio.wav & hides HUD while winhelper is alive)
+      const stage1Tasks = [
+        ['demoRecorder', () => demoRecorder?.shutdown()],
+        ['sidecarStore', () => sidecarStore?.shutdown()],
+        ['childSession', () => childSession?.shutdown({ budgetMs: consumerBudget })],
+        ['runner.stopActiveRuns', () => (typeof runner.stopActiveRuns === 'function'
+          ? runner.stopActiveRuns({ stopBudgetMs: Math.min(1200, Math.floor(consumerBudget * 0.6)) })
+          : null)],
+      ];
+      const stage1Res = await raceBounded(
+        Promise.allSettled(stage1Tasks.map(([, fn]) => Promise.resolve().then(fn))),
+        consumerBudget,
+        'stage1_consumers',
+      );
+      if (stage1Res.timedOut) {
+        failures.push({ component: 'stage1_consumers', error: `timed out after ${consumerBudget}ms` });
+      } else if (Array.isArray(stage1Res.value)) {
+        for (let i = 0; i < stage1Res.value.length; i += 1) {
+          const name = stage1Tasks[i][0];
+          const r = stage1Res.value[i];
+          if (r.status === 'rejected') {
+            failures.push({ component: name, error: r.reason?.message || String(r.reason) });
+          } else if (r.value && (r.value.ok === false || r.value.exited === false)) {
+            failures.push({ component: name, detail: r.value });
+          }
+        }
+      }
+
+      // Stage 2: shut down shared native daemons (OCR, VisionPro, WinHelper) AFTER consumers have flushed
+      const stage2Res = await raceBounded(
+        typeof runner.shutdownDaemons === 'function' ? runner.shutdownDaemons() : runner.shutdown(),
+        daemonBudget,
+        'stage2_daemons',
+      );
+      if (stage2Res.timedOut) {
+        failures.push({ component: 'stage2_daemons', error: `timed out after ${daemonBudget}ms` });
+      } else if (stage2Res.error) {
+        failures.push({ component: 'stage2_daemons', error: stage2Res.error?.message || String(stage2Res.error) });
+      } else if (stage2Res.value && stage2Res.value.ok === false) {
+        failures.push({ component: 'stage2_daemons', detail: stage2Res.value });
+      }
+
+      for (const ws of clients) {
+        try { ws.close(); } catch { /* ignore */ }
+      }
+      clients.clear();
+
+      const closeBounded = (fn, ms = 800) => new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(t);
+          resolve();
+        };
+        const t = setTimeout(finish, ms);
+        t.unref?.();
+        try { fn(finish); } catch { finish(); }
+      });
+
+      if (wss) {
+        await closeBounded((done) => wss.close(done), 600);
+      }
+      if (server) {
+        await closeBounded((done) => {
+          server.close(done);
           server.closeAllConnections?.();
-        } catch { resolve(); }
-      });
-    }
+        }, 800);
+      }
+      if (failures.length > 0) {
+        process.stderr.write(`[server.shutdown] incomplete cleanup: ${JSON.stringify(failures)}\n`);
+      }
+      return { ok: failures.length === 0, failures };
+    })();
+    return shutdownPromise;
   }
 
   const services = {
@@ -509,6 +586,10 @@ async function startBackendServer({
   };
 
   server = http.createServer(async (req, res) => {
+    if (closed) {
+      sendError(res, 503, '本地服务正在关闭');
+      return;
+    }
     const reqHost = req.headers.host || '';
     if (!isLoopbackHostHeader(reqHost)) {
       sendError(res, 403, '禁止非本机 Host 访问（防 DNS 重绑定保护）');
@@ -667,6 +748,10 @@ async function startBackendServer({
     },
   });
   wss.on('connection', (ws) => {
+    if (closed) {
+      try { ws.close(1001, 'Server shutting down'); } catch { /* ignore */ }
+      return;
+    }
     clients.add(ws);
     ws.on('close', () => clients.delete(ws));
     ws.on('error', () => clients.delete(ws));
@@ -726,6 +811,28 @@ async function startBackendServer({
     }
   } catch { /* ignore */ }
 
+  async function forceCleanupDaemons(timeoutMs = 1200) {
+    let timer = null;
+    try {
+      const winhelper = require('../engine/winhelper');
+      const visionBackend = require('../engine/vision-backend');
+      const { forceKillAll: ocrForceKill } = require('../engine/ocr');
+      await Promise.race([
+        Promise.allSettled([
+          Promise.resolve().then(() => ocrForceKill()),
+          Promise.resolve().then(() => visionBackend.forceKillPro()),
+          Promise.resolve().then(() => winhelper.forceKillAll()),
+        ]),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, Math.max(300, Number(timeoutMs) || 1200));
+          timer.unref?.();
+        }),
+      ]);
+    } catch { /* ignore */ } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   return {
     server,
     wss,
@@ -735,6 +842,7 @@ async function startBackendServer({
     authToken: effectiveAuthToken,
     services,
     shutdown,
+    forceCleanupDaemons,
   };
 }
 

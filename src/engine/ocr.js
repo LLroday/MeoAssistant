@@ -6,6 +6,7 @@ const path = require('node:path');
 const { execFile, spawn } = require('node:child_process');
 const { windowsPowerShellEnv } = require('../shared/program-environment');
 const visionBackend = require('./vision-backend');
+const { terminateChildProcess } = require('./process-exit');
 
 const VALID_OCR_PROFILES = Object.freeze(['auto', 'fast', 'accurate', 'vlm']);
 const DEFAULT_VLM_OCR_PROMPT = 'Extract all visible UI text, labels, numbers, and button captions in reading order. Return one text line per line without extra commentary or markdown fences.';
@@ -151,64 +152,80 @@ const OCR_SCRIPT = resolveNodeFile('ocr.ps1');
 const OCR_SERVER_SCRIPT = resolveNodeFile('ocr-server.ps1');
 
 let serverProc = null;
-let serverBuffer = '';
 let serverSeq = 0;
+let shuttingDown = false;
+let shutdownEpoch = 0;
 const serverPending = new Map();
+const legacyProcs = new Set();
+const terminatingOcrProcs = new Set();
+
+function resolvePendingForProc(proc, payload) {
+  for (const [id, item] of serverPending.entries()) {
+    if (!proc || item.proc === proc) {
+      serverPending.delete(id);
+      clearTimeout(item.timer);
+      item.resolve(payload);
+    }
+  }
+}
 
 function ensureServer() {
+  if (shuttingDown) {
+    throw new Error('OCR 服务正在关闭');
+  }
   if (serverProc && !serverProc.killed) return serverProc;
-  serverProc = spawn(
+  const proc = spawn(
     'powershell.exe',
     ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', OCR_SERVER_SCRIPT],
     { env: windowsPowerShellEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
   );
-  serverBuffer = '';
-  serverProc.stdin.on('error', () => {});
-  serverProc.stdout.setEncoding('utf8');
-  serverProc.stdout.on('data', (chunk) => {
-    serverBuffer += chunk;
+  serverProc = proc;
+  let procBuffer = '';
+  proc.stdin.on('error', () => {});
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    if (serverProc !== proc) return;
+    procBuffer += chunk;
     let idx;
-    while ((idx = serverBuffer.indexOf('\n')) >= 0) {
-      const line = serverBuffer.slice(0, idx).trim();
-      serverBuffer = serverBuffer.slice(idx + 1);
+    while ((idx = procBuffer.indexOf('\n')) >= 0) {
+      const line = procBuffer.slice(0, idx).trim();
+      procBuffer = procBuffer.slice(idx + 1);
       if (!line || !line.startsWith('{')) continue;
       let msg;
       try { msg = JSON.parse(line); } catch { continue; }
       const item = serverPending.get(msg.id);
-      if (!item) continue;
+      if (!item || item.proc !== proc) continue;
       serverPending.delete(msg.id);
       clearTimeout(item.timer);
       item.resolve(msg);
     }
   });
-  serverProc.stderr.setEncoding('utf8');
-  serverProc.stderr.on('data', (chunk) => {
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (chunk) => {
     const t = String(chunk).trim();
     if (t) process.stderr.write(`[ocr-server] ${t}\n`);
   });
-  serverProc.on('error', (err) => {
-    for (const item of serverPending.values()) {
-      clearTimeout(item.timer);
-      item.resolve({ ok: false, error: `OCR 启动失败: ${err.message}` });
-    }
-    serverPending.clear();
-    serverProc = null;
+  proc.on('error', (err) => {
+    resolvePendingForProc(proc, { ok: false, error: `OCR 启动失败: ${err.message}` });
+    if (serverProc === proc) serverProc = null;
   });
-  serverProc.on('exit', () => {
-    for (const item of serverPending.values()) {
-      clearTimeout(item.timer);
-      item.resolve({ ok: false, error: 'OCR 常驻进程已退出' });
-    }
-    serverPending.clear();
-    serverProc = null;
+  proc.on('exit', () => {
+    resolvePendingForProc(proc, { ok: false, error: 'OCR 常驻进程已退出' });
+    if (serverProc === proc) serverProc = null;
   });
-  return serverProc;
+  return proc;
 }
 
 function callServer(payload, timeoutMs = 20000) {
+  if (shuttingDown) {
+    return Promise.resolve({ ok: false, shutdown: true, error: 'OCR 服务正在关闭' });
+  }
   return new Promise((resolve) => {
     let proc;
-    try { proc = ensureServer(); } catch (e) { resolve({ ok: false, error: e.message }); return; }
+    try { proc = ensureServer(); } catch (e) {
+      resolve({ ok: false, ...(shuttingDown ? { shutdown: true } : {}), error: e.message });
+      return;
+    }
     const id = ++serverSeq;
     const timer = setTimeout(() => {
       if (serverPending.has(id)) {
@@ -216,7 +233,7 @@ function callServer(payload, timeoutMs = 20000) {
         resolve({ ok: false, error: 'OCR 识别超时' });
       }
     }, timeoutMs);
-    serverPending.set(id, { resolve, timer });
+    serverPending.set(id, { resolve, timer, proc });
     try {
       proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
     } catch (e) {
@@ -227,17 +244,65 @@ function callServer(payload, timeoutMs = 20000) {
   });
 }
 
-function shutdown() {
-  if (serverProc && !serverProc.killed) {
-    try {
-      if (serverProc.stdin && serverProc.stdin.writable) {
-        serverProc.stdin.write(`${JSON.stringify({ id: ++serverSeq, method: 'shutdown' })}\n`);
-      }
-    } catch { /* ignore */ }
-    const ref = serverProc;
-    const t = setTimeout(() => { try { ref?.kill(); } catch { /* ignore */ } }, 250);
-    t.unref?.();
+async function shutdown() {
+  shuttingDown = true;
+  shutdownEpoch += 1;
+  const ref = serverProc;
+  serverProc = null;
+  resolvePendingForProc(null, { ok: false, shutdown: true, error: 'OCR 常驻进程已关闭' });
+  const legacyList = Array.from(legacyProcs);
+  legacyProcs.clear();
+  try {
+    const kills = [];
+    if (ref) {
+      terminatingOcrProcs.add(ref);
+      kills.push(terminateChildProcess(ref, {
+        graceMs: 500,
+        forceTimeoutMs: 1200,
+        sendShutdown: () => {
+          if (ref.stdin && ref.stdin.writable) {
+            ref.stdin.write(`${JSON.stringify({ id: ++serverSeq, method: 'shutdown' })}\n`);
+          }
+        },
+      }).then((res) => {
+        if (res?.exited !== false) terminatingOcrProcs.delete(ref);
+        return res;
+      }));
+    }
+    for (const lp of legacyList) {
+      terminatingOcrProcs.add(lp);
+      kills.push(terminateChildProcess(lp, { graceMs: 100, forceTimeoutMs: 1000 }).then((res) => {
+        if (res?.exited !== false) terminatingOcrProcs.delete(lp);
+        return res;
+      }));
+    }
+    if (kills.length === 0) return { exited: true, forced: false, treeKilled: false };
+    const results = await Promise.all(kills);
+    const allExited = results.every((r) => r?.exited !== false);
+    const anyForced = results.some((r) => Boolean(r?.forced));
+    const anyTreeKilled = results.some((r) => Boolean(r?.treeKilled));
+    return { exited: allExited, forced: anyForced, treeKilled: anyTreeKilled };
+  } finally {
+    shuttingDown = false;
   }
+}
+
+async function forceKillAll() {
+  const targets = new Set(terminatingOcrProcs);
+  if (serverProc) { targets.add(serverProc); serverProc = null; }
+  for (const lp of legacyProcs) targets.add(lp);
+  legacyProcs.clear();
+  if (targets.size === 0) return { exited: true, forced: false, treeKilled: false };
+  const results = await Promise.all(Array.from(targets).map((p) =>
+    terminateChildProcess(p, { graceMs: 50, forceTimeoutMs: 900 }).then((res) => {
+      if (res?.exited !== false) terminatingOcrProcs.delete(p);
+      return res;
+    })));
+  return {
+    exited: results.every((r) => r?.exited !== false),
+    forced: results.some((r) => Boolean(r?.forced)),
+    treeKilled: results.some((r) => Boolean(r?.treeKilled)),
+  };
 }
 
 function normalizeText(value) {
@@ -424,10 +489,18 @@ async function ocrShm(shmName, opts = {}) {
     singleLine: Boolean(singleLine),
   };
 
+  const startEpoch = shutdownEpoch;
+  if (shuttingDown) {
+    return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable', requested_profile: reqProfile, actual_profile: 'unavailable' };
+  }
+
   let fallbackReason = '';
   if (reqProfile === 'accurate') {
     const accDir = resolveOcrProfileDir('accurate', { modelDir, accurateModelDir });
     const accSt = accDir && fs.existsSync(accDir) ? await probeOnnxOcr(accDir, visionProPath, false) : null;
+    if (shuttingDown || shutdownEpoch !== startEpoch) {
+      return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable', requested_profile: reqProfile, actual_profile: 'unavailable' };
+    }
     if (canRecognize(accSt, singleLine)) {
       const onnxRes = await visionBackend.ocrOnnx({ ...rpcBase, modelDir: accDir }, { customPath: visionProPath });
       if (onnxRes && onnxRes.ok) {
@@ -454,8 +527,14 @@ async function ocrShm(shmName, opts = {}) {
     }
   }
 
+  if (shuttingDown || shutdownEpoch !== startEpoch) {
+    return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable', requested_profile: reqProfile, actual_profile: 'unavailable' };
+  }
   const fastDir = resolveOcrProfileDir('fast', { modelDir, accurateModelDir });
   const fastSt = await probeOnnxOcr(fastDir, visionProPath, false);
+  if (shuttingDown || shutdownEpoch !== startEpoch) {
+    return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable', requested_profile: reqProfile, actual_profile: 'unavailable' };
+  }
   if (canRecognize(fastSt, singleLine)) {
     const onnxRes = await visionBackend.ocrOnnx({ ...rpcBase, modelDir: fastDir || '' }, { customPath: visionProPath });
     if (onnxRes && onnxRes.ok) {
@@ -510,6 +589,12 @@ async function ocrFile(filePath, opts = {}) {
     return { ok: false, error: e.message, requested_profile: String(profile || ''), actual_profile: 'unavailable' };
   }
 
+  const startEpoch = shutdownEpoch;
+  if (shuttingDown) {
+    if (!keepFile && filePath) { try { fs.unlinkSync(filePath); } catch { /* ignore */ } }
+    return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable', requested_profile: reqProfile, actual_profile: 'unavailable' };
+  }
+
   let fallbackReason = '';
   try {
     // Tier 3: VLM multimodal semantic OCR (explicitly requested, Fail-Loud if unconfigured/failed)
@@ -521,6 +606,9 @@ async function ocrFile(filePath, opts = {}) {
     if (reqProfile === 'accurate') {
       const accDir = resolveOcrProfileDir('accurate', { modelDir, accurateModelDir });
       const accSt = accDir && fs.existsSync(accDir) ? await probeOnnxOcr(accDir, visionProPath, false) : null;
+      if (shuttingDown || shutdownEpoch !== startEpoch) {
+        return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable', requested_profile: reqProfile, actual_profile: 'unavailable' };
+      }
       if (canRecognize(accSt, singleLine)) {
         try {
           const onnxRes = await visionBackend.ocrOnnx({
@@ -563,9 +651,15 @@ async function ocrFile(filePath, opts = {}) {
     }
 
     // Tier 1: Fast local ONNX OCR (default PP-OCRv4 mobile)
+    if (shuttingDown || shutdownEpoch !== startEpoch) {
+      return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable', requested_profile: reqProfile, actual_profile: 'unavailable' };
+    }
     if (mode === 'onnx' || mode === 'auto') {
       const fastDir = resolveOcrProfileDir('fast', { modelDir, accurateModelDir });
       const onnxSt = await probeOnnxOcr(fastDir, visionProPath, false);
+      if (shuttingDown || shutdownEpoch !== startEpoch) {
+        return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable', requested_profile: reqProfile, actual_profile: 'unavailable' };
+      }
       if (canRecognize(onnxSt, singleLine)) {
         try {
           const onnxRes = await visionBackend.ocrOnnx({
@@ -609,9 +703,20 @@ async function ocrFile(filePath, opts = {}) {
       }
     }
 
+    if (shuttingDown || shutdownEpoch !== startEpoch) {
+      return { ok: false, shutdown: true, error: 'OCR 服务正在关闭', backend: 'unavailable', requested_profile: reqProfile, actual_profile: 'unavailable' };
+    }
     const res = await callServer({ path: absPath, lang: lang || '' });
     if (!res || !res.ok) {
-      return { ok: false, error: res?.error || 'OCR 识别失败', backend: 'winrt', requested_profile: reqProfile, actual_profile: 'unavailable' };
+      const wasShutdown = Boolean(res?.shutdown || shuttingDown || shutdownEpoch !== startEpoch);
+      return {
+        ok: false,
+        ...(wasShutdown ? { shutdown: true } : {}),
+        error: res?.error || 'OCR 识别失败',
+        backend: 'winrt',
+        requested_profile: reqProfile,
+        actual_profile: 'unavailable',
+      };
     }
     const lines = formatLines(res.lines, offsetX, offsetY, scale, pad);
     return {
@@ -633,6 +738,9 @@ async function ocrFile(filePath, opts = {}) {
 }
 
 function ocrPngLegacy(pngBase64, region = '', lang = '') {
+  if (shuttingDown) {
+    return Promise.resolve({ ok: false, shutdown: true, error: 'OCR 服务正在关闭' });
+  }
   return new Promise((resolve) => {
     const tmp = path.join(os.tmpdir(), `meo_ocr_${Date.now()}_${Math.random().toString(16).slice(2)}.png`);
     try { fs.writeFileSync(tmp, Buffer.from(String(pngBase64 || ''), 'base64')); }
@@ -640,7 +748,8 @@ function ocrPngLegacy(pngBase64, region = '', lang = '') {
     const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', OCR_SCRIPT, '-Path', tmp];
     if (region) args.push('-Region', String(region));
     if (lang) args.push('-Lang', String(lang));
-    execFile('powershell.exe', args, { env: windowsPowerShellEnv(), windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
+    const child = execFile('powershell.exe', args, { env: windowsPowerShellEnv(), windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
+      legacyProcs.delete(child);
       try { fs.unlinkSync(tmp); } catch { /* ignore */ }
       const text = String(stdout || '').trim();
       const line = text.split(/\r?\n/).filter((x) => x.trim().startsWith('{')).pop();
@@ -657,10 +766,15 @@ function ocrPngLegacy(pngBase64, region = '', lang = '') {
         resolve({ ok: false, error: `OCR 返回无法解析：${e.message}` });
       }
     });
+    if (child) legacyProcs.add(child);
   });
 }
 
 async function ocrPng(pngBase64, region = '', lang = '', extraOpts = null) {
+  const startEpoch = shutdownEpoch;
+  if (shuttingDown) {
+    return { ok: false, shutdown: true, error: 'OCR 服务正在关闭' };
+  }
   if (!region) {
     const tmp = path.join(os.tmpdir(), `meo_ocr_${Date.now()}_${Math.random().toString(16).slice(2)}.png`);
     try {
@@ -669,7 +783,12 @@ async function ocrPng(pngBase64, region = '', lang = '', extraOpts = null) {
       return { ok: false, error: `写入临时图片失败：${e.message}` };
     }
     const fast = await ocrFile(tmp, { lang, keepFile: false, ...(extraOpts || {}) });
-    if (fast.ok) return fast;
+    if (fast.ok || fast.shutdown || shuttingDown || shutdownEpoch !== startEpoch) {
+      return fast.ok ? fast : { ...fast, ...(shuttingDown || shutdownEpoch !== startEpoch ? { shutdown: true } : {}) };
+    }
+  }
+  if (shuttingDown || shutdownEpoch !== startEpoch) {
+    return { ok: false, shutdown: true, error: 'OCR 服务正在关闭' };
   }
   return ocrPngLegacy(pngBase64, region, lang);
 }
@@ -1058,5 +1177,8 @@ module.exports = {
   stripWhitespace,
   normalizeText,
   ocrAvailable,
+  isShuttingDown: () => shuttingDown,
+  getShutdownEpoch: () => shutdownEpoch,
   shutdown,
+  forceKillAll,
 };

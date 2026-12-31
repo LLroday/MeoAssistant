@@ -8,6 +8,7 @@ const { windowsPowerShellEnv } = require('../shared/program-environment');
 const { app, BrowserWindow, Menu, Tray, nativeImage, shell, ipcMain, dialog, screen, session } = require('electron');
 const { startBackendServer } = require('../backend/server');
 const { createAppUpdater, REPO_URL } = require('./updater');
+const { createDesktopLifecycle } = require('./lifecycle');
 
 const IS_PACKAGED = Boolean(app.isPackaged);
 const ROOT_DIR = path.resolve(__dirname, '../..');
@@ -54,8 +55,8 @@ function acquireSingleInstanceLock() {
   if (ALLOW_MULTI) return true;
   if (app.requestSingleInstanceLock()) return true;
   if (!IS_ELEVATED_RELAUNCH) return false;
-  // Wait briefly for the previous non-elevated instance to release the lock and port
-  const deadline = Date.now() + 4500;
+  // Wait briefly for the previous non-elevated instance to complete shutdown and release the lock and port
+  const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
     try {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
@@ -78,7 +79,6 @@ let tray = null;
 let trayHintShown = false;
 let backendHandle = null;
 let appUpdater = null;
-let quitting = false;
 
 function getDesktopPrefs() {
   const s = backendHandle?.services?.configStore?.getSettings?.() || {};
@@ -212,8 +212,7 @@ function buildTrayMenu() {
     {
       label: '退出妙妙助手',
       click: () => {
-        quitting = true;
-        app.quit();
+        lifecycle.requestQuit();
       },
     },
   ]);
@@ -268,8 +267,7 @@ function buildMenu() {
           label: '退出妙妙助手',
           accelerator: 'Alt+F4',
           click: () => {
-            quitting = true;
-            app.quit();
+            lifecycle.requestQuit();
           },
         },
       ],
@@ -389,6 +387,7 @@ function createWindow(startUrl, { startHidden = false } = {}) {
   });
 
   attachRendererDiagnostics(win, 'main', startUrl);
+  lifecycle.attachWindow(win);
 
   win.once('ready-to-show', () => {
     if (!win.isDestroyed() && !startHidden) win.show();
@@ -396,7 +395,7 @@ function createWindow(startUrl, { startHidden = false } = {}) {
 
   win.on('close', (ev) => {
     const prefs = getDesktopPrefs();
-    if (!quitting && prefs.closeToTray && tray) {
+    if (!lifecycle.isQuitting() && prefs.closeToTray && tray) {
       ev.preventDefault();
       win.hide();
       rebuildTrayMenu();
@@ -471,6 +470,8 @@ function openOrFocusCollectorWindow(opts = {}) {
     },
   });
 
+  lifecycle.attachWindow(win);
+
   win.once('ready-to-show', () => {
     if (!win.isDestroyed()) win.show();
   });
@@ -527,6 +528,8 @@ function openOrFocusUiGraphWindow(opts = {}) {
       nodeIntegration: false,
     },
   });
+
+  lifecycle.attachWindow(win);
 
   win.once('ready-to-show', () => {
     if (!win.isDestroyed()) win.show();
@@ -586,6 +589,7 @@ function openOrFocusAgentWindow(opts = {}) {
   });
 
   attachRendererDiagnostics(win, 'agent', targetUrl);
+  lifecycle.attachWindow(win);
 
   win.once('ready-to-show', () => {
     if (!win.isDestroyed()) win.show();
@@ -605,13 +609,143 @@ function openOrFocusAgentWindow(opts = {}) {
   return { ok: true, reused: false };
 }
 
-async function shutdownBackend() {
-  if (backendHandle) {
-    const h = backendHandle;
-    backendHandle = null;
-    try { await h.shutdown(); } catch { /* ignore */ }
+function destroyAllWindowsAndTray() {
+  if (tray) {
+    try { tray.destroy(); } catch { /* ignore */ }
+    tray = null;
   }
+  for (const win of BrowserWindow.getAllWindows()) {
+    try {
+      if (!win.isDestroyed()) win.destroy();
+    } catch { /* ignore */ }
+  }
+  mainWindow = null;
+  collectorWindow = null;
+  uiGraphWindow = null;
+  agentWindow = null;
 }
+
+async function gracefulCloseWindowsAndTray({ interactiveConfirm = true, graceMs = 1200 } = {}) {
+  const openWins = BrowserWindow.getAllWindows().filter((w) => w && !w.isDestroyed());
+  let cancelled = false;
+  const cleanupFns = [];
+
+  if (openWins.length > 0) {
+    const waiters = openWins.map((win) => new Promise((resolve) => {
+      const wc = win.webContents;
+      const onPreventUnload = (ev) => {
+        if (cancelled) {
+          resolve();
+          return;
+        }
+        if (interactiveConfirm) {
+          let choice = 1;
+          try {
+            choice = dialog.showMessageBoxSync(win, {
+              type: 'warning',
+              buttons: ['放弃未保存修改并继续', '取消'],
+              defaultId: 1,
+              cancelId: 1,
+              noLink: true,
+              title: '存在未保存的修改',
+              message: '检测到当前窗口有未保存的流程编辑或正在写入的配置。',
+              detail: '点击「取消」返回保存，或点击「放弃未保存修改并继续」退出/安装更新。',
+            });
+          } catch { choice = 1; }
+          if (choice === 0) {
+            ev.preventDefault();
+          } else {
+            cancelled = true;
+            resolve();
+          }
+        } else {
+          ev.preventDefault();
+        }
+      };
+      if (wc && typeof wc.once === 'function') {
+        wc.once('will-prevent-unload', onPreventUnload);
+        cleanupFns.push(() => {
+          try { if (!win.isDestroyed()) wc.removeListener('will-prevent-unload', onPreventUnload); } catch { /* ignore */ }
+        });
+      }
+      win.once('closed', resolve);
+      try { win.close(); } catch { resolve(); }
+    }));
+
+    let timer = null;
+    try {
+      await Promise.race([
+        Promise.all(waiters),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, Math.max(200, Number(graceMs) || 1200));
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      for (const fn of cleanupFns) fn();
+    }
+  }
+
+  if (cancelled) {
+    throw Object.assign(new Error('已取消：存在未保存的修改'), { cancelled: true });
+  }
+  destroyAllWindowsAndTray();
+}
+
+async function shutdownBackend(timeoutMs = 6500) {
+  if (!backendHandle) return { ok: true };
+  const h = backendHandle;
+  backendHandle = null;
+  const ceiling = Math.max(1500, Number(timeoutMs) || 6500);
+  const innerBudget = Math.max(1000, ceiling - 800);
+  let timer = null;
+  let timedOut = false;
+  let result = null;
+  try {
+    result = await Promise.race([
+      Promise.resolve().then(() => h.shutdown({ budgetMs: innerBudget })),
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve({ ok: false, timedOut: true });
+        }, ceiling);
+        timer.unref?.();
+      }),
+    ]);
+  } catch (e) {
+    result = { ok: false, error: e?.message || String(e) };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (timedOut || result?.ok === false) {
+    try { await h.forceCleanupDaemons?.(1200); } catch { /* ignore */ }
+  }
+  return result || { ok: !timedOut };
+}
+
+const lifecycle = createDesktopLifecycle({
+  app,
+  destroyAllWindowsAndTray,
+  gracefulCloseWindowsAndTray,
+  shutdownBackend,
+  isTrayActive: () => Boolean(tray),
+  shutdownTimeoutMs: 6500,
+  onInstallError: (_err, msg) => {
+    appUpdater?.suppressAutoInstallOnQuit?.();
+    try {
+      dialog.showErrorBox(
+        '妙妙助手更新安装失败',
+        `自动安装更新时发生错误，应用将重新启动：\n${msg || '未知错误'}`,
+      );
+    } catch { /* ignore */ }
+    if (IS_PACKAGED) {
+      try { app.releaseSingleInstanceLock(); } catch { /* ignore */ }
+      try { app.relaunch(); } catch { /* ignore */ }
+      app.exit(0);
+    }
+  },
+});
 
 async function relaunchAsAdmin() {
   if (process.platform !== 'win32') {
@@ -642,13 +776,11 @@ async function relaunchAsAdmin() {
     return { ok: false, cancelled: true, error: '已取消管理员授权或提权失败' };
   }
 
-  quitting = true;
-  if (tray) {
-    try { tray.destroy(); } catch { /* ignore */ }
-    tray = null;
+  appUpdater?.suppressAutoInstallOnQuit?.();
+  const exitRes = await lifecycle.prepareForControlledExit(6500, { interactiveConfirm: false });
+  if (exitRes && exitRes.ok === false) {
+    return exitRes;
   }
-  await shutdownBackend();
-  try { app.releaseSingleInstanceLock(); } catch { /* ignore */ }
   app.exit(0);
   return { ok: true };
 }
@@ -726,6 +858,7 @@ ipcMain.handle('meo:installUpdate', () => (appUpdater ? appUpdater.installUpdate
 
 if (GOT_SINGLE_INSTANCE_LOCK) {
   app.on('second-instance', () => {
+    if (lifecycle.isQuitting() || lifecycle.isPreparingInstall()) return;
     showMainWindow();
   });
 
@@ -742,19 +875,14 @@ if (GOT_SINGLE_INSTANCE_LOCK) {
       projectRoot: RESOURCE_ROOT,
       authToken: SESSION_API_TOKEN,
       onShutdownRequest: () => {
-        quitting = true;
-        app.quit();
+        lifecycle.requestQuit();
       },
       onRestartRequest: () => {
-        quitting = true;
-        if (tray) {
-          try { tray.destroy(); } catch { /* ignore */ }
-          tray = null;
-        }
-        // Release backend port & single-instance lock BEFORE relaunching so the new process
-        // (inheriting the same elevation/Administrator token) never hits single-instance lock exit.
-        shutdownBackend().finally(() => {
-          try { app.releaseSingleInstanceLock(); } catch { /* ignore */ }
+        // Suppress electron-updater's autoInstallOnAppQuit during controlled relaunches
+        // and release backend port & single-instance lock BEFORE relaunching.
+        appUpdater?.suppressAutoInstallOnQuit?.();
+        lifecycle.prepareForControlledExit(6500, { interactiveConfirm: false }).then((res) => {
+          if (res && res.ok === false) return;
           app.relaunch();
           app.exit(0);
         });
@@ -781,15 +909,8 @@ if (GOT_SINGLE_INSTANCE_LOCK) {
     initTray();
     appUpdater = createAppUpdater({
       getSettings: () => backendHandle?.services?.configStore?.getSettings?.() || {},
-      prepareForInstall: async () => {
-        quitting = true;
-        if (tray) {
-          try { tray.destroy(); } catch { /* ignore */ }
-          tray = null;
-        }
-        await shutdownBackend();
-        try { app.releaseSingleInstanceLock(); } catch { /* ignore */ }
-      },
+      prepareForInstall: () => lifecycle.prepareForInstall(),
+      onInstallError: (err, msg) => lifecycle.handleInstallError(err, msg),
     });
     const targetUrl = DEV_URL || backendHandle.baseUrl;
     const prefs = getDesktopPrefs();
@@ -801,23 +922,6 @@ if (GOT_SINGLE_INSTANCE_LOCK) {
   });
 }
 
-app.on('before-quit', (ev) => {
-  if (quitting && !backendHandle) return;
-  quitting = true;
-  if (backendHandle) {
-    ev.preventDefault();
-    if (tray) {
-      try { tray.destroy(); } catch { /* ignore */ }
-      tray = null;
-    }
-    shutdownBackend().finally(() => {
-      app.exit(0);
-    });
-  }
-});
-
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin' && (!tray || quitting)) {
-    app.quit();
-  }
-});
+if (GOT_SINGLE_INSTANCE_LOCK) {
+  lifecycle.attachApp();
+}

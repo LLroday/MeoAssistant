@@ -3744,7 +3744,7 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     return summary;
   }
 
-  async function shutdown() {
+  async function stopActiveRuns({ stopBudgetMs = 1500 } = {}) {
     shuttingDown = true;
     keepAwakeActive = false;
     cancelIdleMemoryTrim();
@@ -3755,13 +3755,52 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     }
     for (const run of runs.values()) {
       stopStatsTimer(run);
-      if (run.runtime) run.runtime.abort = true;
+      if (run.runtime) {
+        run.runtime.requestStop?.();
+        run.runtime.abort = true;
+      }
     }
-    try { await stopAll(); } catch { /* ignore */ }
+    let stopTimer = null;
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => stopAll()),
+        new Promise((resolve) => {
+          stopTimer = setTimeout(resolve, Math.max(200, Number(stopBudgetMs) || 1500));
+          stopTimer.unref?.();
+        }),
+      ]);
+    } catch { /* ignore */ } finally {
+      if (stopTimer) clearTimeout(stopTimer);
+    }
     try { cdp.closeAll(); } catch { /* ignore */ }
-    try { ocrShutdown(); } catch { /* ignore */ }
-    try { visionBackend.shutdownPro(); } catch { /* ignore */ }
-    try { winhelper.shutdown(); } catch { /* ignore */ }
+  }
+
+  async function shutdownDaemons() {
+    const daemons = [
+      ['ocr', () => ocrShutdown()],
+      ['visionpro', () => visionBackend.shutdownPro({ rejectNewCalls: true })],
+      ['winhelper', () => winhelper.shutdown({ rejectNewCalls: true })],
+    ];
+    const settled = await Promise.allSettled(daemons.map(([, fn]) => Promise.resolve().then(fn)));
+    const failures = [];
+    for (let i = 0; i < settled.length; i += 1) {
+      const name = daemons[i][0];
+      const item = settled[i];
+      if (item.status === 'rejected') {
+        failures.push({ daemon: name, error: item.reason?.message || String(item.reason) });
+      } else if (item.value && item.value.exited === false) {
+        failures.push({ daemon: name, error: 'process did not confirm exit before timeout', detail: item.value });
+      }
+    }
+    if (failures.length > 0) {
+      process.stderr.write(`[runner.shutdown] daemon cleanup incomplete: ${JSON.stringify(failures)}\n`);
+    }
+    return { ok: failures.length === 0, failures };
+  }
+
+  async function shutdown({ stopBudgetMs = 1500 } = {}) {
+    await stopActiveRuns({ stopBudgetMs });
+    return shutdownDaemons();
   }
 
   function waitRun(runId) {
@@ -3987,6 +4026,8 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     trimMemory,
     validateUiGraph,
     testUiRoute,
+    stopActiveRuns,
+    shutdownDaemons,
     shutdown,
     listWindows: () => winhelper.call('list_windows', {}, 30000),
     findWindow: (title) => winhelper.call('find_window', { title: title || '' }, 30000),

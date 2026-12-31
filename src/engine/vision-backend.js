@@ -6,11 +6,14 @@ const { spawn } = require('node:child_process');
 const winhelper = require('./winhelper');
 const { frameConsumer, discardPendingFrames } = require('./frame-lease');
 const { isStopError } = require('./primitives');
+const { terminateChildProcess } = require('./process-exit');
 
 let proChild = null;
 let proBuffer = '';
 let proSeq = 0;
 let proRestarts = 0;
+let proShuttingDown = false;
+const terminatingProProcs = new Set();
 let proInfoCache = null;
 let proInfoCacheExe = '';
 let proInfoCacheMtime = 0;
@@ -123,6 +126,9 @@ function isProAvailable(customPath = '') {
 }
 
 function ensureProChild(customPath = '') {
+  if (proShuttingDown) {
+    throw new Error('VisionPro 正在关闭');
+  }
   const exe = resolveProExePath(customPath);
   if (isProRunning()) {
     if (proChild.spawnfile === exe) return proChild;
@@ -220,9 +226,11 @@ function callPro(method, params = {}, timeout = 60000, customPath = '') {
   });
 }
 
-function shutdownPro(opts = {}) {
+async function shutdownPro(opts = {}) {
   const preserveStatusCache = Boolean(opts && opts.preserveStatusCache);
   const reason = String(opts?.reason || 'shutdown');
+  const rejectNewCalls = Boolean(opts && opts.rejectNewCalls);
+  if (rejectNewCalls) proShuttingDown = true;
   clearProIdleTimer();
   const ref = proChild;
   proChild = null;
@@ -243,15 +251,42 @@ function shutdownPro(opts = {}) {
     proIdleReleaseCount += 1;
   }
   proTemplateKeys.clear();
-  if (ref && !ref.killed) {
-    try {
-      if (ref.stdin && ref.stdin.writable) {
-        ref.stdin.write(`${JSON.stringify({ id: ++proSeq, method: 'shutdown', params: {} })}\n`);
-      }
-    } catch { /* ignore */ }
-    const t = setTimeout(() => { try { ref?.kill(); } catch { /* ignore */ } }, 300);
-    t.unref?.();
+  try {
+    if (!ref) return { exited: true, forced: false, treeKilled: false };
+    terminatingProProcs.add(ref);
+    const res = await terminateChildProcess(ref, {
+      graceMs: 900,
+      forceTimeoutMs: 1500,
+      sendShutdown: () => {
+        if (ref.stdin && ref.stdin.writable) {
+          ref.stdin.write(`${JSON.stringify({ id: ++proSeq, method: 'shutdown', params: {} })}\n`);
+        }
+      },
+    });
+    if (res?.exited !== false) terminatingProProcs.delete(ref);
+    return res;
+  } finally {
+    if (rejectNewCalls) proShuttingDown = false;
   }
+}
+
+async function forceKillPro() {
+  const targets = new Set(terminatingProProcs);
+  if (proChild) {
+    targets.add(proChild);
+    proChild = null;
+  }
+  if (targets.size === 0) return { exited: true, forced: false, treeKilled: false };
+  const results = await Promise.all(Array.from(targets).map((p) =>
+    terminateChildProcess(p, { graceMs: 50, forceTimeoutMs: 900 }).then((res) => {
+      if (res?.exited !== false) terminatingProProcs.delete(p);
+      return res;
+    })));
+  return {
+    exited: results.every((r) => r?.exited !== false),
+    forced: results.some((r) => Boolean(r?.forced)),
+    treeKilled: results.some((r) => Boolean(r?.treeKilled)),
+  };
 }
 
 async function trimProMemory(opts = {}, { customPath = '' } = {}) {
@@ -810,6 +845,7 @@ module.exports = {
   isProRunning,
   callPro,
   shutdownPro,
+  forceKillPro,
   trimProMemory,
   setIdleTimeoutMs,
   releaseIdleNow,

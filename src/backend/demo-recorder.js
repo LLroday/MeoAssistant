@@ -353,16 +353,30 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
     return { ok: true, status: buildStatus() };
   }
 
-  async function stop() {
+  let hudHidePromise = null;
+
+  async function stop({ awaitHudHide = false } = {}) {
     if (starting) await starting;
-    if (stopping) return stopping;
+    if (stopping) {
+      try { return await stopping; } finally {
+        if (awaitHudHide && hudHidePromise) {
+          await Promise.race([hudHidePromise, new Promise((r) => setTimeout(r, 350))]);
+        }
+      }
+    }
     if (!active) return { ok: true, recording: false, message: '当前没有进行中的示教录帧会话' };
     stopping = finalize();
     try { return await stopping; }
     catch (e) { lastError = e.message; throw e; }
     finally {
       stopping = null;
-      void winhelper.call('hud_hide', {}, 1500).catch(() => {});
+      if (typeof winhelper.isRunning !== 'function' || winhelper.isRunning()) {
+        const p = winhelper.call('hud_hide', {}, 1500).catch(() => {});
+        hudHidePromise = p.finally(() => { if (hudHidePromise === p) hudHidePromise = null; });
+        if (awaitHudHide) {
+          await Promise.race([hudHidePromise, new Promise((r) => setTimeout(r, 350))]);
+        }
+      }
       emitStatus();
     }
   }
@@ -1224,7 +1238,10 @@ function createDemoRecorder({ dataDir, winhelper, broadcast = null } = {}) {
 
   async function shutdown() {
     if (active || starting || stopping) {
-      try { await stop(); } catch { /* ignore */ }
+      try { await stop({ awaitHudHide: true }); } catch { /* ignore */ }
+    }
+    if (hudHidePromise) {
+      await Promise.race([hudHidePromise, new Promise((r) => setTimeout(r, 350))]);
     }
   }
 
