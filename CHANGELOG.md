@@ -14,6 +14,22 @@
 
 ---
 
+## [1.2.3] - 2027-01-01
+
+### 安装器覆盖升级锁死根治（GAP-154）
+
+- **彻底修复升级安装报错「妙妙助手 无法关闭」**：重构 NSIS 安装脚本（`customCheckAppRunning`），精准识别安装目录下的全套主进程与常驻辅助进程（`妙妙助手.exe`、`meo-winhelper.exe`、`meo-vision-pro.exe`、`meo-childsession-host.exe`、打包内 `node.exe` / 子会话代理）并支持优雅退出的确定性清理与提权边界处理，消除覆盖安装文件句柄锁死。
+- **确定性应用退出管线**：重构 Electron 主进程退出与子进程树清理（`process-exit.js`、`before-quit` / 托盘退出 / 自动更新重启），在受控预算内顺序完成子会话注销与原生宿主/助手进程回收，并防止单实例锁与托盘常驻导致安装器无法关闭旧版。
+
+### Windows 子会话「等待代理上线」根治（GAP-155）
+
+- **内核会话真源守卫**：`meo-childsession-host.exe` 改用 Unicode `WTSQuerySessionInformationW` + `ProcessIdToSessionId` + `WTSGetActiveConsoleSessionId()` 作为内核真源，彻底修复 Windows 11 Build 26300 等环境在 GUID 子会话下 `SESSIONNAME` 为空或继承主桌面 `Console` 导致子会话代理静默退出的问题。
+- **UTF-16LE with BOM 启动脚本与 `RUNASADMIN` 兼容免疫**：修复 `ensureLauncherVbs()` 以 UTF-8 落盘导致中文路径（如 `妙妙助手.exe`）被 `wscript.exe` 按 CP936 解析乱码的问题，改为 UTF-16LE with BOM 并在失败时写入日志与非零退出码；启动时临时注入 `__COMPAT_LAYER=RunAsInvoker`（代理入口即清零不泄漏），环境检测与一键修复新增无损清理 `AppCompatFlags\Layers` 中的 `RUNASADMIN`（保留 `REG_EXPAND_SZ` 与其他兼容标记，双账户 UAC 拆分为 `--scope=hklm` 与非提权 `--repair-user` 严格隔离）。
+- **跨会话拉起与会话所有权加固**：计划任务迁入 `\MeoAssistant` 专有目录、显式绑定当前域用户 `RunEx`、`TASK_CREATE` 防覆盖、延时复核执行终态并清理隐藏残留；第二通道采用 `CreateProcessAsUserW` + 强制独立会话环境块 + `CREATE_SUSPENDED` 核验目标会话 ID 后恢复执行；全程强校验 `WTSGetChildSessionId` 与 `expectedSessionId`（HTTP 409），杜绝跨会话误注与误注销。
+- **可观测终态与一键重试**：新增有界日志尾部诊断、`agentLaunchState`（`starting`/`online`/`failed`/`timeout`）终态收敛、`POST /api/child-session/retry-agent` 与子会话页面「重试拉起代理」按钮，并在断开跳过/降级时显式给出告警提示。
+
+---
+
 ## [1.2.2] - 2026-12-31
 
 ### 单帧零重抓多特征复用与单帧作用域（GAP-153 P0）
