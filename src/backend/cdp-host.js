@@ -126,18 +126,24 @@ function createCdpHost({ run, admission, trackRunCapture, recordCaptureTiming })
     }),
     async cdpScan(cfg, params = {}) {
       return operate(cfg, async (session, check) => {
-        const cap = await capture(session, check, params.ephemeral === false, { mode: params.mode });
+        const reuseId = Number(params.captureId || 0);
+        const cap = reuseId > 0
+          ? { captureId: reuseId, frame: run.cdpFrame || await session.frameIdentity(), width: 0, height: 0 }
+          : await capture(session, check, params.ephemeral === false, { mode: params.mode });
         try {
           const cursorChecks = params.checks.filter(c => c.kind === 'cursor_state');
           const checks = params.checks.filter(c => c.kind !== 'cursor_state');
           const out = checks.length ? await this.scan({ ...params, checks, captureId: cap.captureId, hwnd: 0 })
             : { results: {}, width: cap.width, height: cap.height, captureId: cap.captureId };
           const cursor = await readPageCursor(session, cursorChecks, cap.frame);
-          await confirmFrame(session, cap.frame);
+          if (reuseId <= 0 || cursorChecks.length > 0) await confirmFrame(session, cap.frame);
           check();
-          return { ...out, captureId: params.ephemeral === false ? cap.captureId : 0, results: { ...out.results, ...cursor } };
+          const outCapId = reuseId > 0 ? reuseId : (params.ephemeral === false ? cap.captureId : 0);
+          return { ...out, captureId: outCapId, results: { ...out.results, ...cursor } };
         } finally {
-          if (params.ephemeral !== false && wh.isRunning()) await wh.call('release_capture', { captureId: cap.captureId }, 3000);
+          if (reuseId <= 0 && params.ephemeral !== false && wh.isRunning()) {
+            await wh.call('release_capture', { captureId: cap.captureId }, 3000);
+          }
         }
       });
     },

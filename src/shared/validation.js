@@ -281,6 +281,25 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
       issues.push(issue('error', `${label}调用 meo.detectOnnx 的 modelPath 不能为空（请填写相对 data/ 或 data/user-data/ 的 .onnx 路径）`, nodeId));
     }
   }
+
+  // 2f. GAP-153 meo.withFrame Fail-Loud & findText loop performance hint
+  if (/\bmeo\s*\.\s*withFrame\s*\(\s*\)/.test(cleaned)
+    || /\bmeo\s*\.\s*withFrame\s*\(\s*\{[^{}]*\}\s*\)/.test(cleaned)) {
+    issues.push(issue('error', `${label}调用 meo.withFrame 缺少异步回调函数（写法：await meo.withFrame([opts], async (frame) => { ... })）`, nodeId));
+  }
+  if (/\b(?:while|for)\s*\(/.test(cleaned) && /\b(?:meo|frame)\s*\.\s*findText\s*\(/.test(cleaned)) {
+    const noComments = stripCommentsOnly(code);
+    const hasFastOpt = /\bfast\s*:\s*true\b/.test(noComments)
+      || /\bpreprocess\s*:\s*['"`](?:none|invert_contrast|contrast)['"`]/.test(noComments)
+      || /\bmaxRetries\s*:\s*0\b/.test(noComments);
+    if (!hasFastOpt) {
+      issues.push(issue(
+        'warn',
+        `${label}在循环内调用 findText 且未设置 fast: true 或 preprocess: "none"：默认 preprocess:"auto" 在未命中帧上会连续跑 3 遍 OCR（延迟可放大 3 倍），高频轮询建议传 { fast: true } 或先用 meo.withFrame + scan 粗筛`,
+        nodeId,
+      ));
+    }
+  }
   for (const m of cleaned.matchAll(/\bmeo\s*\.\s*sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)/g)) {
     const secs = Number(m[1]);
     if (secs >= 100) {

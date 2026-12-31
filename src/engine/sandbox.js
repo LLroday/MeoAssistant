@@ -134,6 +134,31 @@ function createMeoSdk(ctx, nodeId = null) {
     }
   };
 
+  const resolveFrameCapture = async (o, apiName, defaultFresh = true) => {
+    const hasCapId = o && o.captureId !== undefined && o.captureId !== null && o.captureId !== '' && o.captureId !== 0;
+    if (hasCapId) {
+      const cid = integer(o.captureId, 0);
+      if (cid <= 0) throw new NodeError(`${apiName} 的 captureId 必须为正整数`);
+      const cached = (ctx.captureCache && integer(ctx.captureCache.captureId, 0) === cid)
+        ? ctx.captureCache
+        : null;
+      const win = ctx.window || null;
+      const capMeta = cached || {
+        captureId: cid,
+        width: Number(win?.client_width ?? win?.width ?? 0),
+        height: Number(win?.client_height ?? win?.height ?? 0),
+      };
+      const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(capMeta) : null;
+      return { captureId: cid, cap: capMeta, sc };
+    }
+    const fresh = o && o.fresh !== undefined ? Boolean(o.fresh) : defaultFresh;
+    const capOpts = (o && o.mode) ? { mode: text(o.mode, '') } : null;
+    const cap = capOpts ? await ctx.capture(fresh, capOpts) : await ctx.capture(fresh);
+    if (!cap) return null;
+    const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+    return { captureId: cap.captureId, cap, sc };
+  };
+
   const varsProxy = new Proxy(ctx.vars || {}, {
     get(target, prop) {
       return target[prop];
@@ -555,14 +580,90 @@ function createMeoSdk(ctx, nodeId = null) {
     getBgFallback: () => (typeof ctx.isBgFallbackEnabled === 'function' ? ctx.isBgFallbackEnabled() : false),
 
     // Vision
-    capture: async (fresh = true) => {
+    capture: async (fresh = true, opts = null) => {
       await guard();
-      return ctx.capture(Boolean(fresh));
+      const o = (opts && typeof opts === 'object') ? opts : null;
+      return o ? ctx.capture(Boolean(fresh), o) : ctx.capture(Boolean(fresh));
+    },
+    withFrame: async (optsOrFn, fnArg) => {
+      await guard();
+      const fn = typeof optsOrFn === 'function' ? optsOrFn : fnArg;
+      if (typeof fn !== 'function') {
+        throw new NodeError('meo.withFrame([opts], fn) 需要异步回调函数');
+      }
+      const o = (typeof optsOrFn === 'object' && optsOrFn) ? optsOrFn : {};
+      const hasExternalCap = o.captureId !== undefined && o.captureId !== null && o.captureId !== '' && o.captureId !== 0;
+      const resolved = await resolveFrameCapture(o, 'meo.withFrame', true);
+      if (!resolved || !(resolved.captureId > 0)) {
+        throw new NodeError('meo.withFrame 抓帧失败：未取得有效画面帧');
+      }
+      const cid = resolved.captureId;
+      const capObj = resolved.cap || { captureId: cid, width: 0, height: 0 };
+      let released = false;
+      const assertAlive = () => {
+        if (released) throw new NodeError('该单帧句柄已释放，请勿在 meo.withFrame 回调外复用');
+      };
+      const withCid = (extra) => {
+        assertAlive();
+        return { ...(extra && typeof extra === 'object' ? extra : {}), captureId: cid, fresh: false };
+      };
+      const frame = {
+        captureId: cid,
+        width: Number(capObj.width ?? capObj.client_width ?? 0),
+        height: Number(capObj.height ?? capObj.client_height ?? 0),
+        capture: capObj,
+        get released() { return released; },
+        scan: async (checks = [], scanOpts = {}) => sdk.scan(checks, withCid(scanOpts)),
+        findImage: async (assetName, findOpts = {}) => sdk.findImage(assetName, withCid(findOpts)),
+        ocr: async (region = '', ocrOpts = {}) => sdk.ocr(region, withCid(ocrOpts)),
+        ocrBatch: async (regions = {}, batchOpts = {}) => sdk.ocrBatch(regions, withCid(batchOpts)),
+        findText: async (query, findOpts = {}) => sdk.findText(query, withCid(findOpts)),
+        readNumber: async (region = '', patternOrOpts = '[\\d,]+') => {
+          assertAlive();
+          const isObj = patternOrOpts && typeof patternOrOpts === 'object' && !(patternOrOpts instanceof RegExp);
+          const merged = isObj
+            ? { ...patternOrOpts, captureId: cid, fresh: false }
+            : { pattern: patternOrOpts, captureId: cid, fresh: false };
+          return sdk.readNumber(region, merged);
+        },
+        readRatio: async (region = '', ratioOpts = {}) => sdk.readRatio(region, withCid(ratioOpts)),
+        detectOnnx: async (modelPath, detOpts = {}) => sdk.detectOnnx(modelPath, withCid(detOpts)),
+        runPipeline: async (spec = {}, pipeOpts = {}) => sdk.vision.runPipeline(spec, withCid(pipeOpts)),
+        matchTemplates: async (templates = [], tplOpts = {}) => sdk.vision.matchTemplates(templates, withCid(tplOpts)),
+        colorRatio: async (color, region = '', crOpts = {}) => sdk.colorRatio(color, region, withCid(crOpts)),
+        checkPixels: async (points, modeOrOpts = 'all', pxOpts = {}) => {
+          assertAlive();
+          if (modeOrOpts && typeof modeOrOpts === 'object') {
+            return sdk.checkPixels(points, { ...modeOrOpts, captureId: cid, fresh: false });
+          }
+          return sdk.checkPixels(points, modeOrOpts, { ...(pxOpts && typeof pxOpts === 'object' ? pxOpts : {}), captureId: cid, fresh: false });
+        },
+        findColor: async (color, region = '', tolOrOpts = 20, fcOpts = {}) => {
+          assertAlive();
+          if (tolOrOpts && typeof tolOrOpts === 'object') {
+            return sdk.findColor(color, region, { ...tolOrOpts, captureId: cid, fresh: false });
+          }
+          return sdk.findColor(color, region, tolOrOpts, { ...(fcOpts && typeof fcOpts === 'object' ? fcOpts : {}), captureId: cid, fresh: false });
+        },
+        readPixel: async (x, y, rpOpts = {}) => sdk.readPixel(x, y, withCid(rpOpts)),
+        cropBase64: async (region = '', cropOpts = {}) => sdk.cropBase64(region, withCid(cropOpts)),
+        hsvBlobAnalyze: async (hsvOpts = {}) => sdk.hsvBlobAnalyze(withCid(hsvOpts)),
+        featureMatch: async (assetName, fmOpts = {}) => sdk.featureMatch(assetName, withCid(fmOpts)),
+      };
+      try {
+        return await fn(frame);
+      } finally {
+        released = true;
+        if (!hasExternalCap && o.release !== false && typeof ctx.releaseCapture === 'function') {
+          try { await ctx.releaseCapture(cid); } catch { /* ignore cleanup error */ }
+        }
+      }
     },
     scan: async (checks = [], opts = {}) => {
       await guard();
       const t0 = Date.now();
-      const { nativeChecks, specList } = await buildScanChecks(ctx, checks);
+      opts = (opts && typeof opts === 'object') ? opts : {};
+      const { nativeChecks, specList } = await buildScanChecks(ctx, checks, { captureId: opts.captureId });
       const { results: rawResults, ...meta } = await scanFrame(ctx, nativeChecks, {
         ...opts, ephemeral: opts.ephemeral !== false,
       });
@@ -574,41 +675,45 @@ function createMeoSdk(ctx, nodeId = null) {
       recordMetric('scan', t0);
       return { results, ...meta };
     },
-    checkPixels: async (points, mode = 'all') => {
+    checkPixels: async (points, modeOrOpts = 'all', opts = {}) => {
       await guard();
-      const cap = await ctx.capture(true);
-      if (!cap) return { matched: false, matchedCount: 0, totalCount: 0 };
-      const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
-      const raw = await ctx.host.checkPixels(cap.captureId, toPhysicalPointsSpec(points, sc), text(mode, 'all'));
-      return toLogicalBoxResult(raw, sc);
+      const isObj = modeOrOpts && typeof modeOrOpts === 'object';
+      const o = isObj ? modeOrOpts : ((opts && typeof opts === 'object') ? opts : {});
+      const mode = isObj ? text(o.mode, 'all') : text(modeOrOpts, 'all');
+      const frame = await resolveFrameCapture(o, 'meo.checkPixels', true);
+      if (!frame) return { matched: false, matchedCount: 0, totalCount: 0 };
+      const raw = await ctx.host.checkPixels(frame.captureId, toPhysicalPointsSpec(points, frame.sc), mode);
+      return toLogicalBoxResult(raw, frame.sc);
     },
     colorRatio: async (color, region = '', opts = {}) => {
       await guard();
-      const cap = await ctx.capture(true);
-      if (!cap) return { found: false, ratio: 0, count: 0 };
-      const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const frame = await resolveFrameCapture(o, 'meo.colorRatio', true);
+      if (!frame) return { found: false, ratio: 0, count: 0 };
       const raw = await ctx.host.colorRatio(
-        cap.captureId, text(color, '#ffffff'),
-        integer(opts.tolerance, 25), toPhysicalRegion(text(region, ''), sc),
-        num(opts.minRatio, 0.05), scaleAreaThreshold(integer(opts.minCount, 10), sc, 1),
+        frame.captureId, text(color, '#ffffff'),
+        integer(o.tolerance, 25), toPhysicalRegion(text(region, ''), frame.sc),
+        num(o.minRatio, 0.05), scaleAreaThreshold(integer(o.minCount, 10), frame.sc, 1),
       );
-      return toLogicalBoxResult(raw, sc);
+      return toLogicalBoxResult(raw, frame.sc);
     },
-    findColor: async (color, region = '', tolerance = 20) => {
+    findColor: async (color, region = '', toleranceOrOpts = 20, opts = {}) => {
       await guard();
-      const cap = await ctx.capture(true);
-      if (!cap) return { found: false, count: 0, x: 0, y: 0 };
-      const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
-      const raw = await ctx.host.findColor(cap.captureId, text(color, '#ffffff'), integer(tolerance, 20), toPhysicalRegion(text(region, ''), sc));
-      return toLogicalBoxResult(raw, sc);
+      const isObj = toleranceOrOpts && typeof toleranceOrOpts === 'object';
+      const o = isObj ? toleranceOrOpts : ((opts && typeof opts === 'object') ? opts : {});
+      const tol = isObj ? integer(o.tolerance, 20) : integer(toleranceOrOpts, 20);
+      const frame = await resolveFrameCapture(o, 'meo.findColor', true);
+      if (!frame) return { found: false, count: 0, x: 0, y: 0 };
+      const raw = await ctx.host.findColor(frame.captureId, text(color, '#ffffff'), tol, toPhysicalRegion(text(region, ''), frame.sc));
+      return toLogicalBoxResult(raw, frame.sc);
     },
     readPixel: async (x, y, opts = {}) => {
       await guard();
-      const cap = await ctx.capture(opts.fresh !== false);
-      if (!cap) return { r: 0, g: 0, b: 0, hex: '#000000' };
-      const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
-      const pt = toPhysicalPoint(integer(x, 0), integer(y, 0), sc);
-      return ctx.host.readPixel(cap.captureId, pt.x, pt.y);
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const frame = await resolveFrameCapture(o, 'meo.readPixel', true);
+      if (!frame) return { r: 0, g: 0, b: 0, hex: '#000000' };
+      const pt = toPhysicalPoint(integer(x, 0), integer(y, 0), frame.sc);
+      return ctx.host.readPixel(frame.captureId, pt.x, pt.y);
     },
     saveCapture: async (name = '', opts = {}) => {
       await guard();
@@ -622,12 +727,11 @@ function createMeoSdk(ctx, nodeId = null) {
     cropBase64: async (region = '', opts = {}) => {
       await guard();
       const o = (typeof opts === 'object' && opts) ? opts : {};
-      const cap = await ctx.capture(o.fresh !== false);
-      if (!cap || typeof ctx.host.cropBase64 !== 'function') {
+      const frame = await resolveFrameCapture(o, 'meo.cropBase64', true);
+      if (!frame || typeof ctx.host.cropBase64 !== 'function') {
         return { base64: '', format: 'png', mime: 'image/png', width: 0, height: 0, dataUrl: '' };
       }
-      const sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
-      return ctx.host.cropBase64(cap.captureId, toPhysicalRegion(text(region, ''), sc), {
+      return ctx.host.cropBase64(frame.captureId, toPhysicalRegion(text(region, ''), frame.sc), {
         format: text(o.format, 'png'),
         quality: integer(o.quality, 90),
         maxWidth: integer(o.maxWidth, 0),
@@ -678,14 +782,27 @@ function createMeoSdk(ctx, nodeId = null) {
       };
       if (o.nearX !== undefined && o.nearX !== null) params.nearX = num(o.nearX, 0);
       if (o.nearY !== undefined && o.nearY !== null) params.nearY = num(o.nearY, 0);
+      let sc = null;
       if (o.sourceKey) {
         params.sourceKey = text(o.sourceKey, '');
       } else {
-        const cap = await ctx.capture(o.fresh !== false);
-        if (!cap) return { found: false, matchedPixels: 0, ratio: 0, count: 0, blobs: [] };
-        params.captureId = cap.captureId;
+        const frame = await resolveFrameCapture(o, 'meo.hsvBlobAnalyze', true);
+        if (!frame) return { found: false, matchedPixels: 0, ratio: 0, count: 0, blobs: [] };
+        params.captureId = frame.captureId;
+        sc = frame.sc;
+        if (sc?.active) {
+          params.region = toPhysicalRegion(params.region, sc);
+          params.minArea = scaleAreaThreshold(params.minArea, sc, 1);
+          params.maxArea = scaleAreaThreshold(params.maxArea, sc, 0);
+          if (params.nearX !== undefined && params.nearY !== undefined) {
+            const np = toPhysicalPoint(params.nearX, params.nearY, sc);
+            params.nearX = np.x;
+            params.nearY = np.y;
+          }
+        }
       }
-      const res = await ctx.host.hsvBlobAnalyze(params);
+      const raw = await ctx.host.hsvBlobAnalyze(params);
+      const res = toLogicalBoxResult(raw, sc);
       if (res && typeof res === 'object' && res.angleDeg !== undefined && res.headingDeg === undefined) {
         res.headingDeg = res.angleDeg;
       }
@@ -709,10 +826,10 @@ function createMeoSdk(ctx, nodeId = null) {
       if (o.sourceKey) {
         params.sourceKey = text(o.sourceKey, '');
       } else {
-        const cap = await ctx.capture(o.fresh !== false);
-        if (!cap) return { found: false, score: 0, x: 0, y: 0 };
-        params.captureId = cap.captureId;
-        sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+        const frame = await resolveFrameCapture(o, 'meo.findImage', true);
+        if (!frame) return { found: false, score: 0, x: 0, y: 0 };
+        params.captureId = frame.captureId;
+        sc = frame.sc;
         if (sc?.active) {
           params.region = toPhysicalRegion(params.region, sc);
           params.scales = adaptScalesParam(params.scales, sc);
@@ -784,12 +901,17 @@ function createMeoSdk(ctx, nodeId = null) {
         ratioTest: num(o.ratioTest, 0.75),
         minInliers: integer(o.minInliers, 10),
       };
+      let sc = null;
       if (o.sourceKey) {
         params.sourceKey = text(o.sourceKey, '');
       } else {
-        const cap = await ctx.capture(o.fresh !== false);
-        if (!cap) return { found: false, inliers: 0 };
-        params.captureId = cap.captureId;
+        const frame = await resolveFrameCapture(o, 'meo.featureMatch', true);
+        if (!frame) return { found: false, inliers: 0 };
+        params.captureId = frame.captureId;
+        sc = frame.sc;
+        if (sc?.active) {
+          params.region = toPhysicalRegion(params.region, sc);
+        }
       }
       if (o.templateRegion) {
         const cap = await ctx.capture(o.fresh !== false);
@@ -801,7 +923,16 @@ function createMeoSdk(ctx, nodeId = null) {
         params.image = asset.base64;
         params.templateKey = `${asset.name}:${asset.mtime || 0}`;
       }
-      return ctx.host.featureMatch(params);
+      const raw = await ctx.host.featureMatch(params);
+      const out = toLogicalBoxResult(raw, sc);
+      if (sc?.active && out && Array.isArray(out.corners)) {
+        out.corners = out.corners.map((pt) => {
+          if (!Array.isArray(pt) || pt.length < 2) return pt;
+          const lp = toLogicalPoint(pt[0], pt[1], sc);
+          return [lp.x, lp.y];
+        });
+      }
+      return out;
     },
     detectOnnx: async (modelPath, opts = {}) => {
       await guard();
@@ -825,21 +956,11 @@ function createMeoSdk(ctx, nodeId = null) {
       let sc = null;
       if (o.sourceKey) {
         params.sourceKey = text(o.sourceKey, '');
-      } else if (o.captureId !== undefined && o.captureId !== null && o.captureId !== '' && o.captureId !== 0) {
-        const cid = integer(o.captureId, 0);
-        if (cid <= 0) {
-          throw new NodeError('meo.detectOnnx 的 captureId 必须为正整数');
-        }
-        params.captureId = cid;
-        const capMeta = (ctx.captureCache && integer(ctx.captureCache.captureId, 0) === cid)
-          ? ctx.captureCache
-          : (ctx.window || null);
-        sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(capMeta) : null;
       } else {
-        const cap = await ctx.capture(o.fresh !== false);
-        if (!cap) return { found: false, count: 0, boxes: [] };
-        params.captureId = cap.captureId;
-        sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+        const frame = await resolveFrameCapture(o, 'meo.detectOnnx', true);
+        if (!frame) return { found: false, count: 0, boxes: [] };
+        params.captureId = frame.captureId;
+        sc = frame.sc;
       }
       if (sc?.active) {
         params.region = toPhysicalRegion(params.region, sc);
@@ -860,10 +981,8 @@ function createMeoSdk(ctx, nodeId = null) {
         return out;
       };
       const o = (opts && typeof opts === 'object') ? opts : {};
-      const fresh = o.fresh !== false;
-      const cap = o.captureId
-        ? { captureId: integer(o.captureId, 0) }
-        : await ctx.capture(fresh);
+      const frame = await resolveFrameCapture(o, 'meo.ocr', true);
+      const cap = frame?.cap || null;
       if (!cap) {
         recordMetric('ocr', t0);
         return wrapOcr([]);
@@ -909,10 +1028,8 @@ function createMeoSdk(ctx, nodeId = null) {
       await guard();
       const t0 = Date.now();
       const o = (opts && typeof opts === 'object') ? opts : {};
-      const fresh = o.fresh !== false;
-      const cap = o.captureId
-        ? { captureId: integer(o.captureId, 0) }
-        : await ctx.capture(fresh);
+      const frame = await resolveFrameCapture(o, 'meo.ocrBatch', true);
+      const cap = frame?.cap || null;
       const entries = [];
       if (Array.isArray(regions)) {
         for (let i = 0; i < regions.length; i += 1) {
@@ -1008,9 +1125,8 @@ function createMeoSdk(ctx, nodeId = null) {
       await guard();
       const t0 = Date.now();
       const o = (opts && typeof opts === 'object') ? opts : {};
-      const cap = o.captureId
-        ? { captureId: integer(o.captureId, 0) }
-        : await ctx.capture(o.fresh !== false);
+      const frame = await resolveFrameCapture(o, 'meo.findText', true);
+      const cap = frame?.cap || null;
       if (!cap) {
         recordMetric('ocr', t0);
         return { found: false, line: null, text: '', x: 0, y: 0, fuzzyScore: 0, lines: [] };
@@ -1018,7 +1134,11 @@ function createMeoSdk(ctx, nodeId = null) {
       const reg = text(o.region, '');
       const scale = num(o.scale, 0);
       const lang = text(o.lang, '');
-      const pp = text(o.preprocess, 'auto').trim().toLowerCase();
+      const isFast = Boolean(o.fast);
+      const pp = text(o.preprocess, isFast ? 'none' : 'auto').trim().toLowerCase();
+      const maxRetries = o.maxRetries !== undefined
+        ? Math.max(0, integer(o.maxRetries, 0))
+        : (isFast ? 0 : 2);
       const normalizeWs = o.normalizeWhitespace !== false;
       const fuzzyThreshold = Math.max(0, Math.min(1, num(o.fuzzy, 0)));
       // Cross-realm safe RegExp check (VM sandbox RegExp fails host `instanceof RegExp`!)
@@ -1067,14 +1187,14 @@ function createMeoSdk(ctx, nodeId = null) {
         ? { ...(ftProfile ? { profile: ftProfile } : {}), ...(ftPrompt ? { prompt: ftPrompt } : {}), ...(o.strictProfile ? { strictProfile: true } : {}) }
         : null;
       try {
-        const initOpts = ((pp && pp !== 'auto') || ftExtra)
-          ? { ...(ftExtra || {}), ...(pp && pp !== 'auto' ? { preprocess: pp } : {}) }
+        const initOpts = ((pp && pp !== 'auto' && pp !== 'none') || ftExtra)
+          ? { ...(ftExtra || {}), ...(pp && pp !== 'auto' && pp !== 'none' ? { preprocess: pp } : {}) }
           : null;
         let lines = await ctx.ocr(cap, reg, scale, o.pad, lang, initOpts);
         let matched = matchLines(lines);
-        if (!matched && pp === 'auto' && ftProfile !== 'vlm') {
+        if (!matched && pp === 'auto' && maxRetries > 0 && ftProfile !== 'vlm') {
           const altScale = reg && scale <= 1 ? 2 : scale;
-          for (const fallbackPp of ['invert_contrast', 'contrast']) {
+          for (const fallbackPp of ['invert_contrast', 'contrast'].slice(0, maxRetries)) {
             const altLines = await ctx.ocr(cap, reg, altScale, o.pad, lang, { ...(ftExtra || {}), preprocess: fallbackPp });
             const altMatched = matchLines(altLines);
             if (altMatched) {
@@ -1107,9 +1227,8 @@ function createMeoSdk(ctx, nodeId = null) {
       const scale = num(o.scale, 0);
       const lang = text(o.lang, '');
       const pp = text(o.preprocess, isOpts ? 'auto' : '').trim().toLowerCase();
-      const cap = o.captureId
-        ? { captureId: integer(o.captureId, 0) }
-        : await ctx.capture(o.fresh !== false);
+      const frame = await resolveFrameCapture(o, 'meo.readNumber', true);
+      const cap = frame?.cap || null;
       if (!cap) {
         recordMetric('ocr', t0);
         return o.defaultValue !== undefined ? o.defaultValue : null;
@@ -1194,9 +1313,8 @@ function createMeoSdk(ctx, nodeId = null) {
       const scale = num(o.scale, 0);
       const lang = text(o.lang, '');
       const pp = text(o.preprocess, 'auto').trim().toLowerCase();
-      const cap = o.captureId
-        ? { captureId: integer(o.captureId, 0) }
-        : await ctx.capture(o.fresh !== false);
+      const frame = await resolveFrameCapture(o, 'meo.readRatio', true);
+      const cap = frame?.cap || null;
       const empty = { found: false, current: 0, total: 0, ratio: 0, raw: '', lines: [] };
       if (!cap) {
         recordMetric('ocr', t0);
@@ -1637,15 +1755,13 @@ function createMeoSdk(ctx, nodeId = null) {
       const sourceKey = text(o.sourceKey || s.sourceKey, '');
       if (sourceKey) {
         params.sourceKey = sourceKey;
-      } else if (o.captureId) {
-        params.captureId = integer(o.captureId, 0);
       } else {
-        const cap = await ctx.capture(o.fresh !== false);
-        if (!cap || !cap.captureId) {
+        const frame = await resolveFrameCapture(o, 'meo.vision.runPipeline', true);
+        if (!frame || !frame.captureId) {
           return { ok: false, kind: String(params.head.kind || params.head.type || '').toLowerCase(), found: false, matched: false };
         }
-        params.captureId = cap.captureId;
-        sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+        params.captureId = frame.captureId;
+        sc = frame.sc;
         if (sc?.active) {
           params.region = toPhysicalRegion(params.region, sc);
           if (params.head.scales) params.head.scales = adaptScalesParam(text(params.head.scales, '1.0'), sc);
@@ -1710,15 +1826,13 @@ function createMeoSdk(ctx, nodeId = null) {
       let sc = null;
       if (o.sourceKey) {
         params.sourceKey = text(o.sourceKey, '');
-      } else if (o.captureId) {
-        params.captureId = integer(o.captureId, 0);
       } else {
-        const cap = await ctx.capture(o.fresh !== false);
-        if (!cap || !cap.captureId) {
+        const frame = await resolveFrameCapture(o, 'meo.vision.matchTemplates', true);
+        if (!frame || !frame.captureId) {
           return { ok: false, found: false, matched: false, count: 0, evaluated: 0, best: null, matches: [] };
         }
-        params.captureId = cap.captureId;
-        sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
+        params.captureId = frame.captureId;
+        sc = frame.sc;
         if (sc?.active) {
           params.region = toPhysicalRegion(params.region, sc);
           params.scales = adaptScalesParam(params.scales, sc);

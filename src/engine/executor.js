@@ -11,6 +11,7 @@ const { createStep, runInStep, currentStep, cancelStep, isCancelled } = require(
 const { createInputOwner } = require('./input-owner');
 const { HANDLERS } = require('./handlers');
 const { cachedCapture } = require('./capture-source');
+const { CAPTURE_MODES } = require('../shared/scan-contract');
 const { buildScanChecks, evalWhen, scanFrame } = require('./scan-utils');
 const { runScriptBody } = require('./sandbox');
 const {
@@ -378,7 +379,15 @@ class ExecContext {
   }
 
   getCoordScale(frameOrWin = null) {
-    const target = frameOrWin || this.window;
+    const hasDim = frameOrWin && (
+      Number(frameOrWin.client_width ?? frameOrWin.width ?? 0) > 0
+      && Number(frameOrWin.client_height ?? frameOrWin.height ?? 0) > 0
+    );
+    let target = hasDim ? frameOrWin : null;
+    if (!target && frameOrWin?.captureId && this.captureCache && Number(this.captureCache.captureId) === Number(frameOrWin.captureId)) {
+      target = this.captureCache;
+    }
+    if (!target) target = this.window;
     if (!this.coordRef) return computeCoordScale(null, target);
     const activeHwnd = Number(this.window?.hwnd || 0);
     if (this.coordRef.source === 'resize' && this.coordRef.hwnd && activeHwnd && Number(this.coordRef.hwnd) !== activeHwnd) {
@@ -1039,16 +1048,21 @@ class ExecContext {
     return this.host.typeText(content, effInterval, boolean(this.settings.use_scancode, true), hwnd);
   }
 
-  async capture(fresh = false) {
+  async capture(fresh = false, opts = null) {
+    const o = (opts && typeof opts === 'object') ? opts : null;
+    const requestedMode = o && o.mode ? String(o.mode).trim().toLowerCase() : '';
+    if (requestedMode && !CAPTURE_MODES.includes(requestedMode)) {
+      throw new NodeError('未知采集模式 ' + requestedMode);
+    }
     const ttl = Math.max(0, Number(this.settings.data_cache_ms ?? 120));
     const now = Date.now();
-    if (!fresh && this.captureCache && now - this.captureAt <= ttl) {
+    if (!fresh && !requestedMode && this.captureCache && now - this.captureAt <= ttl) {
       const cached = cachedCapture(this.captureCache, now - this.captureAt);
       if (cached) return cached;
     }
 
     if (this.effectiveInputMode() === 'cdp' && typeof this.host.cdpCapture === 'function') {
-      const cdpCapMode = String(this.flow.settings?.capture_mode || this.settings.capture_mode || '').trim();
+      const cdpCapMode = requestedMode || String(this.flow.settings?.capture_mode || this.settings.capture_mode || '').trim();
       const cap = await this.host.cdpCapture(this.cdpConfig(), cdpCapMode ? { mode: cdpCapMode } : {});
       if (!cap) throw new NodeError('CDP 后台截取页面失败');
       this.captureCache = cap;
@@ -1058,17 +1072,36 @@ class ExecContext {
 
     if (this.dryRun && !this.window && !this.windowTitle()) return null;
     const info = await this.requireWindow();
-    let capMode = this.flow.settings?.capture_mode || this.settings.capture_mode || 'auto';
-    if (this.effectiveInputMode() === 'background_msg' && capMode === 'auto') {
-      capMode = 'background';
-    } else if (this.effectiveInputMode() === 'foreground' && this.runtime.inputMode === 'foreground' && capMode === 'background') {
-      capMode = 'auto';
+    let capMode = requestedMode || this.flow.settings?.capture_mode || this.settings.capture_mode || 'auto';
+    if (!requestedMode) {
+      if (this.effectiveInputMode() === 'background_msg' && capMode === 'auto') {
+        capMode = 'background';
+      } else if (this.effectiveInputMode() === 'foreground' && this.runtime.inputMode === 'foreground' && capMode === 'background') {
+        capMode = 'auto';
+      }
     }
     const cap = await this.host.captureClient(info.hwnd, capMode);
     if (!cap) throw new NodeError(`截取窗口失败：${info.title}（游戏可能使用了独占全屏、已最小化或受保护渲染）`);
     this.captureCache = cap;
     this.captureAt = now;
     return cap;
+  }
+
+  async releaseCapture(captureId) {
+    const id = Math.trunc(Number(captureId || 0));
+    if (!(id > 0)) return false;
+    if (this.captureCache && Number(this.captureCache.captureId) === id) {
+      this.captureCache = null;
+      this.captureAt = 0;
+    }
+    const prefix = `${id}|`;
+    for (const k of this.ocrCache.keys()) {
+      if (k.startsWith(prefix)) this.ocrCache.delete(k);
+    }
+    if (typeof this.host?.releaseCapture === 'function') {
+      return Boolean(await this.host.releaseCapture(id));
+    }
+    return false;
   }
 
   async ocr(capture, region = '', scale = 0, pad = undefined, lang = '', preprocessOpts = null) {

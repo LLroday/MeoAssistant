@@ -116,10 +116,11 @@ const ENGINE_GUIDE_SECTIONS = [
     summary: '优先毫秒级像素/色比，其次窄区域 OCR，严禁裸点 + 盲等。',
     content: [
       '1. 视觉成本金字塔（从快到慢优先选用）：',
-      '   - Tier 0 (<1ms)：meo.checkPixels / vision.check_pixels、meo.colorRatio / vision.color_ratio、meo.scan 单帧批量扫描。',
-      '   - Tier 1 (3-15ms)：窄区域模板匹配 meo.findImage / meo.vision.findIconVerified（带多色门控防误匹配）、meo.vision.detectCardStrip（卡条识别）、meo.vision.detectSlotOccupancy（网格槽位识别）。',
-      '   - Tier 2 (15-60ms)：窄区域 OCR meo.findText / meo.vision.readNumber（优先本地 ONNX OCR，自动回退 Windows WinRT；务必传 region 和合适的 scale=2~3）。',
-      '   - Tier 3 (高级视觉)：meo.featureMatch（ORB/AKAZE 旋转匹配）、meo.detectOnnx（本地 YOLO 检测）、meo.vision.createMapTracker（粗精双金字塔大地图定位）、meo.vision.forwardProbe（光流停滞/遮挡检测）。',
+      '   - 单帧零重抓复用（GAP-153）：同一轮里需要同时做 scan + findImage / colorRatio / findText / detectOnnx / runPipeline 时，务必使用 `await meo.withFrame({ mode: "fast_screen" }, async (frame) => { ... })`（抓 1 帧多特征共享，退出自动释放原生句柄，避免串行重复截屏）。',
+      '   - Tier 0 (<1ms)：meo.checkPixels / vision.check_pixels、meo.colorRatio / vision.color_ratio、meo.scan 单帧批量扫描（支持传 captureId 复帧；template 规则支持 maxResults: 1~20 与 maskAsset）。',
+      '   - Tier 1 (3-15ms)：窄区域模板匹配 meo.findImage / meo.vision.findIconVerified（带多色门控防误匹配）、meo.vision.matchTemplates（单次 IPC 批量匹配）、meo.vision.runPipeline（声明式预处理管线）。',
+      '   - Tier 2 (15-60ms)：窄区域 OCR meo.findText / meo.vision.readNumber（本地 PaddleOCR ONNX，高频轮询务必传 `{ fast: true }` 或 `{ preprocess: "none" }`，避免默认 auto 在未命中帧上重试 3 遍拖慢至 300ms）。',
+      '   - Tier 3 (高级视觉)：meo.detectOnnx（本地 YOLO v5/v8/v11 DirectML GPU 检测，3D 变形/光照敏感物体首选，自动双向换算参考坐标）、meo.featureMatch（ORB/AKAZE 旋转匹配）、meo.vision.createMapTracker（粗精双金字塔大地图定位）、meo.vision.forwardProbe（光流停滞/遮挡检测）。',
       '2. 可安全重复的操作可使用 input.click_until / input.drag_until。不可重复的点击只发送一次，随后只读核实目标状态。参阅 background_click_once 配方。',
       '3. 长循环安全：脚本循环内务必调用 meo.checkStop() 与 await meo.sleep(...)，确保用户点击停止或按 F10 时毫秒级安全退出并自动释放所有长按按键。',
     ].join('\n'),
@@ -566,62 +567,84 @@ const SDK_CATALOG = [
   {
     name: 'meo.capture',
     category: 'vision_fast',
-    signature: 'await meo.capture(fresh = true)',
+    signature: 'await meo.capture(fresh = true, opts = null)',
     summary: '截取目标窗口客户区。窗口源提供 requested_backend、effective_backend、fallback_reason、hdr_to_sdr、source_frame。WGC 的 session 变化时重置基线，reused 帧不能作为新证据。',
-    params: [{ name: 'fresh', type: 'boolean', desc: 'true 绕过脚本缓存。WGC 帧池未更新时仍可能读到上一帧，检查 source_frame.reused 和 seq。false 允许复用 data_cache_ms 内截图。' }],
+    params: [
+      { name: 'fresh', type: 'boolean', desc: 'true 绕过脚本缓存。WGC 帧池未更新时仍可能读到上一帧，检查 source_frame.reused 和 seq。false 允许复用 data_cache_ms 内截图。' },
+      { name: 'opts', type: '{ mode?: "auto"|"fast_screen"|"wgc"|"wgc_hdr"|"dxgi"|"screencast"|"background"|"printwindow" }', desc: '可选采集模式覆盖，留空继承流程设置' },
+    ],
     returns: 'Promise<{ captureId, width, height, requested_backend?, effective_backend?, fallback_reason?, hdr_to_sdr?, source_frame?: null | { session, seq, timestamp_ms, age_ms, reused, cold_start } }>',
     example: 'const cap = await meo.capture(true); meo.log(JSON.stringify([cap.effective_backend, cap.fallback_reason, cap.source_frame]));',
     tags: ['capture', '截屏', '抓帧'],
   },
   {
+    name: 'meo.withFrame',
+    category: 'vision_fast',
+    signature: 'await meo.withFrame([opts], async (frame) => { ... })',
+    summary: '单帧多特征共享作用域（GAP-153，对标 next_frame）：入口只抓 1 帧，回调内通过 frame.scan / frame.findImage / frame.ocr / frame.findText / frame.detectOnnx / frame.runPipeline / frame.matchTemplates / frame.colorRatio / frame.checkPixels / frame.findColor / frame.readPixel / frame.hsvBlobAnalyze / frame.featureMatch 全链路零重抓复用同一帧（自动双向虚拟坐标缩放），退出或异常时自动释放原生帧句柄。',
+    params: [
+      { name: 'opts', type: '{ fresh?: boolean, mode?: string, captureId?: number, release?: boolean }', desc: '可选配置（也可省略直接传回调函数）；传 captureId 时借用外部帧且退出时不释放；release=false 可保留帧句柄' },
+      { name: 'fn', type: 'async (frame) => T', desc: '必填异步回调，接收绑定了当前 captureId 的单帧句柄对象（含 captureId、width、height、released 及全套单帧感知方法）' },
+    ],
+    returns: 'Promise<T>',
+    example: 'await meo.withFrame({ mode: "fast_screen" }, async (frame) => {\n  const s = await frame.scan([{ id: "bar", kind: "color_ratio", region: "100,100,200,40", color: "#ffffff", tolerance: 25 }]);\n  if (s.results.bar.matched) {\n    const t = await frame.findText("确认", { region: "700,750,500,120", fast: true });\n    if (t.found) await meo.click(t.x, t.y);\n  }\n});',
+    gotchas: '1) 严禁把 frame 对象泄漏到回调外继续调用（退出时句柄已自动释放，回调外调用会直接 Fail-Loud 抛错）。2) frame.scan 复用整帧时不支持再传外层 region，请在各条规则内设置 region。3) 轮询循环内对同一帧做多特征判断（如 scan + findImage + findText + detectOnnx）应优先包在 meo.withFrame 内，消除多次截屏开销。',
+    tags: ['withFrame', 'next_frame', '单帧复用', '同帧多特征', '零重抓', 'captureId', '性能优化', 'GAP-153'],
+  },
+  {
     name: 'meo.readPixel',
     category: 'vision_fast',
-    signature: 'await meo.readPixel(x, y)',
-    summary: '读取单个坐标的 RGB 与十六进制颜色（<1ms）。',
-    params: [{ name: 'x, y', type: 'number', desc: '客户区参考坐标' }],
+    signature: 'await meo.readPixel(x, y, opts = {})',
+    summary: '读取单个坐标的 RGB 与十六进制颜色（<1ms），支持 captureId 复用已抓帧。',
+    params: [
+      { name: 'x, y', type: 'number', desc: '客户区参考坐标' },
+      { name: 'opts', type: '{ captureId?: number, fresh?: boolean }', desc: '传入 captureId 复用已抓帧' },
+    ],
     returns: 'Promise<{ r, g, b, hex }>',
     example: 'const p = await meo.readPixel(950, 740);',
-    tags: ['pixel', '取色', '颜色'],
+    tags: ['pixel', '取色', '颜色', 'captureId'],
   },
   {
     name: 'meo.checkPixels',
     category: 'vision_fast',
-    signature: 'await meo.checkPixels(points, mode = "all")',
-    summary: '极速多点像素颜色校验（<1ms），最适合判断界面状态、按钮高亮、血条/状态灯。',
+    signature: 'await meo.checkPixels(points, mode = "all", opts = {})',
+    summary: '极速多点像素颜色校验（<1ms），支持 captureId 复用已抓帧，最适合判断界面状态、按钮高亮、血条/状态灯。',
     params: [
       { name: 'points', type: 'string | Array', desc: '多行或分号分隔 "x,y,#RRGGBB,容差"，如 "950,740,#520800,25;980,740,#ffffff,20"' },
-      { name: 'mode', type: '"all" | "any"', desc: '全部命中还是任一命中' },
+      { name: 'mode', type: '"all" | "any" | { mode?, captureId?, fresh? }', desc: '全部命中还是任一命中（也可直接传选项对象）' },
+      { name: 'opts', type: '{ captureId?: number, fresh?: boolean }', desc: '传入 captureId 复用已抓帧' },
     ],
     returns: 'Promise<{ matched, matchedCount, totalCount, samples }>',
     example: 'const px = await meo.checkPixels("950,740,#ffbe0a,25;1020,740,#222222,20", "all");',
-    tags: ['checkPixels', '多点取色', '状态检测', '极速'],
+    tags: ['checkPixels', '多点取色', '状态检测', '极速', 'captureId'],
   },
   {
     name: 'meo.colorRatio',
     category: 'vision_fast',
     signature: 'await meo.colorRatio(color, region, opts = {})',
-    summary: '计算指定区域内目标颜色占比与质心坐标（<1ms），适合检测高亮条、红点、进度条、品质光效。',
+    summary: '计算指定区域内目标颜色占比与质心坐标（<1ms），支持 captureId 复用已抓帧，适合检测高亮条、红点、进度条、品质光效。',
     params: [
       { name: 'color', type: 'string', desc: '目标颜色 "#RRGGBB"' },
       { name: 'region', type: 'string', desc: '"x,y,w,h" 区域字符串' },
-      { name: 'opts', type: '{ tolerance?: number, minRatio?: number, minCount?: number }', desc: 'tolerance 默认 25，minRatio 范围 0~1' },
+      { name: 'opts', type: '{ tolerance?: number, minRatio?: number, minCount?: number, captureId?: number, fresh?: boolean }', desc: 'tolerance 默认 25，minRatio 范围 0~1；传 captureId 可在同帧对找图候选框做二次色比核验' },
     ],
     returns: 'Promise<{ found, ratio, count, centerX, centerY }>',
     example: 'const cr = await meo.colorRatio("#ffbe0a", "780,650,360,30", { tolerance: 30, minRatio: 0.03 });',
-    tags: ['colorRatio', '色比', '颜色占比', '进度条', '红点'],
+    tags: ['colorRatio', '色比', '颜色占比', '进度条', '红点', 'captureId'],
   },
   {
     name: 'meo.scan',
     category: 'vision_fast',
     signature: 'await meo.scan(rules, opts = {})',
-    summary: '单帧并发批量评估多条实时视觉传感器（支持 pixels/color_ratio/find_color/template/diff/bar_fill/radial_fill/hsv_ratio/hsv_blobs/flash_spike），配合 mode:"fast_screen" + ephemeral:true 实现毫秒级 ROI 零拷贝感知。',
+    summary: '单帧并发批量评估多条实时视觉传感器（支持 pixels/color_ratio/find_color/template/diff/bar_fill/radial_fill/hsv_ratio/hsv_blobs/flash_spike），支持传入 opts.captureId 复用已有帧，也支持 ephemeral:false 吐出 captureId 供后续 OCR/ONNX 复用；template 规则支持 maxResults(1~20)、maskAsset、minPeakDistance 与 feature。',
     params: [
-      { name: 'rules', type: 'Array<{ id, kind, ... } | { id, when: { kind, ... } }>', desc: 'id 唯一，外层 kind 与 when 互斥。模板用 asset 原始文件名。像素点须完整采样，容差 0~255。缺模板、缺项或检测异常会报错。roi_diff 按运行、目标和采样参数隔离，切换区域重新预热。test_vision_offline 仅接受启用的静态图像条件，网格需 grid.assertions，invalid_samples 不计误报漏报。' },
-      { name: 'opts', type: '{ mode?: "auto"|"fast_screen"|"wgc"|"wgc_hdr"|"dxgi"|"screen"|"printwindow", ephemeral?: boolean, region?: string }', desc: '高频前台循环推荐 { mode: "fast_screen", ephemeral: true }（1–5ms）；后台窗口推荐 { mode: "wgc", ephemeral: true }。WGC 失败会报错。source_frame.reused 表示重复帧，必须核对 session 和 seq' },
+      { name: 'rules', type: 'Array<{ id, kind, ... } | { id, when: { kind, ... } }>', desc: 'id 唯一，外层 kind 与 when 互斥。template 规则支持 asset、maskAsset、threshold、scales、grayscale、feature(color|gray|gradient)、maxResults(1~20，返回 all 候选数组)与 minPeakDistance。像素点须完整采样，容差 0~255。缺模板、缺项或检测异常会报错。' },
+      { name: 'opts', type: '{ mode?: "auto"|"fast_screen"|"wgc"|"wgc_hdr"|"dxgi"|"screen"|"printwindow", ephemeral?: boolean, region?: string, captureId?: number }', desc: '传 captureId 时复用已抓帧零重抓（此时不能同时传外层 region，请在各规则内设 region）；ephemeral: false 时返回值带 captureId 可继续传给 ocr/detectOnnx；高频纯扫描推荐 { mode: "fast_screen", ephemeral: true }（1–5ms）。' },
     ],
-    returns: 'Promise<{ results, capture_ms, total_ms, width, height, roi_width, roi_height, requested_backend?, effective_backend?, fallback_reason?, hdr_to_sdr?, source_frame?: null | { session, seq, timestamp_ms, age_ms, reused, cold_start } }>',
+    returns: 'Promise<{ results, captureId?, capture_ms, total_ms, width, height, roi_width, roi_height, requested_backend?, effective_backend?, fallback_reason?, hdr_to_sdr?, source_frame?: null | { session, seq, timestamp_ms, age_ms, reused, cold_start } }>',
     example: 'const { results, capture_ms } = await meo.scan([\n  { id: "bar", kind: "bar_fill", region: "800,1010,320,14", color: "#ffffff", tolerance: 45 },\n  { id: "ring", kind: "radial_fill", cx: 1665, cy: 1007, rInner: 30, rOuter: 38, hMin: 185, hMax: 230, sMin: 35, vMin: 55 },\n  { id: "targets", kind: "hsv_blobs", region: "260,120,1400,620", hMin: 345, hMax: 15, sMin: 55, vMin: 55, minArea: 120, minAspect: 2.2 },\n  { id: "spike", kind: "flash_spike", slot: "alert", region: "360,180,1200,660", hMin: 32, hMax: 58, sMin: 35, vMin: 78 },\n], { mode: "fast_screen", ephemeral: true });',
-    tags: ['scan', '批量检测', '单帧', '实时', 'bar_fill', 'radial_fill', 'hsv_blobs', 'flash_spike'],
+    gotchas: '传 opts.captureId 复用已有帧时不可同时指定外层 opts.region；需要单帧里混用 scan + OCR + ONNX 时，首选 meo.withFrame 自动管理帧释放。',
+    tags: ['scan', '批量检测', '单帧', '实时', 'bar_fill', 'radial_fill', 'hsv_blobs', 'flash_spike', 'captureId', 'maxResults', 'maskAsset'],
   },
   {
     name: 'meo.vision.measureBar',
@@ -665,13 +688,13 @@ const SDK_CATALOG = [
     name: 'meo.hsvBlobAnalyze',
     category: 'vision_fast',
     signature: 'await meo.hsvBlobAnalyze(opts)',
-    summary: '原生 HSV 颜色掩膜连通域分析 + PCA 主轴航向角计算（小地图箭头朝向、高亮目标聚类专用）。',
+    summary: '原生 HSV 颜色掩膜连通域分析 + PCA 主轴航向角计算（小地图箭头朝向、高亮目标聚类专用；支持 captureId 复帧与自动虚拟坐标换算）。',
     params: [
-      { name: 'opts', type: '{ region, hsvSpace?: "opencv"|"std", hMin, hMax, sMin, sMax?, vMin, vMax?, minArea?: number }', desc: 'HSV 阈值范围与最小面积' },
+      { name: 'opts', type: '{ region, hsvSpace?: "opencv"|"std", hMin, hMax, sMin, sMax?, vMin, vMax?, minArea?: number, captureId?: number, sourceKey?: string }', desc: 'HSV 阈值范围与最小面积；传 captureId 复用已抓帧，传 sourceKey 保持原图像素坐标' },
     ],
     returns: 'Promise<{ found, x, y, area, headingDeg?, blobs }>',
     example: 'const blob = await meo.hsvBlobAnalyze({ region: "20,20,220,220", hsvSpace: "opencv", hMin: 12, hMax: 42, sMin: 100, vMin: 185, minArea: 24 });',
-    tags: ['hsv', '色块', '连通域', '航向', '小地图'],
+    tags: ['hsv', '色块', '连通域', '航向', '小地图', 'captureId'],
   },
 
   // ── vision_ocr ──
@@ -679,14 +702,15 @@ const SDK_CATALOG = [
     name: 'meo.findText',
     category: 'vision_ocr',
     signature: 'await meo.findText(query, opts = {})',
-    summary: '在指定区域内执行 OCR 查找目标文字（自动路由本地 ONNX OCR 或 WinRT；GAP-68 默认开启去空白归一化并支持模糊编辑距离容错与多候选词数组）。',
+    summary: '在指定区域内执行本地 PaddleOCR ONNX 文字查找（自动路由 fast/accurate/vlm；GAP-68 支持去空白归一化与模糊容错；GAP-153 新增 fast:true 单次直通模式消除轮询阴性帧 3× 重试开销）。',
     params: [
       { name: 'query', type: 'string | RegExp | string[]', desc: '目标文字、正则表达式或候选词数组' },
-      { name: 'opts', type: '{ region?: string, scale?: number, preprocess?: "auto"|"none"|"invert_contrast"|"contrast", normalizeWhitespace?: boolean, fuzzy?: number, captureId?: number, fresh?: boolean }', desc: 'normalizeWhitespace 默认 true（自动抵抗中文 OCR 拆字空格）；fuzzy 设为 0.6~0.85 可启用滑窗 Levenshtein 模糊容错' },
+      { name: 'opts', type: '{ region?: string, scale?: number, fast?: boolean, maxRetries?: number, preprocess?: "auto"|"none"|"invert_contrast"|"contrast", normalizeWhitespace?: boolean, fuzzy?: number, profile?: "auto"|"fast"|"accurate"|"vlm", captureId?: number, fresh?: boolean }', desc: '高频轮询务必传 fast: true（等价 preprocess:"none" + maxRetries:0，未命中仅跑 1 次 OCR）；默认 preprocess:"auto" 在未命中时会额外重试反色/高对比度共最多 3 次。normalizeWhitespace 默认 true，fuzzy 设为 0.6~0.85 可启用滑窗 Levenshtein 模糊容错' },
     ],
     returns: 'Promise<{ found, x, y, text, fuzzyScore, line, lines }>',
-    example: 'const btn = await meo.findText("确认领取", { region: "700,750,520,180", scale: 2, fuzzy: 0.67 });\nif (btn.found) await meo.click(btn.x, btn.y);',
-    tags: ['ocr', 'findText', '找字', '识别文字', 'fuzzy', '模糊匹配'],
+    example: 'const btn = await meo.findText("确认领取", { region: "700,750,520,180", scale: 2, fast: true, fuzzy: 0.67 });\nif (btn.found) await meo.click(btn.x, btn.y);',
+    gotchas: '高频循环/走位轮询中调用 meo.findText 时务必传 { fast: true } 或 { preprocess: "none" }，否则在 90%+ 未命中帧上默认 preprocess:"auto" 会连续跑 3 遍 OCR（原图 + 反色 + 高对比度）导致单帧延迟暴涨 3 倍！更推荐在 meo.withFrame 内先用 1ms scan/colorRatio 粗筛再调 frame.findText(..., { fast: true })。',
+    tags: ['ocr', 'findText', '找字', '识别文字', 'fuzzy', '模糊匹配', 'fast', 'captureId'],
   },
   {
     name: 'meo.ocr',
@@ -798,14 +822,14 @@ const SDK_CATALOG = [
     name: 'meo.findImage',
     category: 'vision_template',
     signature: 'await meo.findImage(assetName, opts = {})',
-    summary: '在当前画面或区域中查找素材库模板图（自动适配双层视觉加速与跨分辨率缩放）。',
+    summary: '在当前画面或区域中查找素材库模板图（自动适配双层视觉加速、captureId 复帧与跨分辨率缩放）。',
     params: [
       { name: 'assetName', type: 'string', desc: '使用 list_assets 的原始文件名（如 "btn_start.png"）。实机和 eval_flow_snippet 共用素材库，拒绝路径或改写后的别名，素材缺失报错，正常未命中返回 found=false。' },
-      { name: 'opts', type: '{ region?: string, threshold?: number, scales?: string, grayscale?: boolean, autoMask?: boolean, fresh?: boolean }', desc: 'threshold 推荐 0.72~0.85' },
+      { name: 'opts', type: '{ region?: string, threshold?: number, scales?: string, maxResults?: number, minPeakDistance?: number, maskAsset?: string, feature?: "color"|"gray"|"gradient", grayscale?: boolean, autoMask?: boolean, captureId?: number, sourceKey?: string, fresh?: boolean }', desc: 'threshold 推荐 0.72~0.85；传 captureId 可零重抓复用同帧，传 maxResults>1 返回 all 候选列表供二次验证' },
     ],
     returns: 'Promise<{ found, x, y, centerX, centerY, score, count, all }>',
     example: 'const hit = await meo.findImage("btn_confirm.png", { region: "600,600,720,380", threshold: 0.78 });\nif (hit.found) await meo.click(hit.centerX, hit.centerY);',
-    tags: ['findImage', '找图', '模板匹配', '图标'],
+    tags: ['findImage', '找图', '模板匹配', '图标', 'captureId', 'maxResults', 'maskAsset'],
   },
   {
     name: 'meo.vision.findIconVerified',
@@ -1067,14 +1091,14 @@ const SDK_CATALOG = [
     name: 'meo.featureMatch',
     category: 'vision_advanced',
     signature: 'await meo.featureMatch(assetName, opts = {})',
-    summary: 'Tier 1 OpenCV ORB/AKAZE 旋转/缩放不变特征点匹配（适合旋转图标、3D 地标）。',
+    summary: 'Tier 1 OpenCV ORB/AKAZE 旋转/缩放不变特征点匹配（适合旋转图标、3D 地标；支持 captureId 复帧与自动虚拟坐标换算）。',
     params: [
       { name: 'assetName', type: 'string', desc: '素材文件名' },
-      { name: 'opts', type: '{ algorithm?: "orb"|"akaze", minInliers?: number, region?: string }', desc: '最小内点数推荐 10~15' },
+      { name: 'opts', type: '{ algorithm?: "orb"|"akaze", minInliers?: number, region?: string, captureId?: number, sourceKey?: string }', desc: '最小内点数推荐 10~15；传 captureId 复用已抓帧' },
     ],
     returns: 'Promise<{ found, centerX, centerY, angleDeg, inliers, corners }>',
     example: 'const hit = await meo.featureMatch("landmark.png", { algorithm: "orb", minInliers: 12 });',
-    tags: ['featureMatch', 'ORB', 'AKAZE', '旋转匹配'],
+    tags: ['featureMatch', 'ORB', 'AKAZE', '旋转匹配', 'captureId'],
   },
   {
     name: 'meo.detectOnnx',
@@ -1836,6 +1860,9 @@ const SDK_HALLUCINATION_ALIASES = {
   pixel: 'meo.readPixel(x, y)',
   screenshot: 'meo.capture(true) 或 meo.saveCapture("name")',
   takeScreenshot: 'meo.capture(true) 或 meo.saveCapture("name")',
+  nextFrame: 'meo.withFrame({ mode: "fast_screen" }, async (frame) => { ... })（单帧复用作用域，退出自动释放原生帧句柄）',
+  next_frame: 'meo.withFrame({ mode: "fast_screen" }, async (frame) => { ... })（单帧复用作用域，退出自动释放原生帧句柄）',
+  grabFrame: 'meo.withFrame({ mode: "fast_screen" }, async (frame) => { ... })',
   findOcr: 'meo.findText(query, { region }) 或 meo.ocr(region)',
   ocrText: 'meo.ocr(region, { scale: 2 })',
   runFlow: 'meo.runSubflow(flowId, overrides)',
@@ -2985,6 +3012,73 @@ const stats = await meo.rt.runSentinelGroup({
 });
 
 meo.log(\`哨兵结束(\${stats.reason})：\${stats.ticks} 帧，耗时 \${Math.round(stats.elapsedMs / 1000)}s\`);
+`,
+    },
+  },
+  {
+    id: 'single_frame_multi_feature',
+    title: '单帧零重抓多特征闭环（withFrame + scan + ONNX + 快速 OCR）',
+    category: '实时感知',
+    mode: 'script',
+    summary: '使用 meo.withFrame 每次循环仅抓 1 帧，在同一帧内串联 scan 粗筛、ONNX 目标检测、色比二次验证与 fast:true 单次 OCR，退出作用域自动释放原生帧句柄。',
+    when_to_use: '高频闭环控制、3D 拾取/寻敌、多条件同帧联合判定（替代串行多次抓帧与 3× 慢速 OCR 重试）。',
+    tags: ['withFrame', 'next_frame', '同帧', '单帧复用', 'detectOnnx', 'findText', 'fast', 'GAP-153'],
+    flow: {
+      name: '单帧零重抓多特征闭环示例',
+      mode: 'script',
+      target: { window_title: '', reference_width: 1920, reference_height: 1080 },
+      settings: { execution_mode: 'local', input_mode: 'foreground', capture_mode: 'fast_screen' },
+      options: [
+        { key: 'max_rounds', label: '最大轮次', type: 'number', default: 30, min: 1, max: 500 },
+      ],
+      params: [
+        { key: 'window_title', label: '目标窗口标题', type: 'string', default: '' },
+        { key: 'model_path', label: 'ONNX 模型相对路径', type: 'string', default: 'models/detector.onnx' },
+        { key: 'prompt_region', label: '交互提示文字区域', type: 'region', default: '1120,520,260,120' },
+        { key: 'prompt_keyword', label: '交互关键词', type: 'string', default: '拾取' },
+      ],
+      variables: [],
+      script: `if (meo.param.window_title) await meo.findWindow({ title: meo.param.window_title });
+const maxRounds = Number(meo.opt.max_rounds || 30);
+
+for (let round = 0; round < maxRounds; round += 1) {
+  meo.checkStop();
+  const action = await meo.withFrame({ mode: 'fast_screen' }, async (frame) => {
+    const quick = await frame.scan([
+      { id: 'prompt_bright', kind: 'color_ratio', region: meo.param.prompt_region, color: '#ffffff', tolerance: 35, minRatio: 0.02 },
+    ]);
+    if (quick.results.prompt_bright.matched) {
+      const txt = await frame.findText(meo.param.prompt_keyword, {
+        region: meo.param.prompt_region,
+        scale: 2,
+        fast: true,
+      });
+      if (txt.found) return { kind: 'interact' };
+    }
+    const det = await frame.detectOnnx(meo.param.model_path, {
+      confidence: 0.65,
+      iou: 0.45,
+      labels: ['target'],
+    });
+    if (det.found) {
+      return { kind: 'approach', target: det.boxes[0] };
+    }
+    return { kind: 'idle' };
+  });
+
+  if (action.kind === 'interact') {
+    await meo.key('f');
+    meo.log('单帧确认交互目标并触发动作', 'success');
+    break;
+  }
+  if (action.kind === 'approach') {
+    const dx = action.target.centerX - 960;
+    meo.log(\`检测到目标 centerX=\${action.target.centerX}, dx=\${dx}\`);
+    await meo.holdKey(dx < -120 ? 'a' : (dx > 120 ? 'd' : 'w'), 180);
+  } else {
+    await meo.sleep(0.15);
+  }
+}
 `,
     },
   },

@@ -49,9 +49,9 @@ input('setBgFallback', { enabled: ['boolean', '是否允许后台回退', false]
 input('getBgFallback', {}, 'boolean', '读取后台回退标志。', 'const fallback = meo.getBgFallback();');
 
 const fast = group('vision_fast');
-fast('findColor', { color: ['string', '十六进制颜色 #RRGGBB'], region, tolerance: ['number', '颜色容差', 20] }, 'Promise<{ found, count, x, y }>', '在新帧中搜索颜色，先判断 found 再使用逻辑坐标。', 'const hit = await meo.findColor("#ff6600", "0,0,80,40", 12);');
+fast('findColor', { color: ['string', '十六进制颜色 #RRGGBB'], region, tolerance: ['number | object', '颜色容差或 { tolerance?, captureId?, fresh? }', 20] }, 'Promise<{ found, count, x, y }>', '在当前帧或指定 captureId 帧中搜索颜色，先判断 found 再使用逻辑坐标。', 'const hit = await meo.findColor("#ff6600", "0,0,80,40", 12);');
 fast('regionDiff', { capId1: ['number', '前帧 captureId'], capId2: ['number', '后帧 captureId'], region }, 'Promise<{ meanDiff: number }>', '比较两帧同一逻辑区域的平均差异。过期帧需要重新采样。', 'const a = await meo.capture(true), b = await meo.capture(true);\nif (a && b) meo.log(await meo.regionDiff(a.captureId, b.captureId, "0,0,80,40"));');
-fast('cropBase64', { region, opts: opt('可选 fresh、format、quality、maxWidth') }, 'Promise<{ base64, format, mime, width, height, dataUrl }>', '裁剪截图并按指定格式编码，不写文件。', 'const img = await meo.cropBase64("0,0,80,40", { format: "png" });');
+fast('cropBase64', { region, opts: opt('可选 captureId、fresh、format、quality、maxWidth') }, 'Promise<{ base64, format, mime, width, height, dataUrl }>', '裁剪截图（支持 captureId 复用已抓帧）并按指定格式编码，不写文件。', 'const img = await meo.cropBase64("0,0,80,40", { format: "png" });');
 fast('vision.flashSpikeReset', { slot }, ok, '清空闪光突变传感器的历史状态。', 'await meo.vision.flashSpikeReset("panel");');
 fast('vision.roiDiffReset', { slot }, ok, '清空当前运行的区域帧差基线，下一帧重新预热。', 'await meo.vision.roiDiffReset("panel");');
 fast('box', { x: ['number | object | string', '横坐标、框对象或 x,y,w,h 字符串'], y: point.y, width: ['number', '宽度', 1], height: ['number', '高度', 1], opts: opt('confidence、name') }, 'Box', '用四个数值创建矩形，也可仅传一个现有框、检测结果或区域字符串。', 'const roi = meo.box("10,20,120,40");');

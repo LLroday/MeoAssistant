@@ -36,7 +36,11 @@ async function buildScanChecks(ctx, items, options = {}) {
   }
   const nativeChecks = [];
   const specList = [];
-  const sc = typeof ctx?.getCoordScale === 'function' ? ctx.getCoordScale(ctx.window) : null;
+  const cidOpt = integer(options.captureId, 0);
+  const scaleRef = (cidOpt > 0 && ctx.captureCache && integer(ctx.captureCache.captureId, 0) === cidOpt)
+    ? ctx.captureCache
+    : ctx.window;
+  const sc = typeof ctx?.getCoordScale === 'function' ? ctx.getCoordScale(scaleRef) : null;
   const rScale = sc?.active ? (sc.sx + sc.sy) * 0.5 : 1;
   for (let i = 0; i < (items || []).length; i += 1) {
     const item = items[i];
@@ -84,7 +88,31 @@ async function buildScanChecks(ctx, items, options = {}) {
       chk.region = toPhysicalRegion(text(when.region, ''), sc);
       chk.scales = adaptScalesParam(text(when.scales, '1.0'), sc);
       chk.grayscale = boolean(when.grayscale, false);
-      chk.maxResults = 1;
+      chk.maxResults = Math.max(1, Math.min(20, integer(when.maxResults, 1)));
+      if (when.minPeakDistance !== undefined) {
+        chk.minPeakDistance = Math.max(0, Math.round(num(when.minPeakDistance, 0) * rScale));
+      }
+      if (when.feature !== undefined && text(when.feature, '').trim()) {
+        chk.feature = text(when.feature, '').trim().toLowerCase();
+      }
+      const maskAssetName = text(when.maskAsset, '').trim();
+      if (maskAssetName) {
+        if (typeof ctx.asset === 'function') {
+          let ma;
+          try { ma = await ctx.asset(maskAssetName); }
+          catch (e) {
+            if (isStopError(e)) throw e;
+            problems.push(id + ' 无法读取掩膜素材 ' + maskAssetName + ' ' + e.message);
+            continue;
+          }
+          if (!ma?.base64) { problems.push(id + ' 找不到掩膜素材 ' + maskAssetName); continue; }
+          chk.mask = ma.base64;
+          chk.maskKey = `${ma.name}:${ma.mtime || 0}`;
+        } else {
+          chk.mask = maskAssetName;
+          chk.maskKey = maskAssetName;
+        }
+      }
     } else if (kind === 'diff') {
       chk.otherCaptureId = integer(when.otherCaptureId, 0);
       chk.region = toPhysicalRegion(text(when.region, ''), sc);
@@ -275,14 +303,27 @@ async function scanFrame(ctx, nativeChecks, opts = {}) {
   let mode = text(opts.mode || opts.captureMode, ctx.flow?.settings?.capture_mode || ctx.settings?.capture_mode || 'auto').trim().toLowerCase();
   if (!CAPTURE_MODES.includes(mode)) throw new Error('未知采集模式 ' + mode);
   if (!nativeChecks.length) return { results: {}, capture_ms: 0, total_ms: 0, width: 0, height: 0 };
+  const hasCapId = opts.captureId !== undefined && opts.captureId !== null && opts.captureId !== '' && opts.captureId !== 0;
+  let captureId = 0;
+  if (hasCapId) {
+    captureId = integer(opts.captureId, 0);
+    if (captureId <= 0) throw new Error('meo.scan 的 captureId 必须为正整数');
+    if (text(opts.region, '').trim()) {
+      throw new Error('meo.scan 传入 captureId 时不能同时指定外层 region，请在各规则内设置 region');
+    }
+  }
   const input = ctx.effectiveInputMode?.() || 'foreground';
   const cdp = input === 'cdp';
-  const win = cdp ? ctx.window : await ctx.resolveWindow?.();
-  const sc = ctx.getCoordScale?.(win);
+  const win = cdp ? ctx.window : (captureId > 0 ? (ctx.window || null) : await ctx.resolveWindow?.());
+  const scaleRef = (captureId > 0 && ctx.captureCache && integer(ctx.captureCache.captureId, 0) === captureId)
+    ? ctx.captureCache
+    : win;
+  const sc = ctx.getCoordScale?.(scaleRef);
   const common = {
     checks: nativeChecks,
     ephemeral: opts.ephemeral !== false,
-    region: toPhysicalRegion(text(opts.region, ''), sc),
+    region: captureId > 0 ? '' : toPhysicalRegion(text(opts.region, ''), sc),
+    ...(captureId > 0 ? { captureId, ephemeral: false } : {}),
   };
   if (input === 'background_msg' && mode === 'auto') mode = 'background';
   let result;

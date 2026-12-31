@@ -36,15 +36,39 @@ function createTickFrame(sdk, opts = {}) {
       return cursorObj;
     },
     async scan(checks, scanOpts = {}) {
-      const key = JSON.stringify([checks, scanOpts]);
+      const hasExplicitCap = Boolean(scanOpts && scanOpts.captureId);
+      const canReuse = Boolean(captureObj?.captureId > 0 && !hasExplicitCap && !scanOpts?.region);
+      const effOpts = canReuse
+        ? { ...scanOpts, captureId: captureObj.captureId }
+        : { mode: opts.scanMode || 'fast_screen', ephemeral: true, ...scanOpts };
+      const key = JSON.stringify([checks, effOpts]);
       if (scanCache.has(key)) return scanCache.get(key);
-      const res = await sdk.scan(checks, {
-        mode: opts.scanMode || 'fast_screen',
-        ephemeral: true,
-        ...scanOpts,
-      });
+      const res = await sdk.scan(checks, effOpts);
+      if (!captureObj && res?.captureId > 0) {
+        captureObj = { captureId: res.captureId, width: res.width || 0, height: res.height || 0 };
+      }
       scanCache.set(key, res);
       return res;
+    },
+    async findImage(assetName, findOpts = {}) {
+      const cap = await ensureCapture();
+      return sdk.findImage(assetName, { ...findOpts, fresh: false, captureId: cap?.captureId || undefined });
+    },
+    async findText(query, findOpts = {}) {
+      const cap = await ensureCapture();
+      return sdk.findText(query, { ...findOpts, fresh: false, captureId: cap?.captureId || undefined });
+    },
+    async detectOnnx(modelPath, detOpts = {}) {
+      const cap = await ensureCapture();
+      return sdk.detectOnnx(modelPath, { ...detOpts, fresh: false, captureId: cap?.captureId || undefined });
+    },
+    async runPipeline(spec, pipeOpts = {}) {
+      const cap = await ensureCapture();
+      return sdk.vision.runPipeline(spec, { ...pipeOpts, fresh: false, captureId: cap?.captureId || undefined });
+    },
+    async colorRatio(color, region = '', crOpts = {}) {
+      const cap = await ensureCapture();
+      return sdk.colorRatio(color, region, { ...crOpts, fresh: false, captureId: cap?.captureId || undefined });
     },
     async ocr(region = '', ocrOpts = {}) {
       const reg = String(region || '');

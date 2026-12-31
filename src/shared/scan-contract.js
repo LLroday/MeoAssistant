@@ -42,11 +42,11 @@ function inspectCompiledCheck(when, check) {
   const errors = [];
   for (const [key, value] of Object.entries(when)) {
     if (['type', 'negate', 'enabled', 'name'].includes(key)) continue;
-    if (check.kind === 'template' && key === 'asset') continue;
+    if (check.kind === 'template' && (key === 'asset' || key === 'maskAsset')) continue;
     const alias = Object.hasOwn(compiledAliases, key) ? compiledAliases[key] : null;
     const output = alias && when[alias] === undefined ? alias : key;
     const label = check.id + ' ' + check.kind + ' ' + key;
-    if (!Object.hasOwn(check, output) || ['templateKey', 'maxResults'].includes(key)) {
+    if (!Object.hasOwn(check, output) || ['templateKey', 'maskKey'].includes(key)) {
       errors.push(label + ' 不支持或未使用该参数');
     } else if (typeof check[output] === 'number' && !numeric(value)) {
       errors.push(label + ' 需要有效数值');
@@ -105,6 +105,19 @@ function inspectChecks(items, { still = false, requireId = false, cdp = false, f
       }
       if (c.threshold !== undefined && (!numeric(c.threshold) || c.threshold < 0 || c.threshold > 1)) fail('模板 threshold 应在 0~1');
       if (c.grayscale !== undefined && typeof c.grayscale !== 'boolean') fail('grayscale 需要布尔值');
+      if (c.maxResults !== undefined && (!numeric(c.maxResults) || !Number.isInteger(Number(c.maxResults)) || Number(c.maxResults) < 1 || Number(c.maxResults) > 20)) {
+        fail('模板 maxResults 应为 1~20 的整数');
+      }
+      if (c.minPeakDistance !== undefined && (!numeric(c.minPeakDistance) || Number(c.minPeakDistance) < 0)) {
+        fail('模板 minPeakDistance 应为非负数');
+      }
+      if (c.feature !== undefined && !['', 'color', 'gray', 'gradient'].includes(String(c.feature).trim().toLowerCase())) {
+        fail('模板 feature 仅支持 color / gray / gradient');
+      }
+      if (c.maskAsset !== undefined && c.maskAsset !== '') {
+        if (!isAssetName(c.maskAsset)) fail('模板 maskAsset 需要素材库原始文件名');
+        else if (assetExists && !assetExists(c.maskAsset)) fail('找不到掩膜素材 ' + c.maskAsset);
+      }
     }
     if (kind === 'expr' && !String(c.expr || c.expression || '').trim()) fail('缺少 expr');
     if (kind === 'audio_template_match') {

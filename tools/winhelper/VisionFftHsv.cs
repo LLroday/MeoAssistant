@@ -1550,6 +1550,18 @@ internal static partial class Program
                         r["y"] = Convert.ToInt32(r["y"]) + oy;
                         r["centerX"] = Convert.ToInt32(r["centerX"]) + ox;
                         r["centerY"] = Convert.ToInt32(r["centerY"]) + oy;
+                        if (r.ContainsKey("all") && r["all"] is System.Collections.IEnumerable)
+                        {
+                            foreach (var mItem in (System.Collections.IEnumerable)r["all"])
+                            {
+                                var md = mItem as Dictionary<string, object>;
+                                if (md == null) continue;
+                                md["x"] = Convert.ToInt32(md["x"]) + ox;
+                                md["y"] = Convert.ToInt32(md["y"]) + oy;
+                                md["centerX"] = Convert.ToInt32(md["centerX"]) + ox;
+                                md["centerY"] = Convert.ToInt32(md["centerY"]) + oy;
+                            }
+                        }
                     }
                     r["matched"] = r.ContainsKey("found") ? r["found"] : false;
                 }

@@ -40,6 +40,7 @@ function maxSemver(a, b) {
 // Forward-compatibility feature floor: detect newer engine APIs/props so shared .meobundle
 // files warn early if imported into an older MeoAssistant desktop release.
 const FEATURE_MIN_VERSIONS = [
+  { version: '1.2.1', scriptRe: /\bmeo\s*\.\s*withFrame\b/ },
   { version: '1.2.0', scriptRe: /\bmeo\s*\.\s*(?:vision\s*\.\s*(?:runPipeline|matchTemplates)\b|require\b|rt\s*\.\s*runSentinelGroup\b|audio\s*\.\s*(?:setProcessMute|getProcessMute)\b|ui\s*\.\s*controlAction\b)/ },
   { version: '1.1.0', scriptRe: /\bmeo\s*\.\s*(?:window\s*\.\s*toScreen\b|sidecar\s*\.\s*onRunEnd\b|http\s*\(\s*\{)/ },
   { version: '1.1.0', scriptRe: /\bmeo\s*\.\s*sidecar\s*\.\s*(?:start|ensure|health)\s*\([^;]*?\b(?:base_url|on_run_end_url)\s*:/ },

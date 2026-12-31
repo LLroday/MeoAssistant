@@ -808,6 +808,16 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         run.recentCaptureIds = (run.recentCaptureIds || []).filter(id => !releasing.includes(id));
         await Promise.all(releasing.map(captureId => winhelper.call('release_capture', { captureId }, 3000)));
       },
+      async releaseCapture(captureId) {
+        const id = Number(captureId || 0);
+        if (!(id > 0) || run.mockCapture || !winhelper.isRunning() || run.captureGeneration !== winhelper.restartCount()) return false;
+        const owned = new Set(run.recentCaptureIds || []);
+        if (!owned.has(id)) return false;
+        if (run.lastCaptureId === id) run.lastCaptureId = 0;
+        run.recentCaptureIds = (run.recentCaptureIds || []).filter(x => x !== id);
+        await winhelper.call('release_capture', { captureId: id }, 3000).catch(() => {});
+        return true;
+      },
       async captureFull(hwnd, mode) {
         const t0 = Date.now();
         try {
@@ -836,34 +846,40 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
         const scanParams = run.scanScope.stamp(params, target);
         const origChecks = Array.isArray(scanParams.checks) ? scanParams.checks : [];
         const strippedChecks = origChecks.map((c) => {
-          if (c && c.kind === 'template' && c.templateKey && sentTemplateKeys.has(c.templateKey)) {
-            const copy = { ...c };
+          if (!c || c.kind !== 'template') return c;
+          let copy = null;
+          if (c.templateKey && sentTemplateKeys.has(c.templateKey)) {
+            copy = { ...c };
             delete copy.image;
-            return copy;
           }
-          return c;
+          if (c.maskKey && sentTemplateKeys.has(`mask:${c.maskKey}`)) {
+            copy = copy || { ...c };
+            delete copy.mask;
+          }
+          return copy || c;
         });
+        const rememberSent = () => {
+          for (const c of origChecks) {
+            if (!c || c.kind !== 'template') continue;
+            if (c.templateKey && c.image) sentTemplateKeys.add(c.templateKey);
+            if (c.maskKey && c.mask) sentTemplateKeys.add(`mask:${c.maskKey}`);
+          }
+        };
         try {
           const res = await winhelper.call('scan', { ...scanParams, checks: strippedChecks }, 30000);
-          for (const c of origChecks) {
-            if (c && c.kind === 'template' && c.templateKey && c.image) {
-              sentTemplateKeys.add(c.templateKey);
-            }
-          }
+          rememberSent();
           if (res?.captureId && !params.captureId) trackRunCapture(run, res.captureId);
           recordCaptureTiming(run, res?.capture_ms ?? (Date.now() - t0));
           return res;
         } catch (e) {
-          if (String(e?.message || '').includes('template_not_cached')) {
+          const msg = String(e?.message || '');
+          if (msg.includes('template_not_cached') || msg.includes('mask_not_cached')) {
             for (const c of origChecks) {
-              if (c && c.templateKey) sentTemplateKeys.delete(c.templateKey);
+              if (c?.templateKey) sentTemplateKeys.delete(c.templateKey);
+              if (c?.maskKey) sentTemplateKeys.delete(`mask:${c.maskKey}`);
             }
             const res = await winhelper.call('scan', { ...scanParams, checks: origChecks }, 30000);
-            for (const c of origChecks) {
-              if (c && c.kind === 'template' && c.templateKey && c.image) {
-                sentTemplateKeys.add(c.templateKey);
-              }
-            }
+            rememberSent();
             if (res?.captureId && !params.captureId) trackRunCapture(run, res.captureId);
             recordCaptureTiming(run, res?.capture_ms ?? (Date.now() - t0));
             return res;

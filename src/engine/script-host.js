@@ -15,7 +15,7 @@ const syncContext = [
   'effectiveInputMode', 'setInputMode', 'setBgFallback', 'isBgFallbackEnabled',
 ];
 const asyncContext = [
-  'gate', 'sleep', 'capture', 'captureFull', 'saveCapture', 'resolveWindow', 'requireWindow',
+  'gate', 'sleep', 'capture', 'captureFull', 'releaseCapture', 'saveCapture', 'resolveWindow', 'requireWindow',
   'resolveScreenPoint', 'registerSidecarRunEnd',
   'focusTarget', 'asset', 'ocr', 'runSubflow', 'dispatchClick', 'dispatchMove', 'dispatchMoveRelative',
   'dispatchDrag', 'dispatchMouseButton', 'dispatchKey', 'dispatchCombo', 'dispatchText', 'dispatchScroll',
@@ -25,7 +25,7 @@ const syncHost = new Set([
   'cancelSchedule', 'readCatalog', ...require('../shared/catalog-extension').sdkNames, 'sidecar.list', 'sidecar.get', 'sidecar.logs',
 ]);
 const changesContext = new Set([
-  'capture', 'captureFull', 'resolveWindow', 'requireWindow', 'resolveScreenPoint', 'focusTarget',
+  'capture', 'captureFull', 'releaseCapture', 'resolveWindow', 'requireWindow', 'resolveScreenPoint', 'focusTarget',
   'setTargetWindow', 'setCoordReference', 'runSubflow', 'withSession', 'restoreCoord',
 ]);
 
