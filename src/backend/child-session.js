@@ -3110,7 +3110,6 @@ function createChildSessionManager({
             this.nonNativeTimer = null;
             this.abortNonNative();
           }, nonNativeCutoff);
-          this.nonNativeTimer.unref?.();
         }
         const hostDiscCutoff = Math.max(0, (effectiveDeadline - this.cliReserveMs) - Date.now());
         if (hostDiscCutoff === 0) {
@@ -3120,7 +3119,6 @@ function createChildSessionManager({
             this.hostDiscTimer = null;
             this.abortHostDisconnect();
           }, hostDiscCutoff);
-          this.hostDiscTimer.unref?.();
         }
         const cliCutoff = Math.max(0, effectiveDeadline - Date.now());
         if (cliCutoff === 0) {
@@ -3130,7 +3128,6 @@ function createChildSessionManager({
             this.cliTimer = null;
             this.abortCli();
           }, cliCutoff);
-          this.cliTimer.unref?.();
         }
       },
     };
@@ -3729,7 +3726,6 @@ function createChildSessionManager({
               }
               resolve();
             }, disconnectBudgetMs);
-            discTimer.unref?.();
           }),
         ]);
       } catch { /* ignore */ } finally {
