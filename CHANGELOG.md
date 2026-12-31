@@ -14,6 +14,21 @@
 
 ---
 
+## [1.2.2] - 2026-12-31
+
+### 单帧零重抓多特征复用与单帧作用域（GAP-153 P0）
+
+- **一等公民单帧作用域（`meo.withFrame([opts], async (frame) => ...)`）**：单次抓帧后在回调内通过 `frame.scan` / `frame.findImage` / `frame.ocr` / `frame.ocrBatch` / `frame.findText` / `frame.readNumber` / `frame.readRatio` / `frame.detectOnnx` / `frame.runPipeline` / `frame.matchTemplates` / `frame.colorRatio` / `frame.checkPixels` / `frame.findColor` / `frame.readPixel` / `frame.cropBase64` / `frame.hsvBlobAnalyze` / `frame.featureMatch` 全链路零重抓复用同一帧，退出或异常时自动释放原生帧句柄并清理缓存，回调外误复用立即 Fail-Loud 抛错；新增标准配方 `single_frame_multi_feature` 与 `nextFrame`/`next_frame` 发现引导。
+- **全视觉链路打通 `opts.captureId` 与跨分辨率修正**：`meo.scan`（含本地与 CDP 浏览器）、`meo.findImage`、`meo.colorRatio`、`meo.checkPixels`、`meo.findColor`、`meo.readPixel`、`meo.hsvBlobAnalyze`、`meo.featureMatch`、`meo.vision.runPipeline`、`meo.vision.matchTemplates` 全面支持透传 `captureId` 复帧并自动双向缩放虚拟坐标；修复 `createTickFrame` 中 `frame.scan` 与 `frame.ocr` 暗中各自抓帧问题，并修复 `ExecContext.getCoordScale({ captureId })` 缺宽高导致跨分辨率 OCR 缩放静默失效的缺陷。
+
+### ONNX 检测对齐、高频 OCR 提速与多候选掩膜扫描（GAP-152 · GAP-153 P1/P2）
+
+- **`meo.detectOnnx` 跨分辨率缩放与复帧对齐（GAP-152）**：脚本 SDK 对齐蓝图节点 `vision.detect_onnx`，补齐输入 `region` 与返回 `boxes[]` 虚拟坐标双向缩放（`sourceKey` 保持原图像素）、`opts.captureId` 复帧透传、空 `modelPath` 运行时及 `validate_flow` 静态 Fail-Loud 校验，并澄清 `labels` 为类别序号名称映射字典。
+- **消除 `meo.findText` 高频阴性帧 3× OCR 延迟陷阱（GAP-153 P1）**：新增 `fast: true`（等价 `preprocess: "none"` + `maxRetries: 0`，未命中帧严格单次 OCR）与 `maxRetries` 档位控制，并在 `validate_flow` 为循环内未设 `fast: true` 的 `findText` 增加性能提示。
+- **解除 `meo.scan` 模板 `maxResults=1` 限制并支持 `maskAsset`（GAP-153 P2）**：`scan` 模板规则新增 `maxResults`（`1~20`，返回 `all[]` 多候选）、`maskAsset`（带原生掩膜缓存与自动重试）、`minPeakDistance` 与 `feature`（`color` / `gray` / `gradient`），并修复原生 `winhelper` ROI 偏移下 `all[]` 坐标回写。
+
+---
+
 ## [1.2.1] - 2026-12-29
 
 ### 后台采集来源与源帧新鲜度保障（GAP-147 · GAP-149）

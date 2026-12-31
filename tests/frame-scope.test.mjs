@@ -506,7 +506,12 @@ test('GAP-153 No-Dark-Features: SDK doc, alias, recipe validation, min_engine_ve
   const vRec = validate(rec.recipe.flow);
   assert.deepEqual(vRec.errors, [], `recipe errors: ${vRec.errors.join('; ')}`);
   assert.equal(vRec.warnings.some((w) => w.includes('fast: true')), false, `unexpected findText warning: ${vRec.warnings.join('; ')}`);
-  assert.equal(inferFlowMinEngineVersion(rec.recipe.flow), '1.2.1');
+  assert.equal(inferFlowMinEngineVersion(rec.recipe.flow), '1.2.2');
+
+  const { TOOL_SCHEMAS } = require('../src/backend/tools/schemas');
+  const evalScanTool = TOOL_SCHEMAS.find((s) => s.function.name === 'evaluate_scan_on_capture');
+  assert.ok(evalScanTool?.function?.parameters?.properties?.checks?.description?.includes('maxResults'));
+  assert.ok(evalScanTool?.function?.parameters?.properties?.checks?.description?.includes('maskAsset'));
 
   const mk = (script) => ({ id: 'f_l', name: 'L', mode: 'script', target: { window_title: 'App' }, script });
 

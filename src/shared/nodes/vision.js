@@ -352,7 +352,7 @@ add({
       { value: 'any', label: '任意一条命中 (ANY)' },
       { value: 'all', label: '全部条件命中 (ALL)' },
     ] }),
-    prop('checks', '条件列表', 'rules', [], { help: '每项使用唯一 id，条件写在 when 内或直接写 kind。像素点须完整采样，容差 0~255。离线评测只提交启用的静态视觉规则。' }),
+    prop('checks', '条件列表', 'rules', [], { help: '每项使用唯一 id，条件写在 when 内或直接写 kind。template 规则支持 asset、maskAsset、maxResults(1~20)、minPeakDistance 与 feature(color|gray|gradient)。像素点须完整采样，容差 0~255。离线评测只提交启用的静态视觉规则。' }),
   ],
   keywords: 'multi scan batch check fast 批量 多条件 快速检测',
   aiHint: '只触发一次截图和原生 IPC。capture 提供 requested_backend、effective_backend、fallback_reason、hdr_to_sdr 和 source_frame。WGC 按 session、seq 核对新帧，reused 不能重复计数。',

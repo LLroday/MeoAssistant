@@ -13,7 +13,7 @@ const adbProbeFields = Object.fromEntries(Object.entries(adbOptionsSchema.proper
 const staticChecks = {
   type: 'array',
   description: '每条规则须启用并有唯一 id，使用 {id,kind,...} 或 {id,when:{kind,...}}。静态类型 ' +
-    STATIC_SCAN_KINDS.join(' / ') + '。例如 {id:"btn",kind:"pixels",points:"10,20,#fff,25"}。模板用 asset 指定素材库原始文件名。漏项、未知参数、缺图或像素漏采均使评测无效。',
+    STATIC_SCAN_KINDS.join(' / ') + '。例如 {id:"btn",kind:"pixels",points:"10,20,#fff,25"}。模板用 asset 指定素材库原始文件名，可选 maskAsset、maxResults(1~20，返回 all 候选数组)、minPeakDistance 与 feature(color|gray|gradient)。漏项、未知参数、缺图或像素漏采均使评测无效。',
   items: {
     type: 'object', required: ['id'],
     properties: {
