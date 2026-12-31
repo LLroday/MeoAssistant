@@ -648,7 +648,11 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     if (run.childBridge) return run.childBridge;
     admission.checkOwnership({ executionMode: 'child_session' }, run);
     const bridge = childSessionRef.createBridge();
-    childSessionRef.notifyRunStarted?.();
+    const runTok = childSessionRef.notifyRunStarted?.(bridge);
+    if (runTok === null) {
+      throw new Error('子会话连接或端点状态已变更，已拒绝启动过期的子会话任务');
+    }
+    run.childRunToken = runTok;
     run.childBridge = bridge;
     if (!run.childHeartbeatTimer && !run.record.dry_run) {
       run.childHeartbeatTimer = setInterval(() => {
@@ -1733,7 +1737,13 @@ function createRunner({ storage, configStore, llm, broadcast = () => {}, sidecar
     const host = makeHost(run);
     const runtime = new LiveRunRuntime({ runId, flow, settings, dryRun, host, options: runOptions, params: runParams, inputMode, bgFallback, executionMode });
     run.runtime = runtime;
-    if (childBridge && !dryRun) childSessionRef.notifyRunStarted?.();
+    if (childBridge && !dryRun) {
+      const runTok = childSessionRef.notifyRunStarted?.(childBridge);
+      if (runTok === null) {
+        throw new Error('子会话连接或端点状态已变更，已拒绝启动过期的子会话任务');
+      }
+      run.childRunToken = runTok;
+    }
     runs.set(runId, run);
     if (childBridge && !dryRun) {
       run.childHeartbeatTimer = setInterval(() => {

@@ -87,10 +87,32 @@ namespace MeoChildSessionHost
                 WriteJson(obj);
             };
 
+            if (HasFlag(args, "--repair-user"))
+            {
+                string appExe = GetStringArg(args, "--app-exe=", "");
+                string cdrArg = GetStringArg(args, "--suppress-cdr=", "1");
+                bool suppressCdr = cdrArg != "0" && !string.Equals(cdrArg, "false", StringComparison.OrdinalIgnoreCase);
+                emitAndExit(EnvDiagnostics.RepairCurrentUserEnvironment(appExe, suppressCdr));
+                return 0;
+            }
+
+            if (HasFlag(args, "--clean-compat-hkcu"))
+            {
+                string appExe = GetStringArg(args, "--app-exe=", "");
+                emitAndExit(EnvDiagnostics.CleanHkcuCompatRunAsAdmin(appExe));
+                return 0;
+            }
+
             if (HasFlag(args, "--check-env"))
             {
-                TransientStartupGuard.RecoverIfStale();
-                emitAndExit(EnvDiagnostics.CheckEnvironment());
+                string appExe = GetStringArg(args, "--app-exe=", "");
+                // Read-only by default: ordinary diagnostic checks must never mutate real startup state
+                // unless explicitly requested via --recover-guard.
+                if (HasFlag(args, "--recover-guard") && !HasFlag(args, "--no-recover-guard"))
+                {
+                    TransientStartupGuard.RecoverIfStale();
+                }
+                emitAndExit(EnvDiagnostics.CheckEnvironment(appExe));
                 return 0;
             }
 
@@ -149,7 +171,11 @@ namespace MeoChildSessionHost
                 bool setBlank = !string.IsNullOrEmpty(blankArg);
                 bool allowBlank = blankArg == "1" || string.Equals(blankArg, "true", StringComparison.OrdinalIgnoreCase);
                 int fps = ParseIntArg(args, "--fps=", 0);
-                emitAndExit(EnvDiagnostics.RepairEnvironment(setBlank, allowBlank, fps));
+                string appExe = GetStringArg(args, "--app-exe=", "");
+                string scope = GetStringArg(args, "--scope=", "");
+                if (string.IsNullOrEmpty(scope)) scope = GetStringArg(args, "--compat-scope=", "both");
+                bool includeHkcu = !string.Equals(scope, "hklm", StringComparison.OrdinalIgnoreCase);
+                emitAndExit(EnvDiagnostics.RepairEnvironment(setBlank, allowBlank, fps, appExe, includeHkcu));
                 return 0;
             }
 
@@ -201,10 +227,13 @@ namespace MeoChildSessionHost
             if (HasFlag(args, "--shell"))
             {
                 bool forceShell = HasFlag(args, "--force-shell");
-                string envSess = Environment.GetEnvironmentVariable("SESSIONNAME") ?? "";
-                if (!forceShell && (string.IsNullOrEmpty(envSess) || string.Equals(envSess, "Console", StringComparison.OrdinalIgnoreCase)))
+                if (!forceShell)
                 {
-                    return 0;
+                    var sessInfo = EnvDiagnostics.GetSessionInfo();
+                    if (sessInfo.ContainsKey("isConsole") && Convert.ToBoolean(sessInfo["isConsole"]))
+                    {
+                        return 0;
+                    }
                 }
                 string rootDirArg = GetStringArg(args, "--root=", "");
                 string cfgArg = GetStringArg(args, "--config=", "");
@@ -260,7 +289,8 @@ namespace MeoChildSessionHost
                                 object result = null;
                                 if (method == "check_env")
                                 {
-                                    result = EnvDiagnostics.CheckEnvironment();
+                                    string appExe = p.ContainsKey("appExe") && p["appExe"] != null ? p["appExe"].ToString() : "";
+                                    result = EnvDiagnostics.CheckEnvironment(appExe);
                                 }
                                 else if (method == "list_startup_items")
                                 {
@@ -309,7 +339,8 @@ namespace MeoChildSessionHost
                                             else if (method == "disconnect")
                                             {
                                                 bool logoff = p.ContainsKey("logoff") && Convert.ToBoolean(p["logoff"]);
-                                                result = form.DisconnectSession(logoff);
+                                                int expectedSid = p.ContainsKey("expectedSessionId") ? Convert.ToInt32(p["expectedSessionId"]) : 0;
+                                                result = form.DisconnectSession(logoff, expectedSid);
                                             }
                                             else if (method == "set_preview")
                                             {

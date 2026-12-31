@@ -72,7 +72,7 @@ function sanitizeChildConfig(raw = {}) {
     enabled: Boolean(r.enabled),
     host: String(r.host || '127.0.0.1').trim() || '127.0.0.1',
     port: Math.max(1024, Math.min(65535, Math.round(Number(r.port || 39642)))),
-    token: String(r.token || '').trim(),
+    token: typeof r.token === 'string' ? r.token.trim() : '',
     resolution: res.text,
     fps,
     watchdogTimeoutMs: Math.max(800, Math.min(30000, Math.round(Number(r.watchdogTimeoutMs || 2500)))),
@@ -150,30 +150,83 @@ function resolveNativeHostExe(projectRoot = '') {
   return path.join(root, 'native', 'meo-childsession-host.exe');
 }
 
-function runNativeCli(exePath, args, timeoutMs = 20000) {
+function runNativeCli(exePath, args, timeoutMs = 20000, { onCancel = null } = {}) {
   return new Promise((resolve, reject) => {
     if (!exePath || !fs.existsSync(exePath)) {
       reject(new Error('未找到子会话原生宿主程序 (native/meo-childsession-host.exe)，请先执行 npm run build:childsession'));
       return;
     }
-    execFile(exePath, args, { windowsHide: true, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    let settled = false;
+    const clearCancel = () => {
+      if (typeof onCancel === 'function') {
+        try { onCancel(null); } catch { /* ignore */ }
+      }
+    };
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearCancel();
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const child = execFile(exePath, args, { windowsHide: true, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       const text = String(stdout || '').trim();
       if (text) {
         const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         for (let i = lines.length - 1; i >= 0; i -= 1) {
           try {
-            resolve(JSON.parse(lines[i]));
+            finish(null, JSON.parse(lines[i]));
             return;
           } catch { /* try previous line */ }
         }
       }
       if (err) {
-        reject(new Error((stderr || err.message || '子会话原生工具执行失败').trim()));
+        finish(new Error((stderr || err.message || '子会话原生工具执行失败').trim()));
         return;
       }
-      reject(new Error('子会话原生工具未返回有效 JSON 输出'));
+      finish(new Error('子会话原生工具未返回有效 JSON 输出'));
     });
+    if (typeof onCancel === 'function') {
+      try {
+        onCancel({
+          abort: (abortErr) => {
+            try { child.kill(); } catch { /* ignore */ }
+            finish(abortErr || new Error('子会话原生工具执行已取消'));
+          },
+        });
+      } catch { /* ignore */ }
+    }
   });
+}
+
+function quoteWindowsCliArg(raw) {
+  const s = String(raw ?? '');
+  if (s.length === 0) return '""';
+  if (!/[\s"&|<>^()]/.test(s)) return s;
+  let out = '"';
+  let backslashes = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '\\') {
+      backslashes += 1;
+    } else if (ch === '"') {
+      out += '\\'.repeat(backslashes * 2 + 1) + '"';
+      backslashes = 0;
+    } else {
+      if (backslashes > 0) {
+        out += '\\'.repeat(backslashes);
+        backslashes = 0;
+      }
+      out += ch;
+    }
+  }
+  if (backslashes > 0) out += '\\'.repeat(backslashes * 2);
+  out += '"';
+  return out;
+}
+
+function joinWindowsCliArgs(args) {
+  return (Array.isArray(args) ? args : []).map(quoteWindowsCliArg).join(' ');
 }
 
 function runNativeCliElevated(exePath, args, timeoutMs = 45000) {
@@ -188,8 +241,8 @@ function runNativeCliElevated(exePath, args, timeoutMs = 45000) {
     }
     const outFile = path.join(os.tmpdir(), `meo_cs_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.json`);
     const fullArgs = [...args, `--out=${outFile}`];
-    const argListPs = fullArgs.map((a) => `'${String(a).replace(/'/g, "''")}'`).join(', ');
-    const ps = `$p = Start-Process -FilePath '${exePath.replace(/'/g, "''")}' -ArgumentList @(${argListPs}) -Verb RunAs -WindowStyle Hidden -PassThru -Wait; exit $p.ExitCode`;
+    const argStringPs = joinWindowsCliArgs(fullArgs).replace(/'/g, "''");
+    const ps = `$p = Start-Process -FilePath '${exePath.replace(/'/g, "''")}' -ArgumentList '${argStringPs}' -Verb RunAs -WindowStyle Hidden -PassThru -Wait; exit $p.ExitCode`;
     execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], {
       env: windowsPowerShellEnv(),
       windowsHide: true,
@@ -605,6 +658,20 @@ function createChildSessionAgentServer({
           }
           const method = String(body.method || '').trim();
           const params = body.params && typeof body.params === 'object' ? body.params : {};
+          const expectedSid = Number(body.expectedSessionId || 0);
+          if (method !== 'ping' && expectedSid > 0) {
+            const actualSid = Number(sessionId || 0);
+            if (!Number.isInteger(actualSid) || actualSid !== expectedSid) {
+              res.writeHead(409, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                ok: false,
+                error: 'session_id_mismatch',
+                expectedSessionId: expectedSid,
+                actualSessionId: actualSid || null,
+              }));
+              return;
+            }
+          }
           try {
             let result;
             if (method === 'ping') {
@@ -678,8 +745,349 @@ function createChildSessionAgentServer({
   };
 }
 
-function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} } = {}) {
+function readRecentLogTail(filePath, maxLines = 3, opts = {}) {
+  let fd = null;
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return '';
+    fd = fs.openSync(filePath, 'r');
+    const st = fs.fstatSync(fd);
+    const size = Number(st.size || 0);
+    if (size <= 0) return '';
+    const maxBytes = Math.max(512, Math.min(256 * 1024, Number(opts?.maxBytes || 16384)));
+    let fromOffset = Math.max(0, Number(opts?.fromOffset || 0));
+    // If log file rotated/truncated since offset was recorded, read from start
+    if (fromOffset > size) fromOffset = 0;
+    if (fromOffset === size) return '';
+
+    const bomBuf = Buffer.alloc(Math.min(2, size));
+    fs.readSync(fd, bomBuf, 0, bomBuf.length, 0);
+    const isUtf16Le = bomBuf.length >= 2 && bomBuf[0] === 0xFF && bomBuf[1] === 0xFE;
+
+    let readStart = Math.max(fromOffset, size - maxBytes);
+    if (isUtf16Le) {
+      if (readStart < 2) readStart = 2;
+      else if (readStart % 2 === 1) readStart += 1;
+    }
+    const readLen = size - readStart;
+    if (readLen <= 0) return '';
+    const slice = Buffer.alloc(readLen);
+    const bytesRead = fs.readSync(fd, slice, 0, readLen, readStart);
+    const chunk = slice.subarray(0, bytesRead);
+    const text = isUtf16Le
+      ? chunk.toString('utf16le')
+      : chunk.toString('utf8').replace(/^\uFEFF/, '');
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    return lines.slice(-maxLines).join(' | ');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function getFileSizeSafe(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return 0;
+    return Number(fs.statSync(filePath).size || 0);
+  } catch {
+    return 0;
+  }
+}
+
+function buildLauncherVbsContent({ runtimeExe, agentScript, cfgPath, safeCwd, nativeDir, launcherLogPath }) {
+  const escVbs = (s) => String(s || '').replace(/"/g, '""');
+  return [
+    'Option Explicit',
+    'Dim sh, fso, env, cmd, logPath, errNum, errDesc, hint',
+    'Set sh = CreateObject("WScript.Shell")',
+    'Set fso = CreateObject("Scripting.FileSystemObject")',
+    `logPath = "${escVbs(launcherLogPath)}"`,
+    'Sub WriteLog(msg)',
+    '  On Error Resume Next',
+    '  Dim f',
+    '  If fso.FileExists(logPath) Then',
+    '    If fso.GetFile(logPath).Size > 131072 Then fso.OpenTextFile(logPath, 2, True, -1).Close',
+    '  End If',
+    '  Set f = fso.OpenTextFile(logPath, 8, True, -1)',
+    '  f.WriteLine "[" & Now() & "] " & msg',
+    '  f.Close',
+    'End Sub',
+    'On Error Resume Next',
+    'Set env = sh.Environment("PROCESS")',
+    'env("ELECTRON_RUN_AS_NODE") = "1"',
+    `env("MEO_NATIVE_DIR") = "${escVbs(nativeDir)}"`,
+    'env("__COMPAT_LAYER") = "RunAsInvoker"',
+    'env("MEO_CLEAR_COMPAT_LAYER") = "1"',
+    'If LCase(Trim(env("SESSIONNAME"))) = "console" Then env.Remove("SESSIONNAME")',
+    'Err.Clear',
+    `sh.CurrentDirectory = "${escVbs(safeCwd)}"`,
+    'If Err.Number <> 0 Then',
+    '  WriteLog "WARN set cwd failed err=" & Err.Number & " desc=" & Err.Description',
+    '  Err.Clear',
+    'End If',
+    `cmd = """${escVbs(runtimeExe)}"" ""${escVbs(agentScript)}"" --config ""${escVbs(cfgPath)}"""`,
+    'sh.Run cmd, 0, False',
+    'If Err.Number <> 0 Then',
+    '  errNum = Err.Number',
+    '  errDesc = Err.Description',
+    '  hint = ""',
+    '  If errNum = -2147024156 Or (errNum And &HFFFF) = 740 Then hint = " [ERROR_ELEVATION_REQUIRED(740): 请检查并清理妙妙助手.exe属性中的以管理员身份运行兼容性标记]"',
+    '  WriteLog "ERROR launch failed err=" & errNum & " (0x" & Hex(errNum) & ") desc=" & errDesc & hint & " cmd=" & cmd',
+    '  WScript.Quit 1',
+    'Else',
+    '  WriteLog "INFO dispatched agent process cwd=" & sh.CurrentDirectory',
+    'End If',
+    '',
+  ].join('\r\n');
+}
+
+function encodeUtf16LeWithBom(text) {
+  return Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(String(text || ''), 'utf16le')]);
+}
+
+function loadValidatedAgentConfig(cfgPath) {
+  if (!cfgPath || !fs.existsSync(cfgPath)) {
+    return {
+      ok: false,
+      reason: 'config_missing',
+      error: `配置文件不存在: ${cfgPath || '<empty>'}`,
+    };
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  } catch {
+    return {
+      ok: false,
+      reason: 'config_malformed',
+      error: '配置文件 JSON 语法无效',
+    };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      reason: 'config_invalid_shape',
+      error: '配置文件根节点必须是 JSON 对象',
+    };
+  }
+  if (typeof parsed.token !== 'string') {
+    return {
+      ok: false,
+      reason: 'config_invalid_token_type',
+      error: '配置文件 token 字段必须是字符串，拒绝启动子会话代理',
+    };
+  }
+  const clean = sanitizeChildConfig(parsed);
+  if (!clean.token) {
+    return {
+      ok: false,
+      reason: 'config_missing_token',
+      error: '配置文件缺少有效的鉴权 token，拒绝以无鉴权模式启动子会话代理',
+    };
+  }
+  return { ok: true, config: clean };
+}
+
+function evaluateAgentSessionGuard({ force = false, envSession = '', probeKernel = null, requireKernel = true } = {}) {
+  const envSessionRaw = String(envSession || '').trim();
+  if (force) {
+    return {
+      allow: true,
+      kernelProbed: false,
+      kernelProbeError: '',
+      sessionId: 0,
+      activeConsoleSessionId: -1,
+      sessionLabel: envSessionRaw || 'forced',
+      shouldOverrideEnvSession: false,
+      reason: 'forced',
+      info: null,
+    };
+  }
+
+  let kernelProbeError = '';
+  if (typeof probeKernel === 'function') {
+    try {
+      const info = probeKernel();
+      const hasValidFields = Boolean(
+        info
+        && info.ok === true
+        && typeof info.isConsole === 'boolean'
+        && typeof info.sessionId === 'number'
+        && Number.isInteger(info.sessionId)
+        && typeof info.activeConsoleSessionId === 'number'
+        && Number.isInteger(info.activeConsoleSessionId),
+      );
+      if (hasValidFields) {
+        const sid = Number(info.sessionId);
+        const activeConsoleSessionId = Number.isFinite(Number(info.activeConsoleSessionId))
+          ? Number(info.activeConsoleSessionId)
+          : -1;
+        // Process authoritative native rejection BEFORE checking positive sessionId (so Session 0 never falls through)
+        if (info.isConsole === true) {
+          return {
+            allow: false,
+            kernelProbed: true,
+            kernelProbeError: '',
+            sessionId: sid,
+            activeConsoleSessionId,
+            sessionLabel: String(info.station || '').trim() || envSessionRaw,
+            shouldOverrideEnvSession: false,
+            reason: sid === 0 ? 'kernel_session_0' : 'kernel_console_session',
+            info,
+          };
+        }
+        if (sid <= 0) {
+          return {
+            allow: false,
+            kernelProbed: true,
+            kernelProbeError: '',
+            sessionId: sid,
+            activeConsoleSessionId,
+            sessionLabel: String(info.station || '').trim() || envSessionRaw,
+            shouldOverrideEnvSession: false,
+            reason: sid === 0 ? 'kernel_session_0' : 'kernel_invalid_session_id',
+            info,
+          };
+        }
+        if (activeConsoleSessionId > 0 && sid === activeConsoleSessionId) {
+          return {
+            allow: false,
+            kernelProbed: true,
+            kernelProbeError: '',
+            sessionId: sid,
+            activeConsoleSessionId,
+            sessionLabel: String(info.station || '').trim() || envSessionRaw,
+            shouldOverrideEnvSession: false,
+            reason: 'kernel_console_session',
+            info,
+          };
+        }
+        const sessionLabel = String(info.station || '').trim() || `session-${sid}`;
+        return {
+          allow: true,
+          kernelProbed: true,
+          kernelProbeError: '',
+          sessionId: sid,
+          activeConsoleSessionId,
+          sessionLabel,
+          shouldOverrideEnvSession: envSessionRaw.toLowerCase() === 'console' || !envSessionRaw,
+          reason: 'kernel_child_session',
+          info,
+        };
+      }
+      kernelProbeError = `invalid_payload:${JSON.stringify(info ?? null).slice(0, 160)}`;
+    } catch (e) {
+      kernelProbeError = e?.message || String(e);
+    }
+
+    // Fail-closed when kernel probe was requested (Windows managed environment) and failed
+    if (requireKernel) {
+      return {
+        allow: false,
+        kernelProbed: false,
+        kernelProbeError,
+        sessionId: 0,
+        activeConsoleSessionId: -1,
+        sessionLabel: envSessionRaw,
+        shouldOverrideEnvSession: false,
+        reason: 'kernel_probe_failed',
+        info: null,
+      };
+    }
+  } else if (requireKernel) {
+    return {
+      allow: false,
+      kernelProbed: false,
+      kernelProbeError: 'kernel_probe_unavailable',
+      sessionId: 0,
+      activeConsoleSessionId: -1,
+      sessionLabel: envSessionRaw,
+      shouldOverrideEnvSession: false,
+      reason: 'kernel_probe_unavailable',
+      info: null,
+    };
+  }
+
+  const lowerEnv = envSessionRaw.toLowerCase();
+  if (!envSessionRaw || lowerEnv === 'console' || lowerEnv === 'services') {
+    return {
+      allow: false,
+      kernelProbed: false,
+      kernelProbeError,
+      sessionId: 0,
+      activeConsoleSessionId: -1,
+      sessionLabel: envSessionRaw,
+      shouldOverrideEnvSession: false,
+      reason: 'fallback_console_or_unverified',
+      info: null,
+    };
+  }
+
+  return {
+    allow: true,
+    kernelProbed: false,
+    kernelProbeError,
+    sessionId: 0,
+    activeConsoleSessionId: -1,
+    sessionLabel: envSessionRaw,
+    shouldOverrideEnvSession: false,
+    reason: 'fallback_env_session',
+    info: null,
+  };
+}
+
+function createChildSessionManager({
+  dataDir,
+  projectRoot,
+  broadcast = () => {},
+  spawnHost = null,
+  runCli = null,
+  autostartInstaller = null,
+} = {}) {
+  function execNativeCli(exePath, args, timeoutMs = 20000, opts = {}) {
+    if (typeof runCli !== 'function') {
+      return runNativeCli(exePath, args, timeoutMs, opts);
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      const clearCancel = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (typeof opts?.onCancel === 'function') {
+          try { opts.onCancel(null); } catch { /* ignore */ }
+        }
+      };
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        clearCancel();
+        if (err) reject(err);
+        else resolve(val);
+      };
+      if (Number(timeoutMs) > 0 && Number.isFinite(Number(timeoutMs))) {
+        timer = setTimeout(() => {
+          finish(new Error(`子会话原生工具响应超时 (${timeoutMs}ms)`));
+        }, Math.max(50, Number(timeoutMs)));
+        timer.unref?.();
+      }
+      if (typeof opts?.onCancel === 'function') {
+        try {
+          opts.onCancel({
+            abort: (abortErr) => finish(abortErr || new Error('子会话原生工具执行已取消')),
+          });
+        } catch { /* ignore */ }
+      }
+      Promise.resolve()
+        .then(() => runCli(exePath, args, timeoutMs, opts))
+        .then((res) => finish(null, res), (err) => finish(err));
+    });
+  }
   const cfgPath = dataDir ? path.join(path.resolve(dataDir), 'child-session.json') : '';
+  const isTempTestDir = Boolean(
+    cfgPath && path.resolve(cfgPath).toLowerCase().startsWith(path.resolve(os.tmpdir()).toLowerCase()),
+  );
   const rootDir = projectRoot ? path.resolve(projectRoot) : path.resolve(__dirname, '../..');
   let config = { ...DEFAULT_CHILD_SESSION_CONFIG };
   if (cfgPath && fs.existsSync(cfgPath)) {
@@ -693,7 +1101,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
 
   // Native RDP host daemon state
   let hostProc = null;
-  let hostBuf = '';
+  let hostInstanceSeq = 0;
   let hostSeq = 0;
   const hostPending = new Map();
   let rdpConnected = false;
@@ -701,24 +1109,126 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
   let ownedChildSession = false;
   let previewVisible = false;
   let childSessionId = null;
-  let lastKnownChildSid = null;
-  let lastError = '';
+  let hostOwnedChildSid = null;
+  let retainedChildSessionId = null;
+  let envDiscoveredChildSid = null;
+  let discoveredAgentSessionId = null;
+  let connGen = 0;
+  let endpointGen = 0;
+  let launchGen = 0;
+  let pingSeq = 0;
+  let lastAppliedPingSeq = 0;
+  let lastVerifiedHandshakeSeq = 0;
+  let lastReplacementGen = 0;
+  let runActivityGen = 0;
+  let broadcastSeq = 0;
+  let lastBroadcastSeq = 0;
+  let tearingDown = false;
+  let shutdownTeardownDeadlineAt = 0;
+  let activeConnectPromise = null;
+  let activeSidRefreshPromise = null;
+  let activeSidRefreshGen = -1;
+  let activeDisconnectPromise = null;
+  let activeDisconnectLogoff = false;
+  let activeTeardownControl = null;
+  let lastDisconnectEndGen = 0;
+  let agentLaunchState = 'idle'; // 'idle' | 'starting' | 'online' | 'failed' | 'timeout'
+  let lastRdpError = '';
+  let lastAgentError = '';
+  let lastLaunchResult = null;
+  let pendingDispatchUncertain = false;
+  let lastAgentDiagnostics = '';
+  let launcherLogStartOffset = 0;
+  let agentLogStartOffset = 0;
   let lastEnv = null;
   let lastGuardSummary = null;
   let agentPollTimer = null;
+  let agentPollSeq = 0;
   let lastAgentConnected = false;
   let agentLaunchedForSid = 0;
   let agentLaunchAttemptAt = 0;
   let agentLaunchInFlight = false;
   let idleTimer = null;
   let idleScheduledAt = 0;
-  let activeChildRuns = 0;
+  let runSeq = 0;
+  const activeRuns = new Map(); // id -> { id, gen, epGen, sid }
   let shuttingDown = false;
+
+  function hasNativeSessionConflict(res) {
+    if (!res || typeof res !== 'object') return false;
+    if (res.sessionIdConflict === true) return true;
+    const cached = Number(res.cachedChildSessionId || 0);
+    const live = Number(res.liveChildSessionId || 0);
+    return Number.isInteger(cached) && cached > 1 && Number.isInteger(live) && live > 1 && cached !== live;
+  }
+
+  function getCurrentSessionRunCount() {
+    let count = 0;
+    for (const entry of activeRuns.values()) {
+      if (entry.gen === connGen && entry.epGen === endpointGen) count += 1;
+    }
+    return count;
+  }
+
+  function isAutoCleanupSuperseded(opts = {}) {
+    if (opts?.requireNoActiveRuns && getCurrentSessionRunCount() > 0) return true;
+    if (opts?.expectedRunActivityGen !== undefined && opts?.expectedRunActivityGen !== null && opts.expectedRunActivityGen !== runActivityGen) {
+      return true;
+    }
+    return false;
+  }
+
+  function applyVerifiedAgentHandshake(info, { managed = rdpConnected, appliedPingSeq = 0 } = {}) {
+    lastAppliedPingSeq = appliedPingSeq > 0
+      ? Math.max(lastAppliedPingSeq, appliedPingSeq)
+      : ++pingSeq;
+    lastVerifiedHandshakeSeq = lastAppliedPingSeq;
+    lastAgentConnected = true;
+    // Verified same-session handshake completes the prior dispatch lifecycle, clearing uncertain-dispatch suppression
+    // so any future genuine agent crash CAN be automatically recovered!
+    pendingDispatchUncertain = false;
+    if (managed || agentLaunchState !== 'idle') {
+      agentLaunchState = 'online';
+    }
+    lastAgentError = '';
+    lastAgentDiagnostics = '';
+    // Keep discovered agent SID strictly diagnostic — NEVER authorize childSessionId or native logoff from ping()
+    const actualSid = Number(info?.sessionId || 0);
+    if (Number.isInteger(actualSid) && actualSid > 1) {
+      discoveredAgentSessionId = actualSid;
+    }
+  }
+
+  function effectiveLastError() {
+    return lastRdpError || lastAgentError || '';
+  }
+
+  function snapshotLogOffsets() {
+    launcherLogStartOffset = getFileSizeSafe(getLauncherLogPath());
+    agentLogStartOffset = getFileSizeSafe(getAgentLogPath());
+  }
+
+  function resetAgentLaunchDiagnostics({ nextState = 'idle' } = {}) {
+    agentLaunchState = nextState;
+    lastAgentError = '';
+    lastLaunchResult = null;
+    pendingDispatchUncertain = false;
+    lastAgentDiagnostics = '';
+    snapshotLogOffsets();
+  }
 
   function persist() {
     if (!cfgPath) return;
-    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
-    fs.writeFileSync(cfgPath, JSON.stringify(config, null, 2), 'utf8');
+    const dir = path.dirname(cfgPath);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = path.join(dir, `.child-session.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(config, null, 2), 'utf8');
+      fs.renameSync(tmpPath, cfgPath);
+    } catch (e) {
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      throw e;
+    }
   }
 
   function getConfig() {
@@ -726,9 +1236,34 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
   }
 
   function saveConfig(patch = {}) {
-    config = sanitizeChildConfig({ ...config, ...(patch || {}) });
+    const cleanPatch = patch && typeof patch === 'object' ? { ...patch } : {};
+    if (Object.prototype.hasOwnProperty.call(cleanPatch, 'token')) {
+      if (cleanPatch.token === undefined) {
+        delete cleanPatch.token;
+      } else if (typeof cleanPatch.token !== 'string') {
+        throw new Error('token 必须是字符串');
+      }
+    }
+    const prevHost = config.host;
+    const prevPort = config.port;
+    const prevToken = config.token;
+    config = sanitizeChildConfig({ ...config, ...cleanPatch });
     if (!config.token) config.token = crypto.randomBytes(16).toString('hex');
+    // Endpoint or credential changes invalidate pre-existing bridges/in-flight probes immediately
+    // WITHOUT incrementing connGen (so in-flight connect() or agent startup is never stranded!)
+    const endpointChanged = (config.host !== prevHost || config.port !== prevPort || config.token !== prevToken);
+    if (endpointChanged) {
+      endpointGen += 1;
+      lastAppliedPingSeq = ++pingSeq;
+      lastAgentConnected = false;
+      cancelIdleTimer();
+      if (rdpConnected && !shuttingDown && !tearingDown) {
+        if (agentLaunchState === 'online') agentLaunchState = 'starting';
+        startAgentPoll(connGen, launchGen);
+      }
+    }
     persist();
+    if (endpointChanged && (rdpConnected || rdpConnecting)) emitStatusAsync();
     return getConfig();
   }
 
@@ -745,9 +1280,12 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     'typeText', 'bgText', 'scroll', 'bgScroll', 'runProgram', 'closeSessionApps',
   ]);
 
-  function rpcOnceHttp(method, params = {}, timeoutMs = 10000) {
+  function rpcOnceHttp(method, params = {}, timeoutMs = 10000, { expectedSessionId = 0, onRequest = null } = {}) {
     return new Promise((resolve, reject) => {
-      const payload = Buffer.from(JSON.stringify({ method, params }), 'utf8');
+      const bodyObj = (method !== 'ping' && Number(expectedSessionId || 0) > 0)
+        ? { method, params, expectedSessionId: Number(expectedSessionId) }
+        : { method, params };
+      const payload = Buffer.from(JSON.stringify(bodyObj), 'utf8');
       const headers = {
         'Content-Type': 'application/json',
         'Content-Length': payload.length,
@@ -758,6 +1296,9 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       const done = (err, val) => {
         if (settled) return;
         settled = true;
+        if (typeof onRequest === 'function') {
+          try { onRequest(null); } catch { /* ignore */ }
+        }
         if (err) reject(err);
         else resolve(val);
       };
@@ -779,6 +1320,9 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
           if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300 || !data?.ok) {
             const err = new Error(data?.error || `Child Session IPC 失败 (HTTP ${res.statusCode || 0})`);
             err.httpStatus = res.statusCode || 0;
+            if (res.statusCode === 409 || data?.error === 'session_id_mismatch') {
+              err.isSessionMismatch = true;
+            }
             done(err);
             return;
           }
@@ -799,6 +1343,18 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         err.isTransportError = true;
         done(err);
       });
+      if (typeof onRequest === 'function') {
+        try {
+          onRequest({
+            abort: (abortErr) => {
+              const err = abortErr || new Error('Child Session IPC 请求已中止');
+              err.isTransportError = true;
+              try { req.destroy(err); } catch { /* ignore */ }
+              done(err);
+            },
+          });
+        } catch { /* ignore */ }
+      }
       req.write(payload);
       req.end();
     });
@@ -806,13 +1362,43 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
 
   const SHUTDOWN_ALLOWED_RPC = new Set(['closeSessionApps', 'shutdown', 'releaseAll']);
 
-  async function rpc(method, params = {}, timeoutMs = 10000) {
+  async function rpc(method, params = {}, timeoutMs = 10000, opts = {}) {
     if (shuttingDown && !SHUTDOWN_ALLOWED_RPC.has(method)) {
       throw new Error('子会话正在关闭');
     }
+    const hasExpectedGen = opts?.expectedGen !== undefined && opts?.expectedGen !== null;
+    const callGen = hasExpectedGen ? opts.expectedGen : connGen;
+    if (callGen !== connGen) {
+      throw new Error('子会话连接代际已过期，拒绝发送跨会话请求');
+    }
+    const hasExpectedEndpointGen = opts?.expectedEndpointGen !== undefined && opts?.expectedEndpointGen !== null;
+    const callEndpointGen = hasExpectedEndpointGen ? opts.expectedEndpointGen : endpointGen;
+    if (callEndpointGen !== endpointGen) {
+      throw new Error('子会话端点配置已变更，拒绝使用旧桥接发送请求');
+    }
     const isPingOrShutdown = method === 'ping' || method === 'shutdown';
-    const maxAttempts = (isPingOrShutdown || shuttingDown) ? 1 : 3;
+    const maxAttempts = (isPingOrShutdown || shuttingDown || tearingDown) ? 1 : 3;
     const nonIdempotent = NON_IDEMPOTENT_RPC.has(method);
+    const explicitSid = Number(opts?.expectedSessionId || 0);
+    const activeHostSid = Number(childSessionId || 0);
+    const managedMode = ownedChildSession || rdpConnected || rdpConnecting || activeHostSid > 1;
+    let boundSid = 0;
+    if (method !== 'ping') {
+      if (managedMode || explicitSid > 0) {
+        if ((rdpConnecting || !rdpConnected) && !opts?.allowDuringTeardown) {
+          throw new Error(rdpConnecting
+            ? '子会话正在连接中，拒绝发送未绑定会话的请求'
+            : '子会话 RDP 未连接，拒绝发送未绑定会话的请求');
+        }
+        if (explicitSid > 0 && activeHostSid > 1 && explicitSid !== activeHostSid) {
+          throw new Error('子会话会话 ID 已变更，拒绝发送跨会话请求');
+        }
+        boundSid = explicitSid > 0 ? explicitSid : activeHostSid;
+        if (boundSid <= 1) {
+          throw new Error('子会话宿主身份尚未确认，拒绝发送未绑定会话的请求');
+        }
+      }
+    }
     let revivedOnce = false;
     let lastErr = null;
 
@@ -820,14 +1406,56 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       if (shuttingDown && !SHUTDOWN_ALLOWED_RPC.has(method)) {
         throw new Error('子会话正在关闭');
       }
+      // Unconditionally check connection AND endpoint generation before EVERY attempt/retry
+      if (callGen !== connGen) {
+        throw new Error('子会话连接代际已过期，拒绝发送跨会话请求');
+      }
+      if (callEndpointGen !== endpointGen) {
+        throw new Error('子会话端点配置已变更，拒绝使用旧桥接发送请求');
+      }
+      if (isAutoCleanupSuperseded(opts)) {
+        const skipErr = new Error('检测到新的活动子会话任务，已取消自动清理');
+        skipErr.skipped = true;
+        skipErr.reason = 'active_runs_present';
+        throw skipErr;
+      }
       try {
-        return await rpcOnceHttp(method, params, timeoutMs);
+        return await rpcOnceHttp(method, params, timeoutMs, {
+          expectedSessionId: boundSid,
+          onRequest: opts?.onRequest || null,
+        });
       } catch (e) {
         lastErr = e;
-        if (shuttingDown) throw e;
+        const stillCurrent = (callGen === connGen && callEndpointGen === endpointGen && !shuttingDown && !tearingDown);
+        if (e?.isSessionMismatch) {
+          if (method !== 'ping' && stillCurrent) {
+            lastAgentConnected = false;
+            if (rdpConnected && (revivedOnce || agentLaunchState === 'starting' || agentLaunchState === 'online')) {
+              agentLaunchState = 'failed';
+              const mismatchMsg = `子会话代理会话 ID 不匹配（${e.message || 'HTTP 409'}）`;
+              lastAgentError = mismatchMsg;
+              const tail = collectAgentDiagnosticsSummary();
+              lastAgentDiagnostics = tail ? `${mismatchMsg}；${tail}` : mismatchMsg;
+              emitStatusAsync();
+            }
+          }
+          throw e;
+        }
         const code = String(e?.code || '').toUpperCase();
         const msg = String(e?.message || '');
         const isRefused = code === 'ECONNREFUSED';
+        // Never mutate ping-owned lastAgentConnected inside generic rpc() for method==='ping':
+        // ping() exclusively commits state AFTER checking full probe-generation & sequence ordering!
+        if (method !== 'ping' && (isRefused || (revivedOnce && e?.isTransportError)) && stillCurrent) {
+          lastAgentConnected = false;
+        }
+        if (shuttingDown || tearingDown || callGen !== connGen || callEndpointGen !== endpointGen) throw e;
+        if (isAutoCleanupSuperseded(opts)) {
+          const skipErr = new Error('检测到新的活动子会话任务，已取消自动清理');
+          skipErr.skipped = true;
+          skipErr.reason = 'active_runs_present';
+          throw skipErr;
+        }
         const isTransientNet = Boolean(e?.isTransportError) && (
           isRefused
           || code === 'ECONNRESET'
@@ -837,40 +1465,224 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         // Never double-fire a non-idempotent click/key/runProgram after the agent accepted the socket
         const canRetry = !isPingOrShutdown && isTransientNet && (!nonIdempotent || isRefused);
         if (!canRetry || attempt >= maxAttempts) {
+          // If a recovery attempt previously ran and retries still exhausted, finalize terminal failure state
+          if (revivedOnce && stillCurrent && rdpConnected && !lastAgentConnected && (agentLaunchState === 'starting' || agentLaunchState === 'online')) {
+            agentLaunchState = 'failed';
+            lastAgentError = `子会话代理恢复后仍无法响应（${e?.message || '连接失败'}），可点击「重试拉起代理」`;
+            lastAgentDiagnostics = collectAgentDiagnosticsSummary() || lastAgentError;
+            emitStatusAsync();
+          }
           throw e;
         }
-        // Self-heal: if agent dropped while child session is still alive, relaunch agent once before retrying
-        const activeSid = Number(childSessionId || lastKnownChildSid || 0);
-        if (isRefused && !revivedOnce && activeSid > 1 && process.platform === 'win32' && !shuttingDown) {
+        // Self-heal: if agent dropped while child session is still alive, relaunch agent once before retrying.
+        // Goes through shared launchAgentInSession (which enforces pendingDispatchUncertain & advances probe barrier),
+        // updates shared verified-handshake state with sequence checks on recovery, and establishes terminal failure/timeout on exhaustion.
+        const activeSid = Number(childSessionId || 0);
+        if (isRefused && !revivedOnce && rdpConnected && activeSid > 1 && process.platform === 'win32' && stillCurrent) {
           revivedOnce = true;
-          await launchAgentInSession(activeSid, { force: true }).catch(() => {});
+          const reviveGen = callGen;
+          const reviveEpGen = callEndpointGen;
+          const reviveLGen = launchGen;
+          const launchRes = await launchAgentInSession(activeSid, { force: true, gen: reviveGen, lGen: reviveLGen }).catch((err) => ({
+            ok: false,
+            error: err?.message || String(err),
+          }));
+          if (isAutoCleanupSuperseded(opts)) {
+            const skipErr = new Error('检测到新的活动子会话任务，已取消自动清理');
+            skipErr.skipped = true;
+            skipErr.reason = 'active_runs_present';
+            throw skipErr;
+          }
+          let revivedInfo = null;
+          let revivedProbeSeq = 0;
           for (let waitTry = 0; waitTry < 10; waitTry += 1) {
-            if (shuttingDown) throw new Error('子会话正在关闭');
+            if (shuttingDown || tearingDown || reviveGen !== connGen || reviveEpGen !== endpointGen || reviveLGen !== launchGen) {
+              throw new Error('子会话正在关闭');
+            }
+            if (isAutoCleanupSuperseded(opts)) {
+              const skipErr = new Error('检测到新的活动子会话任务，已取消自动清理');
+              skipErr.skipped = true;
+              skipErr.reason = 'active_runs_present';
+              throw skipErr;
+            }
             await new Promise((r) => setTimeout(r, 350));
-            if (shuttingDown) throw new Error('子会话正在关闭');
-            const alive = await rpcOnceHttp('ping', {}, 1200).then(() => true).catch(() => false);
-            if (alive) break;
+            if (shuttingDown || tearingDown || reviveGen !== connGen || reviveEpGen !== endpointGen || reviveLGen !== launchGen) {
+              throw new Error('子会话正在关闭');
+            }
+            if (isAutoCleanupSuperseded(opts)) {
+              const skipErr = new Error('检测到新的活动子会话任务，已取消自动清理');
+              skipErr.skipped = true;
+              skipErr.reason = 'active_runs_present';
+              throw skipErr;
+            }
+            const probeSeq = ++pingSeq;
+            const pingInfo = await rpcOnceHttp('ping', {}, 1200).catch(() => null);
+            if (isAutoCleanupSuperseded(opts)) {
+              const skipErr = new Error('检测到新的活动子会话任务，已取消自动清理');
+              skipErr.skipped = true;
+              skipErr.reason = 'active_runs_present';
+              throw skipErr;
+            }
+            if (probeSeq < lastAppliedPingSeq) continue;
+            if (pingInfo && Number(pingInfo?.sessionId || 0) === activeSid) {
+              revivedInfo = pingInfo;
+              revivedProbeSeq = probeSeq;
+              break;
+            }
+          }
+          if (isAutoCleanupSuperseded(opts)) {
+            const skipErr = new Error('检测到新的活动子会话任务，已取消自动清理');
+            skipErr.skipped = true;
+            skipErr.reason = 'active_runs_present';
+            throw skipErr;
+          }
+          if (!revivedInfo) {
+            if (reviveGen === connGen && reviveEpGen === endpointGen && reviveLGen === launchGen && !shuttingDown && !tearingDown) {
+              const launchFailed = Boolean(launchRes && launchRes.ok === false && !launchRes.skipped);
+              agentLaunchState = launchFailed ? 'failed' : 'timeout';
+              lastAgentDiagnostics = collectAgentDiagnosticsSummary()
+                || '自动重拉子会话代理后未在限定时间内恢复上线，请点击「重试拉起代理」';
+              lastAgentError = (launchFailed && launchRes.error)
+                ? `子会话代理自动恢复失败：${launchRes.error}`
+                : '子会话代理自动恢复超时（可点击「重试拉起代理」或先「断开并注销」后重试）';
+              emitStatusAsync();
+            }
+            throw lastErr;
+          }
+          if (reviveGen === connGen && reviveEpGen === endpointGen && reviveLGen === launchGen && revivedProbeSeq >= lastAppliedPingSeq && !shuttingDown && !tearingDown) {
+            applyVerifiedAgentHandshake(revivedInfo, { managed: true, appliedPingSeq: revivedProbeSeq });
+            emitStatusAsync();
           }
         } else {
           await new Promise((r) => setTimeout(r, attempt * 200));
         }
-        if (shuttingDown) throw new Error('子会话正在关闭');
+        if (shuttingDown || tearingDown || callGen !== connGen || callEndpointGen !== endpointGen) {
+          throw new Error('子会话正在关闭');
+        }
+        if (isAutoCleanupSuperseded(opts)) {
+          const skipErr = new Error('检测到新的活动子会话任务，已取消自动清理');
+          skipErr.skipped = true;
+          skipErr.reason = 'active_runs_present';
+          throw skipErr;
+        }
       }
     }
     throw lastErr;
   }
 
   async function ping() {
+    const myPingSeq = ++pingSeq;
+    const gen = connGen;
+    const epGen = endpointGen;
+    const lGen = launchGen;
+    const isProbeCurrent = () => (
+      gen === connGen
+      && epGen === endpointGen
+      && lGen === launchGen
+      && myPingSeq >= lastAppliedPingSeq
+      && !shuttingDown
+      && !tearingDown
+    );
+    if (rdpConnecting) {
+      return {
+        ok: false,
+        connected: false,
+        awaitingHostSessionId: true,
+        error: '子会话正在连接中，等待宿主确认会话 ID',
+      };
+    }
+    if (ownedChildSession && !rdpConnected) {
+      if (isProbeCurrent()) lastAgentConnected = false;
+      return {
+        ok: false,
+        connected: false,
+        disconnectedManagedSession: true,
+        error: '子会话 RDP 已断开，请重新连接子会话',
+      };
+    }
+    const managedRdpBefore = rdpConnected;
+    const expectedSidBefore = (rdpConnected && Number(childSessionId || 0) > 1) ? Number(childSessionId) : 0;
+    if (managedRdpBefore && expectedSidBefore <= 0) {
+      if (isProbeCurrent()) lastAgentConnected = false;
+      return {
+        ok: false,
+        connected: false,
+        awaitingHostSessionId: true,
+        error: '等待宿主确认子会话 ID',
+      };
+    }
     try {
-      const info = await rpc('ping', {}, 1500);
-      lastAgentConnected = true;
-      if (info?.sessionId && Number(info.sessionId) > 1) {
-        lastKnownChildSid = Number(info.sessionId);
-        if (!childSessionId) childSessionId = Number(info.sessionId);
+      const info = await rpc('ping', {}, 1500, { expectedGen: gen, expectedEndpointGen: epGen });
+      // Validate connGen, endpointGen, launchGen, AND monotonic probe order BEFORE mutating ANY shared state!
+      if (!isProbeCurrent()) {
+        return { ok: false, connected: false, stale: true, error: '连接代际已变更' };
       }
+      if (rdpConnecting) {
+        return {
+          ok: false,
+          connected: false,
+          awaitingHostSessionId: true,
+          error: '子会话正在连接中，等待宿主确认会话 ID',
+        };
+      }
+      if (ownedChildSession && !rdpConnected) {
+        lastAppliedPingSeq = myPingSeq;
+        lastAgentConnected = false;
+        return {
+          ok: false,
+          connected: false,
+          disconnectedManagedSession: true,
+          error: '子会话 RDP 已断开，请重新连接子会话',
+        };
+      }
+      const managedRdpNow = rdpConnected;
+      const expectedSidNow = (managedRdpNow && Number(childSessionId || 0) > 1) ? Number(childSessionId) : 0;
+      if (managedRdpNow && expectedSidNow <= 0) {
+        lastAppliedPingSeq = myPingSeq;
+        lastAgentConnected = false;
+        return {
+          ok: false,
+          connected: false,
+          awaitingHostSessionId: true,
+          error: '等待宿主确认子会话 ID',
+        };
+      }
+      const actualSid = Number(info?.sessionId || 0);
+      if (expectedSidNow > 0) {
+        if (!Number.isInteger(actualSid) || actualSid !== expectedSidNow) {
+          lastAppliedPingSeq = myPingSeq;
+          const mismatchErr = `子会话代理会话 ID 不匹配（期望子会话 #${expectedSidNow}，实际响应 #${actualSid || '未知'}）`;
+          lastAgentConnected = false;
+          if (agentLaunchState === 'online') {
+            agentLaunchState = 'failed';
+          }
+          lastAgentError = mismatchErr;
+          const tail = collectAgentDiagnosticsSummary();
+          lastAgentDiagnostics = tail ? `${mismatchErr}；${tail}` : mismatchErr;
+          return {
+            ok: false,
+            connected: false,
+            sessionMismatch: true,
+            expectedSessionId: expectedSidNow,
+            actualSessionId: actualSid || null,
+            error: mismatchErr,
+          };
+        }
+      }
+      applyVerifiedAgentHandshake(info, { managed: managedRdpNow, appliedPingSeq: myPingSeq });
       return { ok: true, connected: true, info };
     } catch (e) {
+      if (!isProbeCurrent()) {
+        return { ok: false, connected: false, stale: true, error: e.message || String(e) };
+      }
+      lastAppliedPingSeq = myPingSeq;
       lastAgentConnected = false;
+      if (rdpConnected && agentLaunchState === 'online') {
+        agentLaunchState = 'failed';
+        lastAgentError = `子会话代理已离线（${e.message || '连接被拒绝'}），可点击「重试拉起代理」恢复`;
+        const diag = collectAgentDiagnosticsSummary();
+        if (diag) lastAgentDiagnostics = diag;
+      }
       return { ok: false, connected: false, error: e.message || String(e) };
     }
   }
@@ -901,35 +1713,70 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     return path.dirname(process.execPath);
   }
 
+  function getLauncherLogPath() {
+    if (cfgPath) return path.join(path.dirname(cfgPath), 'child-session-launcher.log');
+    return path.join(rootDir, 'data', 'child-session-launcher.log');
+  }
+
+  function getAgentLogPath() {
+    if (cfgPath) return path.join(path.dirname(cfgPath), 'child-session-agent.log');
+    return path.join(rootDir, 'data', 'child-session-agent.log');
+  }
+
+  function collectAgentDiagnosticsSummary() {
+    const parts = [];
+    if (lastLaunchResult) {
+      if (lastLaunchResult.ok) {
+        parts.push(`拉起方式=${lastLaunchResult.method || 'ok'}${lastLaunchResult.state ? `(${lastLaunchResult.state})` : ''}${lastLaunchResult.taskSchedulerError ? ` (TaskScheduler 回退原因: ${lastLaunchResult.taskSchedulerError})` : ''}`);
+      } else if (lastLaunchResult.error) {
+        parts.push(`跨会话拉起失败: ${lastLaunchResult.error}`);
+      }
+    }
+    const vbsTail = readRecentLogTail(getLauncherLogPath(), 2, { fromOffset: launcherLogStartOffset });
+    if (vbsTail) parts.push(`启动器日志: ${vbsTail}`);
+    const agentTail = readRecentLogTail(getAgentLogPath(), 2, { fromOffset: agentLogStartOffset });
+    if (agentTail) parts.push(`代理日志: ${agentTail}`);
+    return parts.join('；');
+  }
+
+  function resolveAppExeArg() {
+    if (process.platform !== 'win32') return '';
+    if (process.versions?.electron) {
+      return `--app-exe=${process.execPath}`;
+    }
+    return '';
+  }
+
   function ensureLauncherVbs() {
     persist();
     const vbsPath = getLauncherVbsPath();
+    const launcherLogPath = getLauncherLogPath();
     const agentScript = resolveAgentScriptPath();
     const rt = resolveAgentNodeRuntime({ scriptPath: agentScript });
     const safeCwd = resolveSafeWorkingDir();
+    const resolvedCfgPath = cfgPath || path.join(rootDir, 'data', 'child-session.json');
     const nativeDir = process.env.MEO_NATIVE_DIR
       ? path.resolve(process.env.MEO_NATIVE_DIR)
       : path.dirname(nativeHostPath());
-    const escVbs = (s) => String(s || '').replace(/"/g, '""');
 
-    // Generate invisible VBScript wrapper that enforces ELECTRON_RUN_AS_NODE=1, MEO_NATIVE_DIR, and WindowStyle=0
-    // (zero console flash, supports packaged app.asar without external Node.js, avoids Electron single-instance collision)
-    const vbsContent = [
-      'Option Explicit',
-      'On Error Resume Next',
-      'Dim sh, env, cmd',
-      'Set sh = CreateObject("WScript.Shell")',
-      'Set env = sh.Environment("PROCESS")',
-      'env("ELECTRON_RUN_AS_NODE") = "1"',
-      `env("MEO_NATIVE_DIR") = "${escVbs(nativeDir)}"`,
-      `sh.CurrentDirectory = "${escVbs(safeCwd)}"`,
-      `cmd = """${escVbs(rt.exe)}"" ""${escVbs(agentScript)}"" --config ""${escVbs(cfgPath)}"""`,
-      'sh.Run cmd, 0, False',
-      '',
-    ].join('\r\n');
+    // Generate invisible VBScript wrapper encoded as UTF-16LE with BOM so wscript.exe preserves
+    // Unicode paths (e.g. packaged "妙妙助手.exe" or Chinese Windows usernames) without CP936 mojibake:
+    //  1) Sets ELECTRON_RUN_AS_NODE=1, MEO_NATIVE_DIR, and temporary __COMPAT_LAYER=RunAsInvoker
+    //     (cleared immediately inside child-session-agent.js via MEO_CLEAR_COMPAT_LAYER=1 so
+    //      user-set RUNASADMIN compatibility flags never break child-session agent launch with Win32 740);
+    //  2) Scrubs inherited SESSIONNAME=Console so stale Console env never poisons child-session detection;
+    //  3) Captures and logs exact Err.Number / Err.Description to child-session-launcher.log (Fail-Loud).
+    const vbsContent = buildLauncherVbsContent({
+      runtimeExe: rt.exe,
+      agentScript,
+      cfgPath: resolvedCfgPath,
+      safeCwd,
+      nativeDir,
+      launcherLogPath,
+    });
     fs.mkdirSync(path.dirname(vbsPath), { recursive: true });
-    fs.writeFileSync(vbsPath, vbsContent, 'utf8');
-    return { vbsPath, runtimeExe: rt.exe, agentScript, safeCwd, nativeDir };
+    fs.writeFileSync(vbsPath, encodeUtf16LeWithBom(vbsContent));
+    return { vbsPath, launcherLogPath, runtimeExe: rt.exe, agentScript, safeCwd, nativeDir };
   }
 
   function installAutostart() {
@@ -958,21 +1805,53 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     return { ok: true, shortcutPath: lnk, launcherPath: vbsPath, runtimeExe, configPath: cfgPath };
   }
 
-  async function launchAgentInSession(sid, { force = false } = {}) {
+  function installAutostartFallbackIfSafe() {
+    if (shuttingDown || tearingDown) return;
+    if (typeof autostartInstaller === 'function') {
+      try { autostartInstaller(); } catch { /* ignore */ }
+      return;
+    }
+    // Never mutate the real Windows user Startup folder from temp/mocked test directories
+    if (isTempTestDir || typeof spawnHost === 'function') return;
+    try { if (!isAutostartInstalled()) installAutostart(); } catch { /* ignore */ }
+  }
+
+  async function launchAgentInSession(sid, { force = false, manual = false, gen = connGen, lGen = null } = {}) {
     const targetSid = Number(sid || 0);
     if (process.platform !== 'win32' || targetSid <= 1) return { ok: false, skipped: true };
-    if (agentLaunchedForSid === targetSid && lastAgentConnected) return { ok: true, alreadyRunning: true };
+    const isLaunchStale = () => (
+      shuttingDown
+      || tearingDown
+      || gen !== connGen
+      || (lGen !== null && lGen !== undefined && lGen !== launchGen)
+    );
+    if (isLaunchStale()) {
+      return { ok: false, skipped: true, reason: 'stale_or_shutting_down' };
+    }
+    if (!manual && !force && agentLaunchedForSid === targetSid && lastAgentConnected && lastVerifiedHandshakeSeq > 0) {
+      return { ok: true, alreadyRunning: true };
+    }
     if (agentLaunchInFlight) return { ok: false, skipped: true, reason: 'in_flight' };
-    if (shuttingDown) {
-      return { ok: false, skipped: true, reason: 'shutting_down' };
+    // Enforce per-dispatch uncertainty guard centrally across ALL automatic callers (poll, ensureConnected,
+    // login_complete, RPC self-heal) until a verified handshake clears it or the user explicitly retries.
+    if (!manual && pendingDispatchUncertain) {
+      return { ok: false, skipped: true, reason: 'dispatch_outcome_uncertain' };
     }
     const now = Date.now();
-    if (!force && agentLaunchedForSid === targetSid && (now - agentLaunchAttemptAt) < 4000) {
+    if (!force && !manual && agentLaunchedForSid === targetSid && (now - agentLaunchAttemptAt) < 4000) {
       return { ok: false, skipped: true, reason: 'cooldown' };
     }
     agentLaunchInFlight = true;
+    pendingDispatchUncertain = true;
+    // Clear stale pre-launch online flag and advance probe barrier on EVERY real launch (automatic OR manual)
+    // so ONLY a brand-new verified handshake strictly AFTER launchBarrierSeq can clear dispatch uncertainty!
+    const launchBarrierSeq = ++pingSeq;
+    lastAppliedPingSeq = launchBarrierSeq;
+    lastAgentConnected = false;
     agentLaunchedForSid = targetSid;
     agentLaunchAttemptAt = now;
+    snapshotLogOffsets();
+    if (agentLaunchState !== 'timeout') agentLaunchState = 'starting';
     try {
       const { vbsPath, safeCwd } = ensureLauncherVbs();
       const wscriptExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wscript.exe');
@@ -981,21 +1860,56 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         exe: wscriptExe,
         args: `//B //Nologo "${vbsPath}"`,
         cwd: safeCwd,
-      }, 8000);
-      if (shuttingDown) {
-        return { ok: false, skipped: true, reason: 'shutting_down' };
+      }, 12000);
+      if (isLaunchStale()) {
+        return { ok: false, skipped: true, reason: 'stale_or_shutting_down' };
       }
+      if (lastAgentConnected && lastVerifiedHandshakeSeq > launchBarrierSeq) {
+        pendingDispatchUncertain = false;
+        return { ok: true, alreadyRunning: true };
+      }
+      lastLaunchResult = { ...(res || { ok: false }), attemptGen: gen, ts: Date.now() };
       if (res && res.ok) {
+        // Keep pendingDispatchUncertain=true until verified ping() confirms this launch completed its lifecycle
+        pendingDispatchUncertain = true;
         return res;
       }
       agentLaunchedForSid = 0;
-      // Fallback: install Startup shortcut if Task Scheduler RunEx is blocked by local policy
-      try { if (!shuttingDown && !isAutostartInstalled()) installAutostart(); } catch { /* ignore */ }
+      const errMsg = res?.error || '未知原因';
+      const confirmedSafeToRetry = Boolean(res && res.safeToRetry === true);
+      pendingDispatchUncertain = !confirmedSafeToRetry;
+      lastAgentDiagnostics = collectAgentDiagnosticsSummary();
+      // Never revert an already-terminal 'timeout' state back to indefinite 'starting'
+      if (agentLaunchState === 'timeout') {
+        lastAgentError = `子会话代理上线超时（${errMsg}）`;
+      } else if (confirmedSafeToRetry) {
+        agentLaunchState = 'failed';
+        lastAgentError = `子会话代理跨会话拉起失败：${errMsg}`;
+      } else {
+        agentLaunchState = 'starting';
+        lastAgentError = `子会话代理派发状态未确认（正在继续探测上线状态，为避免重复拉起暂不自动重派）：${errMsg}`;
+      }
+      emitStatusAsync();
+      installAutostartFallbackIfSafe();
       return res || { ok: false };
     } catch (e) {
+      if (isLaunchStale() || (lastAgentConnected && lastVerifiedHandshakeSeq > launchBarrierSeq)) {
+        return { ok: false, skipped: true, reason: 'stale_or_recovered' };
+      }
       agentLaunchedForSid = 0;
-      try { if (!shuttingDown && !isAutostartInstalled()) installAutostart(); } catch { /* ignore */ }
-      return { ok: false, error: e.message || String(e) };
+      const msg = e?.message || String(e);
+      // Host timeout leaves dispatch outcome uncertain -> suppress automatic duplicate launch
+      const isTimeout = /超时|timeout/i.test(msg);
+      pendingDispatchUncertain = isTimeout;
+      lastLaunchResult = { ok: false, error: msg, safeToRetry: !isTimeout, attemptGen: gen, ts: Date.now() };
+      lastAgentDiagnostics = collectAgentDiagnosticsSummary();
+      if (agentLaunchState !== 'timeout') {
+        agentLaunchState = isTimeout ? 'starting' : 'failed';
+      }
+      lastAgentError = `子会话代理拉起异常：${msg}`;
+      emitStatusAsync();
+      installAutostartFallbackIfSafe();
+      return { ok: false, error: msg };
     } finally {
       agentLaunchInFlight = false;
     }
@@ -1017,8 +1931,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
 
   // Self-heal legacy electron.exe shortcuts and recover any stale crash-guarded startup keys (skip ephemeral temp test dirs)
   try {
-    const isTempTestDir = cfgPath && path.resolve(cfgPath).toLowerCase().startsWith(path.resolve(os.tmpdir()).toLowerCase());
-    if (!isTempTestDir && process.platform === 'win32') {
+    if (!isTempTestDir && typeof spawnHost !== 'function' && process.platform === 'win32') {
       if (isAutostartInstalled()) installAutostart();
       if (isNativeHostAvailable()) {
         execFile(nativeHostPath(), ['--disarm-startup-guard'], { windowsHide: true, timeout: 4000 }, () => {});
@@ -1027,27 +1940,88 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
   } catch { /* non-fatal */ }
 
   function emitStatusAsync() {
-    void getStatus().then((st) => {
+    const seq = ++broadcastSeq;
+    const gen = connGen;
+    const epGen = endpointGen;
+    void getStatus({ _skipResample: true }).then((st) => {
+      // Discard stale or out-of-order broadcasts so an older Session 3 status query can NEVER overwrite
+      // a newer Session 4 online snapshot.
+      if (seq < lastBroadcastSeq) return;
+      if (gen !== connGen || epGen !== endpointGen) return;
+      if (st?.stale) return;
+      lastBroadcastSeq = seq;
       broadcast({ type: 'child_session_updated', status: st });
     }).catch(() => {});
   }
 
   function stopAgentPoll() {
+    agentPollSeq += 1;
     if (agentPollTimer) {
       clearTimeout(agentPollTimer);
       agentPollTimer = null;
     }
   }
 
-  function startAgentPoll() {
+  async function refreshHostSessionId(gen = connGen) {
+    if (gen !== connGen || shuttingDown || tearingDown || !rdpConnected) return Number(childSessionId || 0);
+    if (Number(childSessionId || 0) > 1) return Number(childSessionId);
+    if (!hostProc || hostProc.killed) return 0;
+    // Coalesce concurrent SID discovery calls for the same connection generation
+    if (activeSidRefreshPromise && activeSidRefreshGen === gen) {
+      return activeSidRefreshPromise;
+    }
+    const p = (async () => {
+      try {
+        const hs = await hostCall('status', {}, 3000);
+        // Require an established native connection AND verify no newer authoritative event already populated childSessionId
+        if (gen !== connGen || shuttingDown || tearingDown || !rdpConnected || Number(childSessionId || 0) > 1) {
+          return Number(childSessionId || 0);
+        }
+        if (hs?.connected !== true || hasNativeSessionConflict(hs)) return 0;
+        const liveSid = Number(hs?.childSessionId || 0);
+        if (Number.isInteger(liveSid) && liveSid > 1) {
+          childSessionId = liveSid;
+          retainedChildSessionId = liveSid;
+          if (ownedChildSession) hostOwnedChildSid = liveSid;
+          return liveSid;
+        }
+      } catch { /* non-fatal */ }
+      return Number(childSessionId || 0);
+    })().finally(() => {
+      if (activeSidRefreshPromise === p) {
+        activeSidRefreshPromise = null;
+        activeSidRefreshGen = -1;
+      }
+    });
+    activeSidRefreshPromise = p;
+    activeSidRefreshGen = gen;
+    return p;
+  }
+
+  function startAgentPoll(gen = connGen, lGen = launchGen) {
     stopAgentPoll();
+    const pollId = agentPollSeq;
     let tries = 0;
+    const isPollCurrent = () => (
+      pollId === agentPollSeq && gen === connGen && lGen === launchGen && !shuttingDown && !tearingDown
+    );
     const scheduleNext = () => {
+      if (!isPollCurrent()) return;
       const delay = tries < 10 ? 350 : 1000;
       agentPollTimer = setTimeout(async () => {
         agentPollTimer = null;
+        if (!isPollCurrent()) return;
         tries += 1;
+        // Recover delayed Windows child SID from native host status if connect/login_complete arrived early
+        if (rdpConnected && !(Number(childSessionId || 0) > 1)) {
+          const recoveredSid = await refreshHostSessionId(gen);
+          if (!isPollCurrent()) return;
+          if (recoveredSid > 1 && !lastAgentConnected && agentLaunchedForSid !== recoveredSid && !pendingDispatchUncertain) {
+            void launchAgentInSession(recoveredSid, { gen, lGen });
+          }
+        }
         const p = await ping();
+        if (!isPollCurrent()) return;
         if (p.connected) {
           emitStatusAsync();
           return;
@@ -1055,11 +2029,33 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         if (!rdpConnected && !rdpConnecting) {
           return;
         }
-        // Self-heal: if RDP is connected to a valid child session but agent still hasn't checked in, retry launch
-        if (rdpConnected && childSessionId > 1 && (Date.now() - agentLaunchAttemptAt) >= 4500) {
-          void launchAgentInSession(childSessionId);
+        if (p.sessionMismatch) {
+          emitStatusAsync();
+        }
+        // Self-heal: shared launchAgentInSession enforces pendingDispatchUncertain
+        if (rdpConnected && childSessionId > 1 && tries < 24 && !pendingDispatchUncertain && (Date.now() - agentLaunchAttemptAt) >= 4500) {
+          void launchAgentInSession(childSessionId, { gen, lGen });
+        }
+        // After ~5s of waiting with RDP connected, surface Fail-Loud launcher/agent log diagnostics to UI
+        if (rdpConnected && tries >= 12 && tries < 24) {
+          const diag = collectAgentDiagnosticsSummary();
+          if (diag) {
+            lastAgentDiagnostics = diag;
+            if (!lastAgentError) {
+              lastAgentError = '子会话已连接，但代理尚未上线（正在重试，请查看下方诊断信息）';
+            }
+            emitStatusAsync();
+          }
         }
         if (tries >= 24) {
+          if (rdpConnected && !lastAgentConnected) {
+            const diag = collectAgentDiagnosticsSummary();
+            agentLaunchState = agentLaunchState === 'failed' ? 'failed' : 'timeout';
+            lastAgentDiagnostics = diag || '本次连接未检测到启动器或代理日志输出（可能被安全软件拦截、任务计划服务异常或可执行文件权限受限）';
+            if (!lastAgentError || /正在重试|正在继续探测/.test(lastAgentError)) {
+              lastAgentError = '子会话代理上线超时（可点击「重试拉起代理」或先「断开并注销」后重试）';
+            }
+          }
           emitStatusAsync();
           return;
         }
@@ -1070,28 +2066,92 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     scheduleNext();
   }
 
+  async function retryAgentLaunch() {
+    if (process.platform !== 'win32') {
+      throw new Error('Windows 子会话仅支持 Windows 平台');
+    }
+    if (shuttingDown || tearingDown) {
+      throw new Error('子会话正在关闭');
+    }
+    if (!rdpConnected) {
+      throw new Error('当前未连接到有效的 Windows 子会话，请先点击「连接子会话」');
+    }
+    // Never invalidate connGen/launchGen while a launch for this session is already in flight: coalesce cleanly
+    if (agentLaunchInFlight) {
+      if (!agentPollTimer) startAgentPoll(connGen, launchGen);
+      return { ok: true, inFlight: true, status: await getStatus() };
+    }
+    const baseGen = connGen;
+    const entryLaunchAttemptAt = agentLaunchAttemptAt;
+    const entryLaunchGen = launchGen;
+    let sid = Number(childSessionId || 0);
+    if (sid <= 1) {
+      sid = await refreshHostSessionId(baseGen);
+      if (baseGen !== connGen || shuttingDown || tearingDown || !rdpConnected) {
+        throw new Error('子会话连接状态已变更');
+      }
+      // Recheck launch ownership AFTER awaiting SID discovery: if automatic polling already started
+      // or dispatched a new launch during our await, coalesce cleanly instead of resetting diagnostics & double-launching!
+      if (agentLaunchInFlight || agentLaunchAttemptAt !== entryLaunchAttemptAt || launchGen !== entryLaunchGen) {
+        if (!agentPollTimer) startAgentPoll(connGen, launchGen);
+        return { ok: true, inFlight: true, coalesced: true, status: await getStatus() };
+      }
+      if (lastAgentConnected) {
+        return { ok: true, alreadyRunning: true, status: await getStatus() };
+      }
+    }
+    if (sid <= 1) {
+      throw new Error('尚未获取到有效的 Windows 子会话 ID，请稍候或先「断开并注销」后重新连接');
+    }
+    // Bump launchGen (NOT connGen) and advance pingSeq so stale pre-retry probes cannot clear
+    // dispatch suppression while concurrent ensureConnected() on the same session continues smoothly!
+    launchGen += 1;
+    lastAppliedPingSeq = ++pingSeq;
+    const gen = connGen;
+    const lGen = launchGen;
+    stopAgentPoll();
+    agentLaunchedForSid = 0;
+    agentLaunchAttemptAt = 0;
+    resetAgentLaunchDiagnostics({ nextState: 'starting' });
+    emitStatusAsync();
+    const res = await launchAgentInSession(sid, { force: true, manual: true, gen, lGen });
+    if (gen === connGen && lGen === launchGen && !shuttingDown && !tearingDown) {
+      startAgentPoll(gen, lGen);
+    }
+    return { ok: Boolean(res?.ok), launch: res, status: await getStatus() };
+  }
+
   function ensureHostDaemon() {
     if (hostProc && !hostProc.killed) return hostProc;
     if (shuttingDown) {
       throw new Error('子会话正在关闭');
     }
     const exe = nativeHostPath();
-    if (!fs.existsSync(exe)) {
+    if (typeof spawnHost !== 'function' && !fs.existsSync(exe)) {
       throw new Error('未找到子会话原生宿主程序 (native/meo-childsession-host.exe)，请先构建或检查安装目录');
     }
-    hostProc = spawn(exe, ['--host'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: false });
-    hostBuf = '';
-    hostProc.stdin.on('error', () => {});
-    hostProc.stdout.setEncoding('utf8');
-    hostProc.stdout.on('data', (chunk) => {
-      hostBuf += chunk;
+    const proc = typeof spawnHost === 'function'
+      ? spawnHost(exe, ['--host'])
+      : spawn(exe, ['--host'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: false });
+    proc._meoHostInstanceId = ++hostInstanceSeq;
+    hostProc = proc;
+    // Per-process stdout parsing buffer & current-host guard so late buffered stdout from an
+    // exited host A can NEVER corrupt or supersede its replacement host B!
+    let procBuf = '';
+    proc.stdin.on('error', () => {});
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      if (hostProc !== proc) return;
+      procBuf += chunk;
       let idx;
-      while ((idx = hostBuf.indexOf('\n')) >= 0) {
-        const line = hostBuf.slice(0, idx).trim();
-        hostBuf = hostBuf.slice(idx + 1);
+      while ((idx = procBuf.indexOf('\n')) >= 0) {
+        if (hostProc !== proc) return;
+        const line = procBuf.slice(0, idx).trim();
+        procBuf = procBuf.slice(idx + 1);
         if (!line) continue;
         let msg;
         try { msg = JSON.parse(line); } catch { continue; }
+        if (hostProc !== proc) return;
         if (msg.event) {
           handleHostEvent(msg);
           continue;
@@ -1104,25 +2164,41 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         else item.reject(new Error(msg.error || '子会话宿主调用失败'));
       }
     });
-    hostProc.stderr.setEncoding('utf8');
-    hostProc.stderr.on('data', (chunk) => {
+    proc.stderr.setEncoding('utf8');
+    proc.stderr.on('data', (chunk) => {
+      if (hostProc !== proc) return;
       const t = String(chunk).trim();
       if (t) process.stderr.write(`[childsession-host] ${t}\n`);
     });
-    const proc = hostProc;
     proc.on('exit', () => {
       if (hostProc === proc) {
         hostProc = null;
-        rdpConnected = false;
-        rdpConnecting = false;
-        previewVisible = false;
-        childSessionId = null;
-        stopAgentPoll();
         for (const item of hostPending.values()) {
           clearTimeout(item.timer);
           item.reject(new Error('子会话宿主进程已退出'));
         }
         hostPending.clear();
+        rdpConnected = false;
+        rdpConnecting = false;
+        lastAgentConnected = false;
+        lastVerifiedHandshakeSeq = 0;
+        previewVisible = false;
+        if (tearingDown) {
+          // Do not bump connGen or wipe hostOwnedChildSid mid-teardown so --logoff-session still completes!
+          return;
+        }
+        connGen += 1;
+        launchGen += 1;
+        lastAppliedPingSeq = ++pingSeq;
+        cancelIdleTimer();
+        if (Number(childSessionId || 0) > 1) {
+          retainedChildSessionId = Number(childSessionId);
+          if (ownedChildSession) hostOwnedChildSid = Number(childSessionId);
+        }
+        childSessionId = null;
+        discoveredAgentSessionId = null;
+        agentLaunchState = 'idle';
+        stopAgentPoll();
         emitStatusAsync();
       }
     });
@@ -1132,41 +2208,101 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
   function handleHostEvent(ev) {
     if (ev.event === 'connecting') {
       rdpConnecting = true;
-      lastError = '';
+      lastRdpError = '';
       emitStatusAsync();
     } else if (ev.event === 'connected' || ev.event === 'login_complete') {
+      // Treat BOTH active tearingDown AND an in-flight disconnect precheck (activeDisconnectPromise)
+      // as teardown-pending so any replacement event (even missing SID) invalidates teardown & old SID!
+      const teardownPending = Boolean(tearingDown || activeDisconnectPromise);
+      lastReplacementGen += 1;
       rdpConnected = true;
       rdpConnecting = false;
-      lastError = '';
+      lastRdpError = '';
+      let supersededGen = false;
       if (ev.childSessionId) {
-        childSessionId = Number(ev.childSessionId);
-        if (childSessionId > 1) lastKnownChildSid = childSessionId;
-      }
-      if (ev.previewVisible !== undefined) previewVisible = Boolean(ev.previewVisible);
-      // Launch child-session agent directly into the child session via Task Scheduler RunEx (<0.6s, zero Startup delay)
-      // Always force-relaunch on login_complete if agent hasn't connected yet (earlier `connected` event can fire before desktop token is ready)
-      if (childSessionId && childSessionId > 1 && !lastAgentConnected) {
-        if (ev.event === 'login_complete' || agentLaunchedForSid !== childSessionId) {
-          void launchAgentInSession(childSessionId, { force: ev.event === 'login_complete' });
+        const nextSid = Number(ev.childSessionId);
+        if (Number.isInteger(nextSid) && nextSid > 1) {
+          // Authoritative positive SID change or replacement arriving during teardown invalidates prior generation
+          if (teardownPending || (Number(childSessionId || 0) > 1 && nextSid !== Number(childSessionId))) {
+            connGen += 1;
+            launchGen += 1;
+            lastAppliedPingSeq = ++pingSeq;
+            lastVerifiedHandshakeSeq = 0;
+            supersededGen = true;
+            cancelIdleTimer();
+            lastAgentConnected = false;
+            agentLaunchedForSid = 0;
+            agentLaunchAttemptAt = 0;
+            resetAgentLaunchDiagnostics({ nextState: 'starting' });
+          }
+          childSessionId = nextSid;
+          retainedChildSessionId = nextSid;
+          if (ownedChildSession) hostOwnedChildSid = nextSid;
         }
       }
-      startAgentPoll();
+      if (teardownPending && !supersededGen) {
+        connGen += 1;
+        launchGen += 1;
+        lastAppliedPingSeq = ++pingSeq;
+        lastVerifiedHandshakeSeq = 0;
+        cancelIdleTimer();
+        // Clear obsolete active/owned SID when a replacement event arrives without a positive SID,
+        // forcing fresh host discovery after teardown unlocks instead of relaunching the old session!
+        childSessionId = null;
+        hostOwnedChildSid = null;
+        discoveredAgentSessionId = null;
+        lastAgentConnected = false;
+        agentLaunchedForSid = 0;
+        agentLaunchAttemptAt = 0;
+        resetAgentLaunchDiagnostics({ nextState: 'starting' });
+      }
+      const gen = connGen;
+      const lGen = launchGen;
+      if (ev.previewVisible !== undefined) previewVisible = Boolean(ev.previewVisible);
+      if (lastAgentConnected) agentLaunchState = 'online';
+      else if (agentLaunchState === 'idle') agentLaunchState = 'starting';
+      // Launch child-session agent directly into the child session via Task Scheduler RunEx (<0.6s, zero Startup delay)
+      if (!teardownPending && childSessionId && childSessionId > 1 && !lastAgentConnected && !pendingDispatchUncertain) {
+        if (ev.event === 'login_complete' || agentLaunchedForSid !== childSessionId) {
+          void launchAgentInSession(childSessionId, { force: ev.event === 'login_complete', gen, lGen });
+        }
+      }
+      if (!teardownPending) startAgentPoll(gen, lGen);
       emitStatusAsync();
     } else if (ev.event === 'disconnected') {
       rdpConnected = false;
       rdpConnecting = false;
+      lastAgentConnected = false;
+      lastVerifiedHandshakeSeq = 0;
       previewVisible = false;
+      if (tearingDown) {
+        // COM Disconnect emits 'disconnected' while runTeardown() is still executing: do NOT bump connGen
+        // or wipe hostOwnedChildSid so the in-flight logoff/cleanup finishes cleanly.
+        return;
+      }
+      connGen += 1;
+      launchGen += 1;
+      lastAppliedPingSeq = ++pingSeq;
+      cancelIdleTimer();
+      // Preserve verified retained & host-owned SID after ordinary host disconnection so subsequent
+      // closeOtherSessions(), disconnect({logoff:true}), and shutdown() still know which SID belongs to us!
+      if (Number(childSessionId || 0) > 1) {
+        retainedChildSessionId = Number(childSessionId);
+        if (ownedChildSession) hostOwnedChildSid = Number(childSessionId);
+      }
       childSessionId = null;
+      discoveredAgentSessionId = null;
       agentLaunchedForSid = 0;
       agentLaunchAttemptAt = 0;
       stopAgentPoll();
+      resetAgentLaunchDiagnostics({ nextState: 'idle' });
       if (ev.reason && Number(ev.reason) > 2) {
-        lastError = String(ev.reasonText || `子会话断开 (错误码 ${ev.reason})`);
+        lastRdpError = String(ev.reasonText || `子会话断开 (错误码 ${ev.reason})`);
       }
       emitStatusAsync();
     } else if (ev.event === 'fatal_error' || ev.event === 'logon_error') {
       rdpConnecting = false;
-      lastError = `子会话连接出错 (错误码 ${ev.errorCode ?? 'unknown'})`;
+      lastRdpError = `子会话连接出错 (错误码 ${ev.errorCode ?? 'unknown'})`;
       emitStatusAsync();
     } else if (ev.event === 'startup_guard_armed') {
       lastGuardSummary = {
@@ -1182,23 +2318,49 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     }
   }
 
-  function hostCall(method, params = {}, timeoutMs = 15000) {
+  function hostCall(method, params = {}, timeoutMs = 15000, { onCancel = null } = {}) {
     return new Promise((resolve, reject) => {
       let proc;
       try { proc = ensureHostDaemon(); } catch (e) { reject(e); return; }
       const id = ++hostSeq;
+      const clearCancel = () => {
+        if (typeof onCancel === 'function') {
+          try { onCancel(null); } catch { /* ignore */ }
+        }
+      };
       const timer = setTimeout(() => {
         if (hostPending.has(id)) {
           hostPending.delete(id);
+          clearCancel();
           reject(new Error(`子会话宿主响应超时：${method}`));
         }
       }, timeoutMs);
-      hostPending.set(id, { resolve, reject, timer });
+      timer.unref?.();
+      hostPending.set(id, {
+        resolve: (val) => { clearCancel(); resolve(val); },
+        reject: (err) => { clearCancel(); reject(err); },
+        timer,
+      });
+      if (typeof onCancel === 'function') {
+        try {
+          onCancel({
+            abort: (abortErr) => {
+              if (hostPending.has(id)) {
+                hostPending.delete(id);
+                clearTimeout(timer);
+                clearCancel();
+                reject(abortErr || new Error(`子会话宿主调用已取消：${method}`));
+              }
+            },
+          });
+        } catch { /* ignore */ }
+      }
       try {
         proc.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
       } catch (e) {
         clearTimeout(timer);
         hostPending.delete(id);
+        clearCancel();
         reject(e);
       }
     });
@@ -1227,10 +2389,19 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       };
       return lastEnv;
     }
-    const res = await runNativeCli(nativeHostPath(), ['--check-env']);
-    lastEnv = res;
-    if (res?.childSessionId && !childSessionId) {
-      childSessionId = Number(res.childSessionId);
+    const envGen = connGen;
+    const checkArgs = ['--check-env', '--no-recover-guard'];
+    const appExeArg = resolveAppExeArg();
+    if (appExeArg) checkArgs.push(appExeArg);
+    const res = await execNativeCli(nativeHostPath(), checkArgs);
+    if (envGen === connGen) {
+      // Keep environment snapshot SIDs strictly diagnostic & protective (for --keep-sid), NEVER promote
+      // authoritative childSessionId or hostOwnedChildSid from a non-authoritative environment snapshot!
+      lastEnv = res;
+      const envSid = Number(res?.childSessionId || 0);
+      if (Number.isInteger(envSid) && envSid > 1) {
+        envDiscoveredChildSid = envSid;
+      }
     }
     return res;
   }
@@ -1246,16 +2417,44 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     }
     const targetFps = fps ? (Number(fps) >= 60 ? 60 : 30) : config.fps;
     if (targetFps) args.push(`--fps=${targetFps}`);
+    const appExeArg = resolveAppExeArg();
+    if (appExeArg) args.push(appExeArg);
 
     const curEnv = await checkEnvironment().catch(() => null);
     let res;
     if (curEnv?.isAdmin) {
       res = await runNativeCli(exe, args, 30000);
     } else {
-      res = await runNativeCliElevated(exe, args, 60000);
+      // Elevated UAC process may run under a DIFFERENT admin account (Admin B approving for standard User A):
+      // restrict elevated repair strictly to HKLM (--scope=hklm), never cache Admin B's env, then run all
+      // per-user HKCU updates & final environment refresh exclusively under initiating User A's identity.
+      const elevatedArgs = [...args, '--scope=hklm'];
+      res = await runNativeCliElevated(exe, elevatedArgs, 60000);
+      res = { ...(res || {}) };
+      delete res.env;
+      if (!Array.isArray(res.actions)) res.actions = [];
+      if (!Array.isArray(res.errors)) res.errors = [];
+      const userArgs = [
+        '--repair-user',
+        `--suppress-cdr=${config.suppressCrossDevicePopup !== false ? '1' : '0'}`,
+      ];
+      if (appExeArg) userArgs.push(appExeArg);
+      try {
+        const userRes = await runNativeCli(exe, userArgs, 10000);
+        if (userRes?.actions?.length) res.actions.push(...userRes.actions);
+        if (userRes?.errors?.length) {
+          res.errors.push(...userRes.errors);
+          res.ok = false;
+        }
+        res.env = userRes?.env || null;
+      } catch (userErr) {
+        res.errors.push(`当前用户 HKCU 环境修复/刷新失败: ${userErr?.message || String(userErr)}`);
+        res.ok = false;
+        res.env = await checkEnvironment().catch(() => null);
+      }
     }
     if (res?.env) lastEnv = res.env;
-    else await checkEnvironment().catch(() => {});
+    else lastEnv = await checkEnvironment().catch(() => null);
     // Also ensure autostart shortcut is installed so child session agent auto-connects on login
     try {
       if (!isAutostartInstalled()) installAutostart();
@@ -1271,11 +2470,18 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     const exe = nativeHostPath();
     const args = [`--set-blank-password=${allow ? '1' : '0'}`];
     const curEnv = lastEnv || await checkEnvironment().catch(() => null);
-    const res = curEnv?.isAdmin
-      ? await runNativeCli(exe, args, 15000)
-      : await runNativeCliElevated(exe, args, 45000);
-    if (res?.env) lastEnv = res.env;
-    else await checkEnvironment().catch(() => {});
+    let res;
+    if (curEnv?.isAdmin) {
+      res = await execNativeCli(exe, args, 15000);
+      if (res?.env) lastEnv = res.env;
+      else lastEnv = await checkEnvironment().catch(() => lastEnv);
+    } else {
+      // Never cache elevated Admin B's environment under standard User A's session
+      res = { ...(await runNativeCliElevated(exe, args, 45000) || {}) };
+      delete res.env;
+      res.env = await checkEnvironment().catch(() => null);
+      if (res.env) lastEnv = res.env;
+    }
     emitStatusAsync();
     return res;
   }
@@ -1318,18 +2524,44 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
   function scheduleIdlePolicyIfNeeded() {
     cancelIdleTimer();
     const policy = String(config.idlePolicy || 'keep');
-    if (policy === 'keep' || activeChildRuns > 0 || (!rdpConnected && !lastAgentConnected)) return;
+    if (policy === 'keep' || getCurrentSessionRunCount() > 0 || (!rdpConnected && !lastAgentConnected)) return;
+    const idleGen = connGen;
+    const idleEndpointGen = endpointGen;
+    const idleRunActivityGen = runActivityGen;
+    const idleSid = Number(hostOwnedChildSid || 0);
     const delayMs = Math.max(15000, Number(config.idleTimeoutSec || 300) * 1000);
     idleScheduledAt = Date.now() + delayMs;
     idleTimer = setTimeout(async () => {
       idleTimer = null;
       idleScheduledAt = 0;
-      if (activeChildRuns > 0) return;
+      if (
+        getCurrentSessionRunCount() > 0
+        || idleRunActivityGen !== runActivityGen
+        || idleGen !== connGen
+        || idleEndpointGen !== endpointGen
+        || shuttingDown
+        || tearingDown
+      ) return;
       try {
         if (policy === 'close_apps') {
-          await closeSessionApps({ waitMs: 2500, force: false }).catch(() => {});
+          await closeSessionApps({
+            waitMs: 2500,
+            force: false,
+            expectedGen: idleGen,
+            expectedEndpointGen: idleEndpointGen,
+            expectedRunActivityGen: idleRunActivityGen,
+            expectedSessionId: idleSid,
+            requireNoActiveRuns: true,
+          }).catch(() => {});
         } else if (policy === 'logoff') {
-          await disconnect({ logoff: true }).catch(() => {});
+          await disconnect({
+            logoff: true,
+            expectedGen: idleGen,
+            expectedEndpointGen: idleEndpointGen,
+            expectedRunActivityGen: idleRunActivityGen,
+            expectedSessionId: idleSid,
+            requireNoActiveRuns: true,
+          }).catch(() => {});
         }
       } catch { /* non-fatal */ }
     }, delayMs);
@@ -1337,67 +2569,175 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     emitStatusAsync();
   }
 
-  function notifyRunStarted() {
-    activeChildRuns += 1;
+  function notifyRunStarted(binding = null) {
+    const meta = binding?.bridgeMeta || binding || null;
+    const hasBoundGen = meta && meta.expectedGen !== undefined && meta.expectedGen !== null;
+    const boundGen = hasBoundGen ? Number(meta.expectedGen) : connGen;
+    const hasBoundEpGen = meta && meta.expectedEndpointGen !== undefined && meta.expectedEndpointGen !== null;
+    const boundEpGen = hasBoundEpGen ? Number(meta.expectedEndpointGen) : endpointGen;
+    const boundSid = Number(meta?.expectedSessionId || 0);
+    const currentSid = Number(hostOwnedChildSid || childSessionId || 0);
+    // Reject stale connection OR stale endpoint bridge registration!
+    if (hasBoundGen && boundGen !== connGen) {
+      return null;
+    }
+    if (hasBoundEpGen && boundEpGen !== endpointGen) {
+      return null;
+    }
+    if (boundSid > 1 && currentSid > 1 && boundSid !== currentSid) {
+      return null;
+    }
+    const id = ++runSeq;
+    runActivityGen += 1;
+    activeRuns.set(id, { id, gen: boundGen, epGen: boundEpGen, sid: boundSid > 1 ? boundSid : currentSid });
     cancelIdleTimer();
+    return id;
   }
 
-  function notifyRunFinished() {
-    activeChildRuns = Math.max(0, activeChildRuns - 1);
-    if (activeChildRuns === 0) {
+  function notifyRunFinished(runToken) {
+    let entry = null;
+    if (arguments.length > 0) {
+      // Explicit token supplied: delete ONLY that exact registered run (ignore null/unknown/duplicate tokens!)
+      if (runToken === null || runToken === undefined || !activeRuns.has(runToken)) {
+        return;
+      }
+      entry = activeRuns.get(runToken);
+      activeRuns.delete(runToken);
+    } else if (activeRuns.size > 0) {
+      // Zero-argument backward-compatible callers ONLY: pop the oldest registered run (FIFO)
+      const first = activeRuns.values().next().value;
+      if (first) {
+        entry = first;
+        activeRuns.delete(first.id);
+      }
+    }
+    if (!entry) return;
+    runActivityGen += 1;
+    const currentSid = Number(hostOwnedChildSid || childSessionId || 0);
+    const sameSession = (entry.gen === connGen)
+      && (entry.epGen === endpointGen)
+      && (entry.sid <= 1 || currentSid === entry.sid);
+    if (sameSession && getCurrentSessionRunCount() === 0) {
       scheduleIdlePolicyIfNeeded();
     }
   }
 
   async function closeSessionApps(opts = {}) {
-    return rpc('closeSessionApps', {
-      waitMs: Math.max(500, Math.min(6000, Number(opts?.waitMs || 2500))),
-      force: Boolean(opts?.force),
-    }, 10000);
+    const autoGuardOpts = {
+      requireNoActiveRuns: Boolean(opts?.requireNoActiveRuns),
+      expectedRunActivityGen: opts?.expectedRunActivityGen ?? null,
+    };
+    if (isAutoCleanupSuperseded(autoGuardOpts)) {
+      return { ok: false, skipped: true, reason: 'active_runs_present' };
+    }
+    const rpcOpts = {};
+    if (opts?.expectedGen !== undefined && opts?.expectedGen !== null) rpcOpts.expectedGen = opts.expectedGen;
+    if (opts?.expectedEndpointGen !== undefined && opts?.expectedEndpointGen !== null) rpcOpts.expectedEndpointGen = opts.expectedEndpointGen;
+    if (Number(opts?.expectedSessionId || 0) > 0) rpcOpts.expectedSessionId = Number(opts.expectedSessionId);
+    if (opts?.requireNoActiveRuns) rpcOpts.requireNoActiveRuns = true;
+    if (opts?.expectedRunActivityGen !== undefined && opts?.expectedRunActivityGen !== null) {
+      rpcOpts.expectedRunActivityGen = opts.expectedRunActivityGen;
+    }
+    try {
+      return await rpc('closeSessionApps', {
+        waitMs: Math.max(500, Math.min(6000, Number(opts?.waitMs || 2500))),
+        force: Boolean(opts?.force),
+      }, 10000, rpcOpts);
+    } catch (err) {
+      if (err?.reason === 'active_runs_present') {
+        return { ok: false, skipped: true, reason: 'active_runs_present' };
+      }
+      throw err;
+    }
   }
 
   async function ensureConnected({ timeoutMs = 30000 } = {}) {
+    // Capture generation BEFORE the initial ping so any concurrent connect/disconnect invalidates this attempt immediately
+    const initialGen = connGen;
     const p0 = await ping();
-    const isRealWindowsSession = process.platform === 'win32' && isNativeHostAvailable() && Number(p0.info?.sessionId || 0) > 1;
+    if (connGen !== initialGen || shuttingDown || tearingDown) {
+      throw new Error('子会话连接状态已变更');
+    }
+    const isRealWindowsSession = process.platform === 'win32' && (isNativeHostAvailable() || typeof spawnHost === 'function') && Number(p0.info?.sessionId || 0) > 1;
     // GAP-38: If the child-session agent is alive inside a Disconnected Windows RDP session (e.g. after app restart or idle keep),
     // SendInput returns ERROR_ACCESS_DENIED (5) until the RDP host re-attaches and activates the session desktop!
     if (p0.connected && (!isRealWindowsSession || rdpConnected)) {
       return { ok: true, alreadyConnected: true, info: p0.info };
     }
-    if (process.platform !== 'win32' || !isNativeHostAvailable()) {
+    if (process.platform !== 'win32' || (!isNativeHostAvailable() && typeof spawnHost !== 'function')) {
       if (p0.connected) return { ok: true, alreadyConnected: true, info: p0.info };
       throw new Error('Windows 子会话代理未连接且当前环境不支持自动拉起子会话');
     }
     let didInitiateConnect = false;
+    let trackedGen = initialGen;
     if (!rdpConnected && !rdpConnecting) {
       didInitiateConnect = true;
-      await connect({ showPreview: false });
+      await connect({ showPreview: false, _onGenReserved: (g) => { trackedGen = g; } });
+      if (!trackedGen || connGen !== trackedGen || shuttingDown || tearingDown) {
+        throw new Error('子会话连接状态已变更');
+      }
     } else if (rdpConnected && childSessionId > 1 && !p0.connected) {
-      // Existing RDP session without agent: actively re-launch agent right away
-      void launchAgentInSession(childSessionId, { force: true });
+      // Existing RDP session without agent: actively re-launch agent (shared guard enforces pendingDispatchUncertain)
+      void launchAgentInSession(childSessionId, { force: true, gen: trackedGen });
     }
-    const deadline = Date.now() + Math.max(8000, Number(timeoutMs || 30000));
+    const deadline = Date.now() + Math.max(200, Number(timeoutMs || 30000));
     let retryCount = 0;
     while (Date.now() < deadline) {
+      if (shuttingDown || tearingDown || connGen !== trackedGen) {
+        throw new Error('子会话连接状态已变更');
+      }
+      if (rdpConnected && !(Number(childSessionId || 0) > 1)) {
+        await refreshHostSessionId(trackedGen);
+        if (shuttingDown || tearingDown || connGen !== trackedGen) {
+          throw new Error('子会话连接状态已变更');
+        }
+      }
       const p = await ping();
+      if (shuttingDown || tearingDown || connGen !== trackedGen) {
+        throw new Error('子会话连接状态已变更');
+      }
       const realSid = Number(p.info?.sessionId || 0) > 1;
       if (p.connected && (!realSid || rdpConnected)) {
         return { ok: true, autoConnected: true, reattachedRdp: Boolean(p0.connected), info: p.info };
       }
-      if (!rdpConnected && !rdpConnecting && lastError) {
-        throw new Error(`自动连接 Windows 子会话失败：${lastError}`);
+      const errNow = effectiveLastError();
+      if (!rdpConnected && !rdpConnecting && errNow) {
+        throw new Error(`自动连接 Windows 子会话失败：${errNow}`);
       }
-      if (rdpConnected && childSessionId > 1 && retryCount < 4 && (Date.now() - agentLaunchAttemptAt) >= 4500) {
+      if (rdpConnected && childSessionId > 1 && !pendingDispatchUncertain && retryCount < 4 && (Date.now() - agentLaunchAttemptAt) >= 4500) {
         retryCount += 1;
-        void launchAgentInSession(childSessionId, { force: true });
+        void launchAgentInSession(childSessionId, { force: true, gen: trackedGen });
       }
       await new Promise((r) => setTimeout(r, 400));
     }
-    // Never leave an orphaned zombie RDP session hanging when auto-connect times out with no agent & no active runs
-    if (rdpConnected && !lastAgentConnected && activeChildRuns === 0 && (didInitiateConnect || !previewVisible)) {
-      await disconnect({ logoff: true }).catch(() => {});
+    if (shuttingDown || tearingDown || connGen !== trackedGen) {
+      throw new Error('子会话连接状态已变更');
     }
-    throw new Error('自动连接 Windows 子会话超时（已自动清理空会话，请检查「子会话」页环境检测并重试）');
+    const diagHint = lastAgentDiagnostics || effectiveLastError();
+    const timedOutSid = Number(hostOwnedChildSid || 0);
+    // Always finalize terminal state on timeout even if we keep a preview-visible session open
+    if (rdpConnected && !lastAgentConnected) {
+      agentLaunchState = agentLaunchState === 'failed' ? 'failed' : 'timeout';
+      if (!lastAgentDiagnostics) {
+        lastAgentDiagnostics = collectAgentDiagnosticsSummary()
+          || '自动连接等待子会话代理上线超时，请点击「重试拉起代理」或检查任务计划服务';
+      }
+      if (!lastAgentError) {
+        lastAgentError = '子会话代理上线超时（可点击「重试拉起代理」或先「断开并注销」后重试）';
+      }
+      emitStatusAsync();
+    }
+    // Never leave an orphaned zombie RDP session hanging when THIS connection attempt times out with no agent & no active runs
+    if (connGen === trackedGen && rdpConnected && !lastAgentConnected && getCurrentSessionRunCount() === 0 && (didInitiateConnect || !previewVisible)) {
+      await disconnect({
+        logoff: timedOutSid > 1,
+        expectedGen: trackedGen,
+        expectedSessionId: timedOutSid,
+        requireNoActiveRuns: true,
+        requireAgentOffline: true,
+      }).catch(() => {});
+    }
+    throw new Error(`自动连接 Windows 子会话超时（${(didInitiateConnect || !previewVisible) ? '已自动清理空会话' : '已保留预览会话'}${diagHint ? `；诊断：${diagHint}` : '，请检查「子会话」页环境检测并重试'}）`);
   }
 
   async function cleanSessionPopups() {
@@ -1419,8 +2759,8 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     if (Array.isArray(excludedItems) && excludedItems.length > 0) {
       cliArgs.push(`--exclude=${excludedItems.join('|')}`);
     }
-    const argListPs = cliArgs.map((a) => `'${String(a).replace(/'/g, "''")}'`).join(', ');
-    const ps = `Start-Process -FilePath '${exe.replace(/'/g, "''")}' -ArgumentList @(${argListPs}) -Verb RunAs -WindowStyle Hidden`;
+    const argStringPs = joinWindowsCliArgs(cliArgs).replace(/'/g, "''");
+    const ps = `Start-Process -FilePath '${exe.replace(/'/g, "''")}' -ArgumentList '${argStringPs}' -Verb RunAs -WindowStyle Hidden`;
     return new Promise((resolve) => {
       execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], {
         env: windowsPowerShellEnv(),
@@ -1451,9 +2791,12 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     });
   }
 
-  async function connect({ resolution = '', fps = 0, showPreview = null, cleanStartup = null, guardAdminStartup = null } = {}) {
+  async function connect({ resolution = '', fps = 0, showPreview = null, cleanStartup = null, guardAdminStartup = null, _onGenReserved = null } = {}) {
     if (process.platform !== 'win32') {
       throw new Error('Windows 子会话仅支持 Windows 平台');
+    }
+    if (shuttingDown || tearingDown) {
+      throw new Error('子会话正在关闭');
     }
     const useCleanStartup = cleanStartup !== null && cleanStartup !== undefined
       ? Boolean(cleanStartup)
@@ -1473,136 +2816,610 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       persist();
     }
 
-    if (shuttingDown) {
-      throw new Error('子会话正在关闭');
+    // Preserve existing connection & dispatch-uncertainty state across equivalent same-session connect() calls
+    if (rdpConnected && hostProc && !hostProc.killed) {
+      if (typeof _onGenReserved === 'function') _onGenReserved(connGen);
+      if (showPreview !== null && showPreview !== undefined && Boolean(showPreview) !== previewVisible) {
+        await setPreview(Boolean(showPreview)).catch(() => {});
+      }
+      if (!lastAgentConnected && !agentPollTimer) {
+        startAgentPoll(connGen, launchGen);
+      }
+      return await getStatus();
     }
-    const curEnv = lastEnv || await checkEnvironment().catch(() => null);
-    if (shuttingDown) {
-      throw new Error('子会话正在关闭');
-    }
-
-    // Proactively suppress Win11 CrossDeviceResume multi-session logon error box (HKCU, zero UAC required)
-    if (config.suppressCrossDevicePopup !== false && isNativeHostAvailable()) {
-      try {
-        if (curEnv?.hasCrossDeviceResume && curEnv?.crossDeviceResumeEnabled) {
-          const supRes = await runNativeCli(nativeHostPath(), ['--set-cross-device-resume=0'], 8000);
-          if (supRes?.env) lastEnv = supRes.env;
-        }
-      } catch { /* non-fatal */ }
-    }
-    if (shuttingDown) {
-      throw new Error('子会话正在关闭');
+    if (rdpConnecting && activeConnectPromise) {
+      if (typeof _onGenReserved === 'function') _onGenReserved(connGen);
+      return await activeConnectPromise;
     }
 
-    // Optional elevated logon-window guard when user opted in and host is currently non-admin
-    const excludedIds = Array.isArray(config.excludedStartupItems) ? config.excludedStartupItems : [];
-    if (useCleanStartup && useAdminGuard && !curEnv?.isAdmin) {
-      await launchElevatedGuardIfNeeded(excludedIds).catch(() => {});
-    }
-    if (shuttingDown) {
-      throw new Error('子会话正在关闭');
-    }
-
-    // Prepare headless agent launcher script before connecting (launched instantly on login_complete via Task Scheduler RunEx)
-    try {
-      ensureLauncherVbs();
-    } catch { /* non-fatal */ }
-
-    const parsed = parseResolution(config.resolution);
-    const wantPreview = showPreview !== null && showPreview !== undefined
-      ? Boolean(showPreview)
-      : Boolean(config.showPreviewOnConnect);
-
-    lastError = '';
+    // Reserve generation BEFORE the first async boundary and clear previous ownership/timers cleanly
+    connGen += 1;
+    launchGen += 1;
+    lastReplacementGen += 1;
+    lastAppliedPingSeq = ++pingSeq;
+    lastVerifiedHandshakeSeq = 0;
+    const gen = connGen;
+    const lGen = launchGen;
+    if (typeof _onGenReserved === 'function') _onGenReserved(gen);
+    stopAgentPoll();
+    cancelIdleTimer();
+    lastRdpError = '';
     lastGuardSummary = null;
     agentLaunchedForSid = 0;
     agentLaunchAttemptAt = 0;
+    lastAgentConnected = false;
+    rdpConnected = false;
+    childSessionId = null;
+    hostOwnedChildSid = null;
+    discoveredAgentSessionId = null;
+    resetAgentLaunchDiagnostics({ nextState: 'starting' });
     rdpConnecting = true;
     ownedChildSession = true;
     emitStatusAsync();
 
-    try {
-      const hostRes = await hostCall('connect', {
-        width: parsed.width,
-        height: parsed.height,
-        showPreview: wantPreview,
-        cleanShell: useCleanStartup,
-        guardLogonTasks: config.guardLogonTasks !== false,
-        excludedTaskPaths: excludedIds,
-      }, 15000);
-      if (shuttingDown) {
-        stopAgentPoll();
-        rdpConnected = false;
-        rdpConnecting = false;
-        throw new Error('子会话正在关闭');
+    const assertStillCurrent = () => {
+      if (shuttingDown || tearingDown || gen !== connGen) {
+        throw new Error('子会话连接已取消或已被新连接取代');
       }
-      if (hostRes?.connected) {
-        rdpConnected = true;
-        rdpConnecting = false;
-      }
-      if (hostRes?.childSessionId) {
-        childSessionId = Number(hostRes.childSessionId);
-        if (childSessionId > 1 && agentLaunchedForSid !== childSessionId) {
-          void launchAgentInSession(childSessionId);
+    };
+
+    const runConnect = async () => {
+      try {
+        const curEnv = lastEnv || (typeof spawnHost === 'function' ? null : await checkEnvironment().catch(() => null));
+        assertStillCurrent();
+
+        // Proactively suppress Win11 CrossDeviceResume multi-session logon error box (HKCU, zero UAC required)
+        if (config.suppressCrossDevicePopup !== false && isNativeHostAvailable() && typeof spawnHost !== 'function') {
+          try {
+            if (curEnv?.hasCrossDeviceResume && curEnv?.crossDeviceResumeEnabled) {
+              const supRes = await runNativeCli(nativeHostPath(), ['--set-cross-device-resume=0'], 8000);
+              if (gen === connGen && supRes?.env) lastEnv = supRes.env;
+            }
+          } catch { /* non-fatal */ }
         }
+        assertStillCurrent();
+
+        // Optional elevated logon-window guard when user opted in and host is currently non-admin
+        const excludedIds = Array.isArray(config.excludedStartupItems) ? config.excludedStartupItems : [];
+        if (useCleanStartup && useAdminGuard && !curEnv?.isAdmin && typeof spawnHost !== 'function') {
+          await launchElevatedGuardIfNeeded(excludedIds).catch(() => {});
+        }
+        assertStillCurrent();
+
+        // Prepare headless agent launcher script before connecting (launched instantly on login_complete via Task Scheduler RunEx)
+        try {
+          ensureLauncherVbs();
+        } catch { /* non-fatal */ }
+
+        const parsed = parseResolution(config.resolution);
+        const wantPreview = showPreview !== null && showPreview !== undefined
+          ? Boolean(showPreview)
+          : Boolean(config.showPreviewOnConnect);
+
+        const hostRes = await hostCall('connect', {
+          width: parsed.width,
+          height: parsed.height,
+          showPreview: wantPreview,
+          cleanShell: useCleanStartup,
+          guardLogonTasks: config.guardLogonTasks !== false,
+          excludedTaskPaths: excludedIds,
+        }, 15000);
+        // Stale attempt MUST NOT touch shared flags or active poll timers belonging to a newer generation
+        assertStillCurrent();
+        const existingAuthoritativeSid = Number(childSessionId || 0);
+        if (hostRes?.connected === true) {
+          rdpConnected = true;
+          rdpConnecting = false;
+          const resSid = Number(hostRes?.childSessionId || 0);
+          // Never accept conflicting native snapshots or overwrite an authoritative positive SID from login_complete!
+          if (!hasNativeSessionConflict(hostRes) && existingAuthoritativeSid <= 1 && Number.isInteger(resSid) && resSid > 1) {
+            childSessionId = resSid;
+            retainedChildSessionId = resSid;
+            hostOwnedChildSid = resSid;
+            if (agentLaunchedForSid !== childSessionId && !pendingDispatchUncertain) {
+              void launchAgentInSession(childSessionId, { gen, lGen });
+            }
+          }
+        }
+        if (existingAuthoritativeSid <= 1 || hostRes?.previewVisible !== undefined) {
+          previewVisible = Boolean(hostRes?.previewVisible);
+        }
+        if (!lastAgentConnected) {
+          startAgentPoll(gen, lGen);
+        }
+        emitStatusAsync();
+        return await getStatus();
+      } catch (e) {
+        if (gen === connGen && !shuttingDown && !tearingDown) {
+          rdpConnecting = false;
+          if (!rdpConnected) agentLaunchState = 'idle';
+          lastRdpError = e.message || String(e);
+          emitStatusAsync();
+        }
+        throw e;
       }
-      previewVisible = Boolean(hostRes?.previewVisible);
-      startAgentPoll();
-      emitStatusAsync();
-      return await getStatus();
-    } catch (e) {
-      rdpConnecting = false;
-      lastError = e.message || String(e);
-      emitStatusAsync();
-      throw e;
-    }
+    };
+
+    const p = runConnect().finally(() => {
+      if (activeConnectPromise === p) activeConnectPromise = null;
+    });
+    activeConnectPromise = p;
+    return p;
   }
 
-  async function disconnect({ logoff = null, budgetMs = 0, cancelToken = null } = {}) {
-    stopAgentPoll();
-    cancelIdleTimer();
-    const isCancelled = () => Boolean(cancelToken && cancelToken.cancelled);
+  async function disconnect({
+    logoff = null,
+    budgetMs = 0,
+    deadlineAt = 0,
+    cancelToken = null,
+    expectedGen = null,
+    expectedEndpointGen = null,
+    expectedRunActivityGen = null,
+    expectedSessionId = 0,
+    requireNoActiveRuns = false,
+    requireAgentOffline = false,
+  } = {}) {
+    const autoGuardOpts = { requireNoActiveRuns, expectedRunActivityGen };
+    const isEndpointStale = () => (
+      expectedEndpointGen !== null && expectedEndpointGen !== undefined && expectedEndpointGen !== endpointGen
+    );
+    if (expectedGen !== null && expectedGen !== undefined && expectedGen !== connGen) {
+      return { ...(await getStatus()), ok: false, skipped: true, reason: 'stale_generation' };
+    }
+    if (isEndpointStale()) {
+      return { ...(await getStatus()), ok: false, skipped: true, reason: 'stale_endpoint' };
+    }
+    if (isAutoCleanupSuperseded(autoGuardOpts)) {
+      return { ...(await getStatus()), ok: false, skipped: true, reason: 'active_runs_present' };
+    }
+    if (requireAgentOffline && lastAgentConnected) {
+      return { ...(await getStatus()), ok: false, skipped: true, reason: 'agent_recovered' };
+    }
+    const currentKnownSid = Number(childSessionId || hostOwnedChildSid || retainedChildSessionId || 0);
+    if (expectedSessionId > 0 && currentKnownSid > 1 && currentKnownSid !== Number(expectedSessionId)) {
+      return { ...(await getStatus()), ok: false, skipped: true, reason: 'session_id_mismatch' };
+    }
     const doLogoff = logoff !== null && logoff !== undefined
       ? Boolean(logoff)
       : Boolean(config.logoffOnDisconnect);
-    const sidToLogoff = Number(childSessionId || lastKnownChildSid || 0);
-    const bounded = Number(budgetMs) > 0;
-    const closeAppsWaitMs = bounded ? Math.min(1000, Math.max(300, Math.floor(budgetMs * 0.25))) : 2200;
-    const closeAppsTimeoutMs = bounded ? Math.min(1400, Math.max(500, Math.floor(budgetMs * 0.35))) : 6000;
-    const rpcStopTimeoutMs = bounded ? Math.min(700, Math.max(300, Math.floor(budgetMs * 0.18))) : 1500;
-    const hostDiscTimeoutMs = bounded ? Math.min(1500, Math.max(500, Math.floor(budgetMs * 0.35))) : 8000;
-    const logoffCliTimeoutMs = bounded ? Math.min(1500, Math.max(500, Math.floor(budgetMs * 0.35))) : 8000;
-    // Best-effort release held keys, gracefully close session apps (flushing browser cookies), and stop agent on logoff
-    if (!isCancelled()) {
-      if (doLogoff) {
-        await rpc('closeSessionApps', { waitMs: closeAppsWaitMs, force: false }, closeAppsTimeoutMs).catch(() => {});
-        if (!isCancelled()) {
-          await rpc('shutdown', {}, rpcStopTimeoutMs).catch(() => {
-            if (isCancelled()) return;
-            return rpc('releaseAll', {}, rpcStopTimeoutMs).catch(() => {});
-          });
+
+    const effectiveCallerDeadline = (() => {
+      const cands = [];
+      if (Number(deadlineAt) > 0) cands.push(Number(deadlineAt));
+      else if (Number(budgetMs) > 0) cands.push(Date.now() + Number(budgetMs));
+      if (shutdownTeardownDeadlineAt > 0) cands.push(shutdownTeardownDeadlineAt);
+      return cands.length > 0 ? Math.min(...cands) : 0;
+    })();
+
+    // Serialize/coalesce concurrent disconnects so a slower teardown can never clear tearingDown or
+    // disconnect a replacement session started after a faster disconnect finished.
+    while (activeDisconnectPromise) {
+      if (!doLogoff || activeDisconnectLogoff) {
+        if (effectiveCallerDeadline > 0 && activeTeardownControl) {
+          activeTeardownControl.applyDeadline(effectiveCallerDeadline);
         }
-      } else {
-        await rpc('releaseAll', {}, rpcStopTimeoutMs).catch(() => {});
+        return activeDisconnectPromise;
+      }
+      const prevRes = await activeDisconnectPromise.catch(() => null);
+      if (prevRes && (prevRes.reason === 'stale_generation' || prevRes.reason === 'session_id_mismatch')) {
+        return prevRes;
+      }
+      if (expectedGen !== null && expectedGen !== undefined && expectedGen !== connGen) {
+        return { ...(await getStatus()), ok: false, skipped: true, reason: 'stale_generation' };
+      }
+      if (isEndpointStale()) {
+        return { ...(await getStatus()), ok: false, skipped: true, reason: 'stale_endpoint' };
+      }
+      // If a brand-new connect() already incremented connGen after the prior disconnect finished, do not kill it
+      if (connGen !== lastDisconnectEndGen) {
+        return { ...(await getStatus()), ok: false, skipped: true, reason: 'stale_generation' };
+      }
+      if (isAutoCleanupSuperseded(autoGuardOpts)) {
+        return { ...(await getStatus()), ok: false, skipped: true, reason: 'active_runs_present' };
+      }
+      if (requireAgentOffline && lastAgentConnected) {
+        return { ...(await getStatus()), ok: false, skipped: true, reason: 'agent_recovered' };
+      }
+      if (!rdpConnected && !rdpConnecting && !hostOwnedChildSid) {
+        // Explicit logoff requested without verified host ownership: report downgrade honestly!
+        return {
+          ...(await getStatus()),
+          ok: false,
+          skipped: false,
+          logoffConfirmed: false,
+          logoffDowngraded: true,
+          reason: 'unverified_session_ownership',
+        };
       }
     }
-    if (!isCancelled() && hostProc && !hostProc.killed) {
-      await hostCall('disconnect', { logoff: doLogoff }, hostDiscTimeoutMs).catch(() => {});
+
+    const initialDeadlineAt = (() => {
+      const cands = [];
+      if (Number(deadlineAt) > 0) cands.push(Number(deadlineAt));
+      else if (Number(budgetMs) > 0) cands.push(Date.now() + Number(budgetMs));
+      if (shutdownTeardownDeadlineAt > 0) cands.push(shutdownTeardownDeadlineAt);
+      return cands.length > 0 ? Math.min(...cands) : 0;
+    })();
+
+    const teardownCtrl = {
+      skipRpc: false,
+      activePreCheck: null,
+      activeReq: null,
+      activeHostDisc: null,
+      activeCli: null,
+      deadlineAt: initialDeadlineAt,
+      nativeReserveMs: 0,
+      cliReserveMs: 0,
+      nonNativeTimer: null,
+      hostDiscTimer: null,
+      cliTimer: null,
+      clearTimers() {
+        if (this.nonNativeTimer) { clearTimeout(this.nonNativeTimer); this.nonNativeTimer = null; }
+        if (this.hostDiscTimer) { clearTimeout(this.hostDiscTimer); this.hostDiscTimer = null; }
+        if (this.cliTimer) { clearTimeout(this.cliTimer); this.cliTimer = null; }
+      },
+      remainingMs() {
+        return this.deadlineAt > 0 ? Math.max(0, this.deadlineAt - Date.now()) : Infinity;
+      },
+      nonNativeRemainingMs() {
+        if (this.deadlineAt <= 0) return Infinity;
+        return Math.max(0, (this.deadlineAt - this.nativeReserveMs) - Date.now());
+      },
+      abortNonNative() {
+        this.skipRpc = true;
+        if (this.activePreCheck) {
+          try { this.activePreCheck.abort(new Error('teardown_precheck_budget_reached')); } catch { /* ignore */ }
+          this.activePreCheck = null;
+        }
+        if (this.activeReq) {
+          try { this.activeReq.abort(new Error('teardown_cleanup_budget_reached')); } catch { /* ignore */ }
+          this.activeReq = null;
+        }
+      },
+      abortHostDisconnect() {
+        if (this.activeHostDisc) {
+          try { this.activeHostDisc.abort(new Error('teardown_host_disconnect_budget_reached')); } catch { /* ignore */ }
+          this.activeHostDisc = null;
+        }
+      },
+      abortCli() {
+        if (this.activeCli) {
+          try { this.activeCli.abort(new Error('teardown_cli_budget_reached')); } catch { /* ignore */ }
+          this.activeCli = null;
+        }
+      },
+      applyDeadline(newDeadlineAt, { abortForUpgrade = false } = {}) {
+        if (!newDeadlineAt || newDeadlineAt <= 0) return;
+        const effectiveDeadline = this.deadlineAt > 0 ? Math.min(this.deadlineAt, newDeadlineAt) : newDeadlineAt;
+        this.deadlineAt = effectiveDeadline;
+        const totalRem = Math.max(0, effectiveDeadline - Date.now());
+        // Never extend past effectiveDeadline: strictly partition totalRem into non-native, host disconnect, and CLI!
+        if (abortForUpgrade) {
+          this.nativeReserveMs = totalRem;
+          this.cliReserveMs = 0;
+        } else {
+          this.nativeReserveMs = Math.min(totalRem, Math.max(Math.floor(totalRem * 0.55), Math.min(totalRem, 420)));
+          this.cliReserveMs = Math.min(this.nativeReserveMs, Math.max(Math.floor(this.nativeReserveMs * 0.55), Math.min(this.nativeReserveMs, 240)));
+        }
+        this.clearTimers();
+        const nonNativeCutoff = Math.max(0, (effectiveDeadline - this.nativeReserveMs) - Date.now());
+        if (nonNativeCutoff === 0) {
+          this.abortNonNative();
+        } else {
+          this.nonNativeTimer = setTimeout(() => {
+            this.nonNativeTimer = null;
+            this.abortNonNative();
+          }, nonNativeCutoff);
+          this.nonNativeTimer.unref?.();
+        }
+        const hostDiscCutoff = Math.max(0, (effectiveDeadline - this.cliReserveMs) - Date.now());
+        if (hostDiscCutoff === 0) {
+          this.abortHostDisconnect();
+        } else {
+          this.hostDiscTimer = setTimeout(() => {
+            this.hostDiscTimer = null;
+            this.abortHostDisconnect();
+          }, hostDiscCutoff);
+          this.hostDiscTimer.unref?.();
+        }
+        const cliCutoff = Math.max(0, effectiveDeadline - Date.now());
+        if (cliCutoff === 0) {
+          this.abortCli();
+        } else {
+          this.cliTimer = setTimeout(() => {
+            this.cliTimer = null;
+            this.abortCli();
+          }, cliCutoff);
+          this.cliTimer.unref?.();
+        }
+      },
+    };
+    if (teardownCtrl.deadlineAt > 0) {
+      teardownCtrl.applyDeadline(teardownCtrl.deadlineAt);
     }
-    // Guarantee exact WTS logoff even when RDP host was already disconnected or not spawned in this launch
-    if (!isCancelled() && doLogoff && sidToLogoff > 1 && process.platform === 'win32' && isNativeHostAvailable()) {
-      await runNativeCli(nativeHostPath(), [`--logoff-session=${sidToLogoff}`], logoffCliTimeoutMs).catch(() => {});
-    }
-    rdpConnected = false;
-    rdpConnecting = false;
-    previewVisible = false;
-    childSessionId = null;
-    if (doLogoff) lastKnownChildSid = null;
-    agentLaunchedForSid = 0;
-    agentLaunchAttemptAt = 0;
-    lastError = '';
-    emitStatusAsync();
-    return getStatus();
+
+    const runTeardown = async () => {
+      // Snapshot generation, endpointGen, host identity, replacementGen, and target SID BEFORE the first await!
+      const entryGen = connGen;
+      const entryEndpointGen = endpointGen;
+      const entryHostInstanceId = hostProc?._meoHostInstanceId || 0;
+      const entryReplacementGen = lastReplacementGen;
+      const entryActiveHostSid = Number(childSessionId || 0);
+      const entryOwnedSidToLogoff = expectedSessionId > 0
+        ? (Number(hostOwnedChildSid || 0) === Number(expectedSessionId) ? Number(expectedSessionId) : 0)
+        : Number(hostOwnedChildSid || 0);
+      const targetOwnershipSid = expectedSessionId > 0
+        ? Number(expectedSessionId)
+        : (entryActiveHostSid > 1 ? entryActiveHostSid : entryOwnedSidToLogoff);
+
+      // Revalidate native host ownership BEFORE bumping connGen or issuing ANY destructive agent RPC
+      if (hostProc && !hostProc.killed && targetOwnershipSid > 1 && !teardownCtrl.skipRpc) {
+        const nonNativeRem = teardownCtrl.nonNativeRemainingMs();
+        const preCheckTimeoutMs = Number.isFinite(nonNativeRem)
+          ? Math.min(350, Math.max(100, Math.floor(nonNativeRem * 0.4)))
+          : 1500;
+        if (nonNativeRem >= 80) {
+          const preHostSt = await hostCall('status', {}, preCheckTimeoutMs, {
+            onCancel: (h) => { teardownCtrl.activePreCheck = h; },
+          }).catch(() => null);
+          if (preHostSt && preHostSt.connected === true) {
+            const liveHostSid = Number(preHostSt.childSessionId || 0);
+            if (hasNativeSessionConflict(preHostSt) || (Number.isInteger(liveHostSid) && liveHostSid > 1 && liveHostSid !== targetOwnershipSid)) {
+              return {
+                ...(await getStatus()),
+                ok: false,
+                skipped: true,
+                reason: 'session_id_mismatch',
+                expectedSessionId: targetOwnershipSid,
+                actualSessionId: liveHostSid || null,
+              };
+            }
+          }
+        }
+      }
+
+      // Narrowly validated fallback: if the exact entry host disconnected and/or exited during status precheck
+      // with ZERO replacement events (connect/connected/login_complete) and verified hostOwnedChildSid intact,
+      // proceed directly to CLI logoff for that original verified SID!
+      const hostExitedDuringPreCheck = Boolean(
+        entryHostInstanceId > 0
+        && !hostProc
+        && lastReplacementGen === entryReplacementGen
+        && entryOwnedSidToLogoff > 1
+        && Number(hostOwnedChildSid || 0) === entryOwnedSidToLogoff
+        && (expectedGen === null || expectedGen === undefined || expectedGen === entryGen),
+      );
+
+      // Unconditionally revalidate generation, endpoint, target SID, and automatic-cleanup eligibility after async pre-check!
+      if (!hostExitedDuringPreCheck && (connGen !== entryGen || (expectedGen !== null && expectedGen !== undefined && expectedGen !== connGen))) {
+        return { ...(await getStatus()), ok: false, skipped: true, reason: 'stale_generation' };
+      }
+      if (isEndpointStale()) {
+        return { ...(await getStatus()), ok: false, skipped: true, reason: 'stale_endpoint' };
+      }
+      const postCheckSid = Number(childSessionId || hostOwnedChildSid || 0);
+      if (targetOwnershipSid > 1 && postCheckSid > 1 && postCheckSid !== targetOwnershipSid) {
+        return { ...(await getStatus()), ok: false, skipped: true, reason: 'session_id_mismatch' };
+      }
+      if (isAutoCleanupSuperseded(autoGuardOpts)) {
+        return { ...(await getStatus()), ok: false, skipped: true, reason: 'active_runs_present' };
+      }
+      if (requireAgentOffline && lastAgentConnected) {
+        return { ...(await getStatus()), ok: false, skipped: true, reason: 'agent_recovered' };
+      }
+
+      const teardownGen = ++connGen;
+      launchGen += 1;
+      lastAppliedPingSeq = ++pingSeq;
+      tearingDown = true;
+      stopAgentPoll();
+      cancelIdleTimer();
+      try {
+        const isCancelled = () => (
+          Boolean(cancelToken && cancelToken.cancelled)
+          || teardownGen !== connGen
+          || isEndpointStale()
+          || isAutoCleanupSuperseded(autoGuardOpts)
+        );
+        const activeHostSid = entryActiveHostSid;
+        const ownedSidToLogoff = entryOwnedSidToLogoff;
+
+        // Never send destructive cleanup RPCs to an unverified, mismatched, host-exited, or reconfigured endpoint!
+        const wasManagedSession = ownedChildSession || rdpConnected || rdpConnecting || activeHostSid > 1;
+        const canSendCleanupRpc = !hostExitedDuringPreCheck && (
+          wasManagedSession
+            ? (lastAgentConnected && activeHostSid > 1)
+            : lastAgentConnected
+        );
+        const rpcBindOpts = {
+          expectedGen: teardownGen,
+          expectedEndpointGen: entryEndpointGen,
+          allowDuringTeardown: true,
+          onRequest: (req) => { teardownCtrl.activeReq = req; },
+          ...(activeHostSid > 1 ? { expectedSessionId: activeHostSid } : {}),
+        };
+        const canRunCleanupRpcNow = () => (
+          !isCancelled()
+          && !teardownCtrl.skipRpc
+          && endpointGen === entryEndpointGen
+          && teardownCtrl.nonNativeRemainingMs() >= 100
+        );
+        if (canSendCleanupRpc && canRunCleanupRpcNow()) {
+          if (doLogoff) {
+            const nnRem1 = teardownCtrl.nonNativeRemainingMs();
+            const closeAppsTimeoutMs = Number.isFinite(nnRem1) ? Math.min(450, Math.max(120, Math.floor(nnRem1 * 0.6))) : 6000;
+            const closeAppsWaitMs = Number.isFinite(nnRem1) ? Math.min(300, Math.max(80, closeAppsTimeoutMs - 100)) : 2200;
+            await rpc('closeSessionApps', { waitMs: closeAppsWaitMs, force: false }, closeAppsTimeoutMs, rpcBindOpts).catch(() => {});
+            if (canRunCleanupRpcNow()) {
+              const nnRem2 = teardownCtrl.nonNativeRemainingMs();
+              const stopTimeoutMs = Number.isFinite(nnRem2) ? Math.min(260, Math.max(100, Math.floor(nnRem2 * 0.55))) : 1500;
+              await rpc('shutdown', {}, stopTimeoutMs, rpcBindOpts).catch(() => {
+                if (!canRunCleanupRpcNow()) return;
+                const nnRem3 = teardownCtrl.nonNativeRemainingMs();
+                const relTimeoutMs = Number.isFinite(nnRem3) ? Math.min(220, Math.max(100, nnRem3)) : 1500;
+                return rpc('releaseAll', {}, relTimeoutMs, rpcBindOpts).catch(() => {});
+              });
+            }
+          } else {
+            const nnRem = teardownCtrl.nonNativeRemainingMs();
+            const relTimeoutMs = Number.isFinite(nnRem) ? Math.min(300, Math.max(100, nnRem)) : 1500;
+            await rpc('releaseAll', {}, relTimeoutMs, rpcBindOpts).catch(() => {});
+          }
+        }
+        // Revalidate stale endpoint & active runs immediately BEFORE destructive native disconnect/logoff!
+        if (isEndpointStale()) {
+          return { ...(await getStatus()), ok: false, skipped: true, reason: 'stale_endpoint' };
+        }
+        if (isAutoCleanupSuperseded(autoGuardOpts)) {
+          return { ...(await getStatus()), ok: false, skipped: true, reason: 'active_runs_present' };
+        }
+        // Require a positive verified host-owned SID before requesting native logoff (treat missing ownership as disconnect-only)
+        const effectiveLogoff = doLogoff && ownedSidToLogoff > 1;
+        const remForHostDisc = teardownCtrl.remainingMs();
+        const hostDiscSlice = Number.isFinite(remForHostDisc) ? Math.max(0, remForHostDisc - teardownCtrl.cliReserveMs) : 8000;
+        const hostDiscTimeoutMs = Number.isFinite(remForHostDisc)
+          ? Math.max(80, Math.min(1200, hostDiscSlice))
+          : 8000;
+        let nativeRefusedMismatch = false;
+        let hostDiscRes = null;
+        if (!isCancelled() && hostProc && !hostProc.killed && (!Number.isFinite(remForHostDisc) || hostDiscSlice >= 60)) {
+          hostDiscRes = await hostCall('disconnect', {
+            logoff: effectiveLogoff,
+            expectedSessionId: effectiveLogoff ? ownedSidToLogoff : (expectedSessionId > 0 ? Number(expectedSessionId) : (activeHostSid > 1 ? activeHostSid : 0)),
+          }, hostDiscTimeoutMs, {
+            onCancel: (h) => { teardownCtrl.activeHostDisc = h; },
+          }).catch(() => null);
+          if (hostDiscRes && hostDiscRes.skipped && hostDiscRes.reason === 'session_id_mismatch') {
+            nativeRefusedMismatch = true;
+          }
+        }
+        // Honor explicit native mismatch refusal: abort destructive fallback, preserve current state, and surface skipped outcome
+        if (nativeRefusedMismatch) {
+          return { ...(await getStatus()), ok: false, skipped: true, reason: 'session_id_mismatch' };
+        }
+        const hostConfirmedLogoff = Boolean(
+          effectiveLogoff
+          && hostDiscRes
+          && hostDiscRes.ok !== false
+          && hostDiscRes.logoffConfirmed === true,
+        );
+        // Guarantee exact WTS logoff strictly for host-verified owned child sessions when native host did not already confirm it
+        let cliLogoffRes = null;
+        if (!isCancelled() && effectiveLogoff && !hostConfirmedLogoff && process.platform === 'win32' && (isNativeHostAvailable() || typeof runCli === 'function')) {
+          const remForCli = teardownCtrl.remainingMs();
+          if (!Number.isFinite(remForCli) || remForCli >= 50) {
+            const logoffCliTimeoutMs = Number.isFinite(remForCli) ? Math.max(80, Math.min(1500, remForCli)) : 8000;
+            cliLogoffRes = await execNativeCli(nativeHostPath(), [`--logoff-session=${ownedSidToLogoff}`], logoffCliTimeoutMs, {
+              onCancel: (h) => { teardownCtrl.activeCli = h; },
+            }).catch((err) => ({
+              ok: false,
+              error: err?.message || String(err),
+            }));
+          }
+        }
+        const cliConfirmedLogoff = Boolean(
+          effectiveLogoff
+          && cliLogoffRes
+          && cliLogoffRes.ok === true
+          && !cliLogoffRes.skipped,
+        );
+        const logoffConfirmed = Boolean(!isCancelled() && effectiveLogoff && (hostConfirmedLogoff || cliConfirmedLogoff));
+
+        // If a replacement session superseded this teardown mid-flight, refuse cleanly (do NOT claim ok:true!)
+        if (teardownGen !== connGen) {
+          return { ...(await getStatus()), ok: false, skipped: true, reason: 'stale_generation' };
+        }
+        if (isEndpointStale()) {
+          return { ...(await getStatus()), ok: false, skipped: true, reason: 'stale_endpoint' };
+        }
+        if (isAutoCleanupSuperseded(autoGuardOpts)) {
+          return { ...(await getStatus()), ok: false, skipped: true, reason: 'active_runs_present' };
+        }
+
+        rdpConnected = false;
+        rdpConnecting = false;
+        lastAgentConnected = false;
+        lastVerifiedHandshakeSeq = 0;
+        previewVisible = false;
+        if (!logoffConfirmed && activeHostSid > 1) {
+          retainedChildSessionId = activeHostSid;
+        }
+        childSessionId = null;
+        discoveredAgentSessionId = null;
+        // Release managed ownership ONLY upon affirmative native logoff acknowledgement!
+        // A downgraded, skipped, failed, or unconfirmed logoff preserves managed-disconnected state
+        // so subsequent ping()/createBridge() NEVER accept an unrelated Session 4 agent.
+        if (logoffConfirmed) {
+          hostOwnedChildSid = null;
+          retainedChildSessionId = null;
+          ownedChildSession = false;
+        }
+        agentLaunchedForSid = 0;
+        agentLaunchAttemptAt = 0;
+        lastRdpError = '';
+        resetAgentLaunchDiagnostics({ nextState: 'idle' });
+        emitStatusAsync();
+
+        const finalStatus = await getStatus();
+        if (doLogoff && !logoffConfirmed) {
+          const wasSkipped = Boolean(cliLogoffRes?.skipped || hostDiscRes?.logoffSkipped);
+          const logoffDowngraded = !effectiveLogoff;
+          const win32Error = cliLogoffRes?.win32Error ?? hostDiscRes?.logoffWin32Error ?? null;
+          const failReason = logoffDowngraded
+            ? 'unverified_session_ownership'
+            : (
+              cliLogoffRes?.reason
+              || hostDiscRes?.logoffReason
+              || cliLogoffRes?.error
+              || hostDiscRes?.logoffError
+              || (win32Error !== null ? `win32_${win32Error}` : 'logoff_unconfirmed')
+            );
+          return {
+            ...finalStatus,
+            ok: false,
+            skipped: wasSkipped,
+            logoffConfirmed: false,
+            logoffDowngraded,
+            ...(win32Error !== null ? { win32Error } : {}),
+            reason: failReason,
+          };
+        }
+        return {
+          ...finalStatus,
+          logoffConfirmed,
+        };
+      } finally {
+        teardownCtrl.clearTimers();
+        if (teardownGen === connGen) {
+          lastDisconnectEndGen = teardownGen;
+          tearingDown = false;
+        }
+      }
+    };
+
+    activeDisconnectLogoff = doLogoff;
+    activeTeardownControl = teardownCtrl;
+    const p = runTeardown().finally(() => {
+      teardownCtrl.clearTimers();
+      if (activeDisconnectPromise === p) {
+        activeDisconnectPromise = null;
+        activeDisconnectLogoff = false;
+        activeTeardownControl = null;
+        tearingDown = false;
+        // If a replacement session connected while teardown was locked, restart bounded launch & polling now!
+        if (!shuttingDown && rdpConnected && !lastAgentConnected) {
+          const liveSid = Number(childSessionId || 0);
+          const curGen = connGen;
+          const curLGen = launchGen;
+          if (liveSid > 1 && agentLaunchedForSid !== liveSid && !pendingDispatchUncertain && !agentLaunchInFlight) {
+            void launchAgentInSession(liveSid, { force: true, gen: curGen, lGen: curLGen });
+          }
+          startAgentPoll(curGen, curLGen);
+        }
+      }
+    });
+    activeDisconnectPromise = p;
+    return p;
   }
 
   async function setPreview(show = true) {
@@ -1620,18 +3437,40 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       throw new Error('仅支持 Windows 平台');
     }
     const args = ['--close-other-sessions'];
-    if (childSessionId) args.push(`--keep-sid=${childSessionId}`);
-    const res = await runNativeCli(nativeHostPath(), args, 15000);
+    // Protect any active, host-owned, retained, env-discovered (cold restart), or agent-discovered child session
+    const keepSid = Number(
+      childSessionId
+      || hostOwnedChildSid
+      || retainedChildSessionId
+      || lastEnv?.childSessionId
+      || envDiscoveredChildSid
+      || discoveredAgentSessionId
+      || 0,
+    );
+    if (keepSid > 1) args.push(`--keep-sid=${keepSid}`);
+    const res = await execNativeCli(nativeHostPath(), args, 15000);
     if (res?.env) lastEnv = res.env;
     emitStatusAsync();
     return res;
   }
 
   function createBridge() {
+    // Bind each bridge to its originating connection generation, endpoint config generation, & verified host SID
+    // so stale bridges can NEVER dispatch commands into a replacement child session or after host/port/token changes.
+    const bridgeGen = connGen;
+    const bridgeEndpointGen = endpointGen;
+    const bridgeSid = (rdpConnected && Number(childSessionId || 0) > 1) ? Number(childSessionId) : 0;
+    const bridgeOpts = {
+      expectedGen: bridgeGen,
+      expectedEndpointGen: bridgeEndpointGen,
+      ...(bridgeSid > 0 ? { expectedSessionId: bridgeSid } : {}),
+    };
+    const bridgeRpc = (method, params = {}, timeoutMs = 10000) => rpc(method, params, timeoutMs, bridgeOpts);
     return {
       name: 'child_session',
-      ping: () => rpc('ping', {}, 2000),
-      listWindows: () => rpc('listWindows', {}, 8000),
+      bridgeMeta: Object.freeze({ expectedGen: bridgeGen, expectedEndpointGen: bridgeEndpointGen, expectedSessionId: bridgeSid }),
+      ping: () => rpc('ping', {}, 2000, { expectedGen: bridgeGen, expectedEndpointGen: bridgeEndpointGen }),
+      listWindows: () => bridgeRpc('listWindows', {}, 8000),
       findWindow: (titleOrOpts = '', minWidth = 0, minHeight = 0) => {
         const q = (titleOrOpts && typeof titleOrOpts === 'object')
           ? {
@@ -1648,27 +3487,27 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
             minWidth: Number(minWidth) || 0,
             minHeight: Number(minHeight) || 0,
           };
-        return rpc('findWindow', q, 8000);
+        return bridgeRpc('findWindow', q, 8000);
       },
-      cursorState: params => rpc('winhelperCall', { cmd: 'cursor_state', params, timeoutMs: 4000 }, 5000),
-      scan: params => rpc('winhelperCall', { cmd: 'scan', params: { ...params, ephemeral: true }, timeoutMs: 20000 }, 22000),
-      resetScan: params => rpc('winhelperCall', { cmd: 'roi_diff_reset', params, timeoutMs: 4000 }, 5000),
-      windowInfo: (hwnd) => rpc('windowInfo', { hwnd: Number(hwnd || 0) }, 5000),
+      cursorState: params => bridgeRpc('winhelperCall', { cmd: 'cursor_state', params, timeoutMs: 4000 }, 5000),
+      scan: params => bridgeRpc('winhelperCall', { cmd: 'scan', params: { ...params, ephemeral: true }, timeoutMs: 20000 }, 22000),
+      resetScan: params => bridgeRpc('winhelperCall', { cmd: 'roi_diff_reset', params, timeoutMs: 4000 }, 5000),
+      windowInfo: (hwnd) => bridgeRpc('windowInfo', { hwnd: Number(hwnd || 0) }, 5000),
       focusWindow: async (hwnd) => {
-        const r = await rpc('focusWindow', { hwnd: Number(hwnd || 0) }, 5000);
+        const r = await bridgeRpc('focusWindow', { hwnd: Number(hwnd || 0) }, 5000);
         return Boolean(r?.ok ?? true);
       },
-      resizeWindow: (hwnd, clientWidth, clientHeight, restore = true, noActivate = false) => rpc('resizeWindow', {
+      resizeWindow: (hwnd, clientWidth, clientHeight, restore = true, noActivate = false) => bridgeRpc('resizeWindow', {
         hwnd, clientWidth, clientHeight, restore, noActivate: !!noActivate,
       }, 8000),
       sendToBack: async (hwnd) => {
         try {
-          const r = await rpc('sendToBack', { hwnd: Number(hwnd || 0) }, 5000);
+          const r = await bridgeRpc('sendToBack', { hwnd: Number(hwnd || 0) }, 5000);
           return Boolean(r?.ok);
         } catch { return false; }
       },
       async capture(params = {}) {
-        const res = await rpc('capture', params, 20000);
+        const res = await bridgeRpc('capture', params, 20000);
         if (!res?.image) throw new Error('Child Session 截屏返回空数据');
         const imported = await winhelper.call('import_capture', { data: res.image }, 15000);
         return {
@@ -1683,7 +3522,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         };
       },
       async captureFull(params = {}) {
-        const res = await rpc('captureFull', params, 20000);
+        const res = await bridgeRpc('captureFull', params, 20000);
         if (!res?.image) throw new Error('Child Session 完整截屏返回空数据');
         const imported = await winhelper.call('import_capture', { data: res.image }, 15000);
         return {
@@ -1701,27 +3540,27 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
           payload.x = x;
           payload.y = y;
         }
-        return rpc('click', payload, 8000);
+        return bridgeRpc('click', payload, 8000);
       },
-      mouseMove: (x, y, duration = 0, opts = {}) => rpc('mouseMove', { x, y, duration, ...(opts || {}) }, 6000),
-      moveRelative: (dx, dy, opts = {}) => rpc('moveRelative', { dx, dy, ...(opts || {}) }, 6000),
-      mouseButton: (button = 'left', mode = 'tap', opts = {}) => rpc('mouseButton', { button, mode, ...(opts || {}) }, 6000),
-      drag: (x1, y1, x2, y2, duration, button, opts = {}) => rpc('drag', {
+      mouseMove: (x, y, duration = 0, opts = {}) => bridgeRpc('mouseMove', { x, y, duration, ...(opts || {}) }, 6000),
+      moveRelative: (dx, dy, opts = {}) => bridgeRpc('moveRelative', { dx, dy, ...(opts || {}) }, 6000),
+      mouseButton: (button = 'left', mode = 'tap', opts = {}) => bridgeRpc('mouseButton', { button, mode, ...(opts || {}) }, 6000),
+      drag: (x1, y1, x2, y2, duration, button, opts = {}) => bridgeRpc('drag', {
         x1, y1, x2, y2, duration, button, ...(opts || {}),
       }, 10000),
-      scroll: (amount, horizontal = false, hwnd = 0) => rpc('scroll', { amount, horizontal, hwnd }, 5000),
-      bgClick: (hwnd, x, y, button, double, hold, opts = {}) => rpc('bgClick', {
+      scroll: (amount, horizontal = false, hwnd = 0) => bridgeRpc('scroll', { amount, horizontal, hwnd }, 5000),
+      bgClick: (hwnd, x, y, button, double, hold, opts = {}) => bridgeRpc('bgClick', {
         hwnd, x, y, button, double, hold, activate: true, ...(opts || {}),
       }, 8000),
-      bgMove: (hwnd, x, y, duration) => rpc('bgMove', { hwnd, x, y, duration }, 6000),
-      bgDrag: (hwnd, x1, y1, x2, y2, duration, button, opts = {}) => rpc('bgDrag', {
+      bgMove: (hwnd, x, y, duration) => bridgeRpc('bgMove', { hwnd, x, y, duration }, 6000),
+      bgDrag: (hwnd, x1, y1, x2, y2, duration, button, opts = {}) => bridgeRpc('bgDrag', {
         hwnd, x1, y1, x2, y2, duration, button, ...(opts || {}),
       }, 10000),
-      bgScroll: (hwnd, amount, horizontal, x, y) => rpc('bgScroll', { hwnd, amount, horizontal, x, y }, 5000),
-      bgKey: (hwnd, key, mode, hold, times) => rpc('bgKey', { hwnd, key, mode, hold, times }, 5000),
-      bgCombo: (hwnd, combo, hold) => rpc('bgCombo', { hwnd, combo, hold }, 5000),
-      bgText: (hwnd, text, interval) => rpc('bgText', { hwnd, text, interval }, 8000),
-      key: (key, actionOrMode = 'press', hold = 0.05, times = 1, useScancode = true, hwnd = 0) => rpc('key', {
+      bgScroll: (hwnd, amount, horizontal, x, y) => bridgeRpc('bgScroll', { hwnd, amount, horizontal, x, y }, 5000),
+      bgKey: (hwnd, key, mode, hold, times) => bridgeRpc('bgKey', { hwnd, key, mode, hold, times }, 5000),
+      bgCombo: (hwnd, combo, hold) => bridgeRpc('bgCombo', { hwnd, combo, hold }, 5000),
+      bgText: (hwnd, text, interval) => bridgeRpc('bgText', { hwnd, text, interval }, 8000),
+      key: (key, actionOrMode = 'press', hold = 0.05, times = 1, useScancode = true, hwnd = 0) => bridgeRpc('key', {
         key, hwnd,
         action: actionOrMode,
         mode: actionOrMode,
@@ -1729,44 +3568,62 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         times,
         useScancode,
       }, 5000),
-      combo: (combo, hold = 0.06, useScancode = true, hwnd = 0) => rpc('combo', { combo, hold, useScancode, hwnd }, 5000),
-      typeText: (text, interval = 0.01, useScancode = true, hwnd = 0) => rpc('typeText', { text, interval, useScancode, hwnd }, 8000),
-      getKeyStates: (keys) => rpc('getKeyStates', { keys: Array.isArray(keys) ? keys : [] }, 3000),
-      ensureForegroundUnblocked: (params = {}) => rpc('ensureForegroundUnblocked', params, 5000),
-      setClipboard: (text) => rpc('setClipboard', { text }, 4000),
+      combo: (combo, hold = 0.06, useScancode = true, hwnd = 0) => bridgeRpc('combo', { combo, hold, useScancode, hwnd }, 5000),
+      typeText: (text, interval = 0.01, useScancode = true, hwnd = 0) => bridgeRpc('typeText', { text, interval, useScancode, hwnd }, 8000),
+      getKeyStates: (keys) => bridgeRpc('getKeyStates', { keys: Array.isArray(keys) ? keys : [] }, 3000),
+      ensureForegroundUnblocked: (params = {}) => bridgeRpc('ensureForegroundUnblocked', params, 5000),
+      setClipboard: (text) => bridgeRpc('setClipboard', { text }, 4000),
       getClipboard: async () => {
-        const r = await rpc('getClipboard', {}, 4000);
+        const r = await bridgeRpc('getClipboard', {}, 4000);
         return r?.text || '';
       },
-      beep: () => rpc('beep', {}, 3000),
-      hudUpdate: (params = {}) => rpc('hudUpdate', params, 4000),
-      hudHide: () => rpc('hudHide', {}, 4000),
-      drawOverlay: (params = {}) => rpc('drawOverlay', params, 4000),
-      clearOverlay: () => rpc('clearOverlay', {}, 4000),
+      beep: () => bridgeRpc('beep', {}, 3000),
+      hudUpdate: (params = {}) => bridgeRpc('hudUpdate', params, 4000),
+      hudHide: () => bridgeRpc('hudHide', {}, 4000),
+      drawOverlay: (params = {}) => bridgeRpc('drawOverlay', params, 4000),
+      clearOverlay: () => bridgeRpc('clearOverlay', {}, 4000),
       runProgram: (params = {}) => {
         const wait = Boolean(params?.wait);
         const timeoutSec = Math.max(1, Number(params?.timeout || 30));
         const rpcTimeoutMs = wait ? Math.min(620000, (timeoutSec + 15) * 1000) : 10000;
-        return rpc('runProgram', params || {}, rpcTimeoutMs);
+        return bridgeRpc('runProgram', params || {}, rpcTimeoutMs);
       },
-      releaseAll: () => rpc('releaseAll', {}, 3000),
+      releaseAll: () => bridgeRpc('releaseAll', {}, 3000),
     };
   }
 
-  async function getStatus({ refreshEnv = false } = {}) {
+  async function getStatus({ refreshEnv = false, _resampled = false, _skipResample = false } = {}) {
+    const statusGen = connGen;
+    const statusEpGen = endpointGen;
     const [p, envRes] = await Promise.all([
       ping(),
-      (refreshEnv || (!lastEnv && isNativeHostAvailable()))
+      (!shuttingDown && !tearingDown && (refreshEnv || (!lastEnv && isNativeHostAvailable() && typeof spawnHost !== 'function')))
         ? checkEnvironment().catch(() => lastEnv)
         : Promise.resolve(lastEnv),
     ]);
-    const agentConnected = Boolean(p.connected);
-    const activeSid = childSessionId || envRes?.childSessionId || null;
+    // Revalidate generation & host SID consistency after Promise.all() so a delayed env/ping query
+    // can never pair an earlier generation's Session 3 probe with the current Session 4 host state.
+    const sameGen = (statusGen === connGen && statusEpGen === endpointGen);
+    if (!sameGen && !_resampled && !_skipResample && !shuttingDown) {
+      return getStatus({ refreshEnv: false, _resampled: true });
+    }
+    const currentHostSid = Number(childSessionId || 0);
+    const pingSid = Number(p?.info?.sessionId || 0);
+    const sidMatchesCurrentHost = !rdpConnected
+      || (currentHostSid > 1 && Number.isInteger(pingSid) && pingSid === currentHostSid);
+    const agentConnected = Boolean(sameGen && p.connected && sidMatchesCurrentHost);
+    const agentInfo = agentConnected ? (p.info || null) : null;
+    const activeSid = childSessionId || (sameGen ? (envRes?.childSessionId || null) : null);
     const connectionState = rdpConnecting
       ? 'connecting'
       : ((rdpConnected || agentConnected) ? 'connected' : 'disconnected');
+    // Never emit a contradictory { agentConnected: false, agentLaunchState: 'online' } snapshot
+    const effectiveLaunchState = agentConnected
+      ? 'online'
+      : (agentLaunchState === 'online' ? (rdpConnected ? 'starting' : 'idle') : agentLaunchState);
     return {
       ok: true,
+      stale: !sameGen,
       supported: process.platform === 'win32',
       nativeHostAvailable: isNativeHostAvailable(),
       autostartInstalled: isAutostartInstalled(),
@@ -1775,14 +3632,20 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
       rdpConnected,
       rdpConnecting,
       connectionState,
+      agentLaunchState: effectiveLaunchState,
       previewVisible,
       childSessionId: activeSid,
-      lastError,
+      discoveredAgentSessionId,
+      lastError: effectiveLastError(),
+      lastRdpError,
+      lastAgentError,
+      lastLaunchResult,
+      lastAgentDiagnostics,
       lastGuardSummary,
       idleScheduledAt: idleScheduledAt || null,
-      activeChildRuns,
-      agentInfo: p.info || null,
-      env: envRes || null,
+      activeChildRuns: getCurrentSessionRunCount(),
+      agentInfo,
+      env: (sameGen ? envRes : lastEnv) || null,
       config: getConfig(),
       resolutions: VALID_RESOLUTIONS,
       fpsOptions: VALID_FPS,
@@ -1797,14 +3660,73 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     const reserveHostKillMs = Math.min(1800, Math.floor(totalBudget * 0.45));
     const disconnectBudgetMs = Math.max(700, totalBudget - reserveHostKillMs);
     const cancelToken = { cancelled: false };
-    if (config.logoffOnAppExit !== false && (ownedChildSession || rdpConnected)) {
+    const wantLogoff = config.logoffOnAppExit !== false && (ownedChildSession || rdpConnected || Number(hostOwnedChildSid || 0) > 1);
+    const shutdownOriginSid = Number(childSessionId || hostOwnedChildSid || 0);
+    if (activeDisconnectPromise || wantLogoff) {
       let discTimer = null;
+      const teardownStart = Date.now();
+      const teardownDeadlineAt = teardownStart + disconnectBudgetMs;
+      shutdownTeardownDeadlineAt = teardownDeadlineAt;
+      const observedCtrls = new Set();
+      const trackAndApply = (ctrl, dl, opts) => {
+        if (!ctrl) return;
+        observedCtrls.add(ctrl);
+        ctrl.applyDeadline(dl, opts);
+      };
       try {
+        const teardownTask = async () => {
+          // Recheck active teardown across EVERY join so queued logoffs inherit the single absolute deadline!
+          while (activeDisconnectPromise) {
+            const wasLoggingOff = activeDisconnectLogoff;
+            if (!wasLoggingOff && wantLogoff) {
+              const remNow = Math.max(0, teardownDeadlineAt - Date.now());
+              const upgradeReserveMs = Math.min(Math.floor(remNow * 0.65), Math.max(420, Math.floor(remNow * 0.55)));
+              const joinedCutoffAt = Math.max(Date.now() + 60, teardownDeadlineAt - upgradeReserveMs);
+              trackAndApply(activeTeardownControl, joinedCutoffAt, { abortForUpgrade: true });
+            } else {
+              trackAndApply(activeTeardownControl, teardownDeadlineAt);
+            }
+            const joinedRes = await activeDisconnectPromise.catch(() => null);
+            if (wasLoggingOff || !wantLogoff) return;
+            // Reject escalation to logoff if the joined disconnect was superseded by a replacement session or refused!
+            if (joinedRes && (joinedRes.reason === 'stale_generation' || joinedRes.reason === 'session_id_mismatch')) {
+              return;
+            }
+            // If a queued logoff already claimed activeDisconnectPromise while we awaited, loop to apply deadline & await it!
+            if (activeDisconnectPromise) {
+              if (activeTeardownControl) trackAndApply(activeTeardownControl, teardownDeadlineAt);
+              continue;
+            }
+            if (lastDisconnectEndGen > 0 && connGen !== lastDisconnectEndGen) {
+              return;
+            }
+            const postJoinSid = Number(hostOwnedChildSid || childSessionId || 0);
+            if (shutdownOriginSid > 1 && postJoinSid > 1 && postJoinSid !== shutdownOriginSid) {
+              return;
+            }
+          }
+          if (teardownDeadlineAt - Date.now() < 60) return;
+          if (wantLogoff && (ownedChildSession || rdpConnected || Number(hostOwnedChildSid || 0) > 1)) {
+            await disconnect({
+              logoff: true,
+              deadlineAt: teardownDeadlineAt,
+              cancelToken,
+              expectedGen: connGen,
+              ...(shutdownOriginSid > 1 ? { expectedSessionId: shutdownOriginSid } : {}),
+            });
+          }
+        };
         await Promise.race([
-          disconnect({ logoff: true, budgetMs: disconnectBudgetMs, cancelToken }),
+          teardownTask(),
           new Promise((resolve) => {
             discTimer = setTimeout(() => {
               cancelToken.cancelled = true;
+              if (activeTeardownControl) observedCtrls.add(activeTeardownControl);
+              for (const c of observedCtrls) {
+                c.abortNonNative();
+                c.abortHostDisconnect();
+                c.abortCli();
+              }
               resolve();
             }, disconnectBudgetMs);
             discTimer.unref?.();
@@ -1812,9 +3734,16 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
         ]);
       } catch { /* ignore */ } finally {
         cancelToken.cancelled = true;
+        shutdownTeardownDeadlineAt = 0;
+        if (activeTeardownControl) observedCtrls.add(activeTeardownControl);
+        for (const c of observedCtrls) c.abortCli();
         if (discTimer) clearTimeout(discTimer);
       }
     }
+    // Only invalidate connGen AFTER teardown finished (so in-flight logoff completes cleanly)
+    connGen += 1;
+    launchGen += 1;
+    activeRuns.clear();
     for (const item of hostPending.values()) {
       clearTimeout(item.timer);
       item.reject(new Error('子会话宿主正在关闭'));
@@ -1839,8 +3768,12 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     }
     rdpConnected = false;
     rdpConnecting = false;
+    lastAgentConnected = false;
     previewVisible = false;
     childSessionId = null;
+    hostOwnedChildSid = null;
+    retainedChildSessionId = null;
+    ownedChildSession = false;
     return hostExitResult;
   }
 
@@ -1858,6 +3791,7 @@ function createChildSessionManager({ dataDir, projectRoot, broadcast = () => {} 
     applyFpsSetting,
     connect,
     ensureConnected,
+    retryAgentLaunch,
     disconnect,
     setPreview,
     closeOtherSessions,
@@ -1880,6 +3814,13 @@ module.exports = {
   sanitizeChildConfig,
   resolveAgentNodeRuntime,
   resolveChildSessionLaunchCommand,
+  quoteWindowsCliArg,
+  joinWindowsCliArgs,
+  readRecentLogTail,
+  buildLauncherVbsContent,
+  encodeUtf16LeWithBom,
+  loadValidatedAgentConfig,
+  evaluateAgentSessionGuard,
   createChildSessionAgentServer,
   createChildSessionManager,
 };

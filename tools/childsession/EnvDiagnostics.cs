@@ -26,6 +26,216 @@ namespace MeoChildSessionHost
         private const string WinStationsKey = @"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations";
         private const string LsaKey = @"SYSTEM\CurrentControlSet\Control\Lsa";
         private const string CurrentVersionKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        private const string AppCompatLayersKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+
+        private static string NormalizePathSafe(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            try { return Path.GetFullPath(raw.Trim().Trim('"')); }
+            catch { return raw.Trim().Trim('"'); }
+        }
+
+        private static HashSet<string> BuildTrackedAppExeCandidates(string appExePath)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string normArg = NormalizePathSafe(appExePath);
+            if (!string.IsNullOrWhiteSpace(normArg)) set.Add(normArg);
+            try
+            {
+                // Standard packaged layout: <installRoot>\resources\native\meo-childsession-host.exe -> <installRoot>\妙妙助手.exe
+                string hostDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName) ?? "";
+                if (!string.IsNullOrWhiteSpace(hostDir))
+                {
+                    string resDir = Path.GetDirectoryName(hostDir) ?? "";
+                    if (string.Equals(Path.GetFileName(resDir), "resources", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string installRoot = Path.GetDirectoryName(resDir) ?? "";
+                        if (!string.IsNullOrWhiteSpace(installRoot))
+                        {
+                            string candidate = NormalizePathSafe(Path.Combine(installRoot, "妙妙助手.exe"));
+                            if (!string.IsNullOrWhiteSpace(candidate)) set.Add(candidate);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return set;
+        }
+
+        private static bool HasRunAsAdminToken(string rawVal)
+        {
+            if (string.IsNullOrWhiteSpace(rawVal)) return false;
+            string[] tokens = rawVal.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string t in tokens)
+            {
+                if (string.Equals(t.Trim(), "RUNASADMIN", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        private static bool IsCompatPrefixMarker(string token)
+        {
+            return token == "~" || token == "^" || token == "!" || token == "$";
+        }
+
+        private static string StripRunAsAdminToken(string rawVal)
+        {
+            if (string.IsNullOrWhiteSpace(rawVal)) return "";
+            string[] tokens = rawVal.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            var kept = new List<string>();
+            foreach (string t in tokens)
+            {
+                string trimmed = t.Trim();
+                if (string.Equals(trimmed, "RUNASADMIN", StringComparison.OrdinalIgnoreCase)) continue;
+                kept.Add(trimmed);
+            }
+            // If nothing meaningful remains besides Windows AppCompat layer prefix markers (~, ^, !, $), delete value completely
+            bool hasRealFlag = false;
+            foreach (string k in kept)
+            {
+                if (!IsCompatPrefixMarker(k))
+                {
+                    hasRealFlag = true;
+                    break;
+                }
+            }
+            if (!hasRealFlag) return "";
+            return string.Join(" ", kept);
+        }
+
+        public static List<Dictionary<string, object>> FindAppCompatRunAsAdminEntries(string appExePath)
+        {
+            var found = new List<Dictionary<string, object>>();
+            var candidates = BuildTrackedAppExeCandidates(appExePath);
+            if (candidates.Count == 0) return found;
+
+            var scopes = new[] {
+                new { Hive = "HKCU", Root = Registry.CurrentUser },
+                new { Hive = "HKLM", Root = Registry.LocalMachine }
+            };
+            foreach (var sc in scopes)
+            {
+                try
+                {
+                    using (var key = sc.Root.OpenSubKey(AppCompatLayersKey, false))
+                    {
+                        if (key == null) continue;
+                        foreach (string valName in key.GetValueNames())
+                        {
+                            string normName = NormalizePathSafe(valName);
+                            if (string.IsNullOrWhiteSpace(normName) || !candidates.Contains(normName)) continue;
+                            string val = Convert.ToString(key.GetValue(valName, "", RegistryValueOptions.DoNotExpandEnvironmentNames)) ?? "";
+                            if (!HasRunAsAdminToken(val)) continue;
+                            found.Add(new Dictionary<string, object> {
+                                { "hive", sc.Hive },
+                                { "path", valName },
+                                { "value", val }
+                            });
+                        }
+                    }
+                }
+                catch { }
+            }
+            return found;
+        }
+
+        private static void CleanAppCompatRunAsAdminScope(RegistryKey root, string hive, HashSet<string> candidates, List<string> actions, List<string> errors)
+        {
+            try
+            {
+                using (var key = root.OpenSubKey(AppCompatLayersKey, true))
+                {
+                    if (key == null) return;
+                    foreach (string valName in key.GetValueNames())
+                    {
+                        string normName = NormalizePathSafe(valName);
+                        if (string.IsNullOrWhiteSpace(normName) || !candidates.Contains(normName)) continue;
+                        string val = Convert.ToString(key.GetValue(valName, "", RegistryValueOptions.DoNotExpandEnvironmentNames)) ?? "";
+                        if (!HasRunAsAdminToken(val)) continue;
+                        RegistryValueKind kind = RegistryValueKind.String;
+                        try { kind = key.GetValueKind(valName); } catch { }
+                        if (kind != RegistryValueKind.String && kind != RegistryValueKind.ExpandString)
+                        {
+                            kind = RegistryValueKind.String;
+                        }
+                        string cleaned = StripRunAsAdminToken(val);
+                        if (string.IsNullOrEmpty(cleaned))
+                        {
+                            key.DeleteValue(valName, false);
+                            actions.Add("已清理兼容性 RUNASADMIN 标记 (" + hive + "): " + valName);
+                        }
+                        else
+                        {
+                            key.SetValue(valName, cleaned, kind);
+                            actions.Add("已移除兼容性 RUNASADMIN 标记并保留其他兼容设置 (" + hive + "): " + valName);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Add("清理 " + hive + " AppCompatFlags RUNASADMIN 失败: " + ex.Message);
+            }
+        }
+
+        private static void CleanAppCompatRunAsAdminEntries(string appExePath, List<string> actions, List<string> errors, bool includeHkcu)
+        {
+            var candidates = BuildTrackedAppExeCandidates(appExePath);
+            if (candidates.Count == 0) return;
+            if (includeHkcu)
+            {
+                CleanAppCompatRunAsAdminScope(Registry.CurrentUser, "HKCU", candidates, actions, errors);
+            }
+            CleanAppCompatRunAsAdminScope(Registry.LocalMachine, "HKLM", candidates, actions, errors);
+        }
+
+        public static Dictionary<string, object> RepairCurrentUserEnvironment(string appExePath, bool suppressCrossDeviceResume)
+        {
+            var actions = new List<string>();
+            var errors = new List<string>();
+
+            var candidates = BuildTrackedAppExeCandidates(appExePath);
+            if (candidates.Count > 0)
+            {
+                CleanAppCompatRunAsAdminScope(Registry.CurrentUser, "HKCU", candidates, actions, errors);
+            }
+
+            if (suppressCrossDeviceResume)
+            {
+                try
+                {
+                    string cbsCrossPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\CrossDeviceResume.exe");
+                    if (File.Exists(cbsCrossPath))
+                    {
+                        using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration"))
+                        {
+                            if (key != null)
+                            {
+                                key.SetValue("IsResumeAllowed", 0, RegistryValueKind.DWord);
+                                key.SetValue("IsOneDriveResumeAllowed", 0, RegistryValueKind.DWord);
+                                actions.Add("已在当前用户配置中抑制 Win11 CrossDeviceResume 多会话报错弹窗");
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add("写入当前用户 HKCU CrossDeviceResume 配置失败: " + ex.Message);
+                }
+            }
+
+            return new Dictionary<string, object> {
+                { "ok", errors.Count == 0 },
+                { "actions", actions },
+                { "errors", errors },
+                { "env", CheckEnvironment(appExePath) }
+            };
+        }
+
+        public static Dictionary<string, object> CleanHkcuCompatRunAsAdmin(string appExePath)
+        {
+            return RepairCurrentUserEnvironment(appExePath, false);
+        }
 
         public static bool IsAdministrator()
         {
@@ -144,9 +354,9 @@ namespace MeoChildSessionHost
             try
             {
                 uint bytes;
-                if (NativeMethods.WTSQuerySessionInformation(NativeMethods.WTS_CURRENT_SERVER_HANDLE, sessionId, infoClass, out buf, out bytes) && buf != IntPtr.Zero)
+                if (NativeMethods.WTSQuerySessionInformationW(NativeMethods.WTS_CURRENT_SERVER_HANDLE, sessionId, infoClass, out buf, out bytes) && buf != IntPtr.Zero)
                 {
-                    return Marshal.PtrToStringAnsi(buf) ?? "";
+                    return Marshal.PtrToStringUni(buf) ?? "";
                 }
             }
             catch { }
@@ -155,6 +365,16 @@ namespace MeoChildSessionHost
                 if (buf != IntPtr.Zero) NativeMethods.WTSFreeMemory(buf);
             }
             return "";
+        }
+
+        public static string QuerySessionUserName(int sessionId)
+        {
+            return QuerySessionString(sessionId, NativeMethods.WTSUserName);
+        }
+
+        public static string QuerySessionDomainName(int sessionId)
+        {
+            return QuerySessionString(sessionId, NativeMethods.WTSDomainName);
         }
 
         public static List<Dictionary<string, object>> EnumerateRdpSessions()
@@ -197,7 +417,7 @@ namespace MeoChildSessionHost
             return list;
         }
 
-        public static Dictionary<string, object> CheckEnvironment()
+        public static Dictionary<string, object> CheckEnvironment(string appExePath = "")
         {
             string productName = ReadRegString(Registry.LocalMachine, CurrentVersionKey, "ProductName", "Windows");
             string editionId = ReadRegString(Registry.LocalMachine, CurrentVersionKey, "EditionID", "");
@@ -261,10 +481,12 @@ namespace MeoChildSessionHost
             bool crossDeviceResumeEnabled = hasCrossDeviceResume && (isResumeAllowed != 0);
 
             var otherSessions = EnumerateRdpSessions();
+            var compatRunAsAdminIssues = FindAppCompatRunAsAdminEntries(appExePath);
+            bool hasCompatRunAsAdmin = compatRunAsAdminIssues.Count > 0;
 
             bool termRunning = Convert.ToBoolean(termService["running"]);
             bool schedRunning = Convert.ToBoolean(scheduleService["running"]);
-            bool allPassed = is64Bit && wtsChildEnabled && rdpGpuEnabled && termRunning && schedRunning;
+            bool allPassed = is64Bit && wtsChildEnabled && rdpGpuEnabled && termRunning && schedRunning && !hasCompatRunAsAdmin;
 
             var issues = new List<string>();
             if (!is64Bit) issues.Add("需要 64 位 Windows 系统");
@@ -272,6 +494,7 @@ namespace MeoChildSessionHost
             if (!rdpGpuEnabled) issues.Add("远程桌面硬件 GPU 加速未启用");
             if (!termRunning) issues.Add("远程桌面服务 (TermService) 未运行");
             if (!schedRunning) issues.Add("任务计划服务 (Schedule) 未运行");
+            if (hasCompatRunAsAdmin) issues.Add("检测到可执行文件被勾选了兼容性「以管理员身份运行」(RUNASADMIN)，可能阻断子会话代理启动（报 740），请点击「一键修复」清理");
 
             var res = new Dictionary<string, object>();
             res["ok"] = true;
@@ -296,6 +519,8 @@ namespace MeoChildSessionHost
             res["configuredFps"] = configuredFps;
             res["hasCrossDeviceResume"] = hasCrossDeviceResume;
             res["crossDeviceResumeEnabled"] = crossDeviceResumeEnabled;
+            res["hasCompatRunAsAdmin"] = hasCompatRunAsAdmin;
+            res["compatRunAsAdminIssues"] = compatRunAsAdminIssues;
             res["isAdmin"] = IsAdministrator();
             res["otherSessions"] = otherSessions;
             res["allPassed"] = allPassed;
@@ -358,7 +583,7 @@ namespace MeoChildSessionHost
             }
         }
 
-        public static Dictionary<string, object> RepairEnvironment(bool setBlankPassword, bool allowBlankPassword, int fps)
+        public static Dictionary<string, object> RepairEnvironment(bool setBlankPassword, bool allowBlankPassword, int fps, string appExePath = "", bool includeHkcu = true)
         {
             var actions = new List<string>();
             var errors = new List<string>();
@@ -457,18 +682,24 @@ namespace MeoChildSessionHost
                 }
             }
 
-            // 5. Suppress Windows 11 CrossDeviceResume multi-session logon popup if present (HKCU + HKLM MDM Policy)
+            // 5. Suppress Windows 11 CrossDeviceResume multi-session logon popup if present.
+            // When elevated via UAC from a non-admin account, includeHkcu=false ensures we NEVER modify
+            // the approving administrator's HKCU hive (only HKLM MDM Policy is written here; User A's HKCU
+            // is updated separately under User A's own identity via --repair-user).
             try
             {
                 string cbsCrossPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\CrossDeviceResume.exe");
                 if (File.Exists(cbsCrossPath))
                 {
-                    using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration"))
+                    if (includeHkcu)
                     {
-                        if (key != null)
+                        using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration"))
                         {
-                            key.SetValue("IsResumeAllowed", 0, RegistryValueKind.DWord);
-                            key.SetValue("IsOneDriveResumeAllowed", 0, RegistryValueKind.DWord);
+                            if (key != null)
+                            {
+                                key.SetValue("IsResumeAllowed", 0, RegistryValueKind.DWord);
+                                key.SetValue("IsOneDriveResumeAllowed", 0, RegistryValueKind.DWord);
+                            }
                         }
                     }
                     try
@@ -482,22 +713,31 @@ namespace MeoChildSessionHost
                         }
                     }
                     catch { }
-                    actions.Add("已配置 Win11 跨设备恢复组件 (CrossDeviceResume) 策略以抑制子会话权限报错弹窗");
+                    actions.Add(includeHkcu
+                        ? "已配置 Win11 跨设备恢复组件 (CrossDeviceResume) 策略以抑制子会话权限报错弹窗"
+                        : "已配置系统级 Win11 跨设备恢复组件 (CrossDeviceResume HKLM) 策略");
                 }
             }
             catch { }
 
-            // 6. Ensure TermService & Schedule services are running
+            // 6. Clean any Windows compatibility RUNASADMIN flag on the app executable (causes Win32 740 in child session).
+            // When includeHkcu=false, only HKLM is modified here; initiating user's HKCU is cleaned via --repair-user.
+            CleanAppCompatRunAsAdminEntries(appExePath, actions, errors, includeHkcu);
+
+            // 7. Ensure TermService & Schedule services are running
             EnsureServiceRunning("TermService", actions, errors);
             EnsureServiceRunning("Schedule", actions, errors);
 
-            var env = CheckEnvironment();
-            return new Dictionary<string, object> {
+            var res = new Dictionary<string, object> {
                 { "ok", errors.Count == 0 },
                 { "actions", actions },
-                { "errors", errors },
-                { "env", env }
+                { "errors", errors }
             };
+            if (includeHkcu)
+            {
+                res["env"] = CheckEnvironment(appExePath);
+            }
+            return res;
         }
 
         public static Dictionary<string, object> SetBlankPasswordPolicy(bool allow)
@@ -612,16 +852,29 @@ namespace MeoChildSessionHost
             return sb.ToString();
         }
 
+        private static bool EvaluateIsConsoleSession(uint currentSid, uint activeConsoleSid, string station)
+        {
+            if (currentSid == 0) return true; // Session 0 (services)
+            if (string.Equals(station, "Console", StringComparison.OrdinalIgnoreCase)) return true;
+            if (activeConsoleSid != NativeMethods.INVALID_SESSION_ID && activeConsoleSid != 0)
+            {
+                return currentSid == activeConsoleSid;
+            }
+            // No active physical console attached: conservatively treat empty/unknown station as unsafe
+            return string.IsNullOrEmpty(station);
+        }
+
         public static Dictionary<string, object> GetSessionInfo()
         {
-            int currentSid = (int)GetCurrentSessionId();
-            string station = QuerySessionString(currentSid, NativeMethods.WTSWinStationName);
+            uint currentSid = GetCurrentSessionId();
+            uint activeConsoleSid = NativeMethods.WTSGetActiveConsoleSessionId();
+            string station = QuerySessionString((int)currentSid, NativeMethods.WTSWinStationName);
             string envSession = Environment.GetEnvironmentVariable("SESSIONNAME") ?? "";
-            bool isConsole = string.Equals(station, "Console", StringComparison.OrdinalIgnoreCase)
-                || (string.IsNullOrEmpty(station) && (string.IsNullOrEmpty(envSession) || string.Equals(envSession, "Console", StringComparison.OrdinalIgnoreCase)));
+            bool isConsole = EvaluateIsConsoleSession(currentSid, activeConsoleSid, station);
             return new Dictionary<string, object> {
                 { "ok", true },
-                { "sessionId", currentSid },
+                { "sessionId", (int)currentSid },
+                { "activeConsoleSessionId", activeConsoleSid != NativeMethods.INVALID_SESSION_ID ? (int)activeConsoleSid : -1 },
                 { "station", station },
                 { "envSession", envSession },
                 { "isConsole", isConsole }
@@ -630,11 +883,10 @@ namespace MeoChildSessionHost
 
         public static Dictionary<string, object> CleanSessionPopups(string closeAppsCsv, bool forceSession)
         {
-            int currentSid = (int)GetCurrentSessionId();
-            string station = QuerySessionString(currentSid, NativeMethods.WTSWinStationName);
-            string envSession = Environment.GetEnvironmentVariable("SESSIONNAME") ?? "";
-            bool isConsole = string.Equals(station, "Console", StringComparison.OrdinalIgnoreCase)
-                || (string.IsNullOrEmpty(station) && (string.IsNullOrEmpty(envSession) || string.Equals(envSession, "Console", StringComparison.OrdinalIgnoreCase)));
+            uint currentSid = GetCurrentSessionId();
+            uint activeConsoleSid = NativeMethods.WTSGetActiveConsoleSessionId();
+            string station = QuerySessionString((int)currentSid, NativeMethods.WTSWinStationName);
+            bool isConsole = EvaluateIsConsoleSession(currentSid, activeConsoleSid, station);
 
             if (isConsole && !forceSession)
             {
@@ -746,12 +998,103 @@ namespace MeoChildSessionHost
         public static Dictionary<string, object> LogoffSessionById(int sessionId)
         {
             uint currentSid = GetCurrentSessionId();
+            uint activeConsoleSid = NativeMethods.WTSGetActiveConsoleSessionId();
             if (sessionId <= 0 || sessionId == (int)currentSid)
             {
                 return new Dictionary<string, object> {
                     { "ok", false },
                     { "skipped", true },
                     { "reason", "invalid_or_current_session" },
+                    { "sessionId", sessionId }
+                };
+            }
+            if (activeConsoleSid != NativeMethods.INVALID_SESSION_ID && sessionId == (int)activeConsoleSid)
+            {
+                return new Dictionary<string, object> {
+                    { "ok", false },
+                    { "skipped", true },
+                    { "reason", "refuse_logoff_active_console_session" },
+                    { "sessionId", sessionId }
+                };
+            }
+            // Require authoritative WTSGetChildSessionId ownership match before executing destructive WTSLogoffSession.
+            // Same-user identity alone never authorizes logging off an arbitrary or unverified session.
+            int activeChildSid = GetChildSessionId();
+            if (activeChildSid <= 0)
+            {
+                return new Dictionary<string, object> {
+                    { "ok", false },
+                    { "skipped", true },
+                    { "reason", "no_active_child_session_for_caller" },
+                    { "sessionId", sessionId }
+                };
+            }
+            if (sessionId != activeChildSid)
+            {
+                return new Dictionary<string, object> {
+                    { "ok", false },
+                    { "skipped", true },
+                    { "reason", "session_mismatch_with_active_child_session" },
+                    { "sessionId", sessionId },
+                    { "activeChildSessionId", activeChildSid }
+                };
+            }
+            string station = QuerySessionString(sessionId, NativeMethods.WTSWinStationName);
+            if (EvaluateIsConsoleSession((uint)sessionId, activeConsoleSid, station))
+            {
+                return new Dictionary<string, object> {
+                    { "ok", false },
+                    { "skipped", true },
+                    { "reason", "refuse_logoff_console_or_unverified_station" },
+                    { "sessionId", sessionId }
+                };
+            }
+            string currentUserFull = "";
+            try
+            {
+                using (var id = WindowsIdentity.GetCurrent())
+                {
+                    currentUserFull = id != null ? (id.Name ?? "") : "";
+                }
+            }
+            catch { }
+            if (string.IsNullOrWhiteSpace(currentUserFull))
+            {
+                return new Dictionary<string, object> {
+                    { "ok", false },
+                    { "skipped", true },
+                    { "reason", "unable_to_verify_current_user" },
+                    { "sessionId", sessionId }
+                };
+            }
+            string expectedDomain = "";
+            string expectedUser = currentUserFull;
+            int slash = currentUserFull.IndexOf('\\');
+            if (slash >= 0)
+            {
+                expectedDomain = currentUserFull.Substring(0, slash);
+                expectedUser = currentUserFull.Substring(slash + 1);
+            }
+            string targetUser = QuerySessionUserName(sessionId);
+            string targetDomain = QuerySessionDomainName(sessionId);
+            if (string.IsNullOrWhiteSpace(targetUser)
+                || !string.Equals(targetUser, expectedUser, StringComparison.OrdinalIgnoreCase))
+            {
+                return new Dictionary<string, object> {
+                    { "ok", false },
+                    { "skipped", true },
+                    { "reason", "target_session_user_mismatch_or_missing" },
+                    { "sessionId", sessionId }
+                };
+            }
+            if (!string.IsNullOrWhiteSpace(expectedDomain)
+                && (string.IsNullOrWhiteSpace(targetDomain)
+                    || !string.Equals(targetDomain, expectedDomain, StringComparison.OrdinalIgnoreCase)))
+            {
+                return new Dictionary<string, object> {
+                    { "ok", false },
+                    { "skipped", true },
+                    { "reason", "target_session_domain_mismatch_or_missing" },
                     { "sessionId", sessionId }
                 };
             }
@@ -779,11 +1122,16 @@ namespace MeoChildSessionHost
             var closed = new List<int>();
             var failed = new List<string>();
             uint currentSid = GetCurrentSessionId();
+            int liveChildSid = GetChildSessionId();
             var sessions = EnumerateRdpSessions();
             foreach (var s in sessions)
             {
                 int sid = Convert.ToInt32(s["sessionId"]);
-                if (sid <= 0 || sid == (int)currentSid || (keepSessionId > 0 && sid == keepSessionId)) continue;
+                // Never log off current session, caller's live WTS child session, or explicitly kept session
+                if (sid <= 0 || sid == (int)currentSid || (keepSessionId > 0 && sid == keepSessionId) || (liveChildSid > 0 && sid == liveChildSid))
+                {
+                    continue;
+                }
                 try
                 {
                     if (NativeMethods.WTSLogoffSession(NativeMethods.WTS_CURRENT_SERVER_HANDLE, sid, false))

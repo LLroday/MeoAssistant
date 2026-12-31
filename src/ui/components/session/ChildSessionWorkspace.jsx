@@ -52,6 +52,7 @@ export default function ChildSessionWorkspace({
   const [advOpen, setAdvOpen] = useState(false);
   const [savingCfg, setSavingCfg] = useState(false);
   const [pinging, setPinging] = useState(false);
+  const [retryingAgent, setRetryingAgent] = useState(false);
 
   const [resolution, setResolution] = useState('1920x1080');
   const [fps, setFps] = useState(30);
@@ -148,7 +149,20 @@ export default function ChildSessionWorkspace({
     try {
       const res = await api.disconnectChildSession({ logoff });
       if (res?.status) applyStatus(res.status);
-      toast?.(logoff ? '已断开并注销 Windows 子会话' : '已断开 Windows 子会话连接', 'info');
+      const confirmedLogoff = res?.logoffConfirmed === true || res?.status?.logoffConfirmed === true;
+      if (res?.logoffDowngraded === true || res?.status?.logoffDowngraded === true) {
+        toast?.('已断开连接，但因宿主未确认子会话 ID，已跳过会话注销（保留受管状态）', 'warn');
+      } else if (res?.skipped === true || res?.status?.skipped === true || res?.ok === false || (logoff && !confirmedLogoff)) {
+        const reason = res?.reason || res?.status?.reason || (logoff ? 'logoff_unconfirmed' : 'session_id_mismatch');
+        toast?.(
+          reason === 'session_id_mismatch'
+            ? '断开操作已跳过：当前子会话 ID 已变更，已拒绝跨会话注销，请刷新状态后重试'
+            : `断开/注销未确认完成（${reason}），已保留受管保护状态`,
+          'warn',
+        );
+      } else {
+        toast?.(logoff ? '已断开并注销 Windows 子会话' : '已断开 Windows 子会话连接', 'info');
+      }
     } catch (e) {
       toast?.(`断开连接失败：${e.message}`, 'error');
     } finally {
@@ -363,7 +377,7 @@ export default function ChildSessionWorkspace({
     try {
       const res = await api.pingChildSession();
       toast?.(
-        res?.connected ? `子会话代理在线 (PID ${res.info?.pid || '?'})` : '子会话代理当前未连接',
+        res?.connected ? `子会话代理在线 (PID ${res.info?.pid || '?'})` : (res?.error || '子会话代理当前未连接'),
         res?.connected ? 'success' : 'warn',
       );
       const st = await api.childSessionStatus();
@@ -375,11 +389,29 @@ export default function ChildSessionWorkspace({
     }
   };
 
+  const handleRetryAgent = async () => {
+    setRetryingAgent(true);
+    try {
+      const res = await api.retryChildSessionAgent();
+      if (res?.status) applyStatus(res.status);
+      toast?.(
+        res?.ok ? '已重新派发子会话代理启动请求，正在等待代理上线…' : `重新拉起代理失败：${res?.launch?.error || '请查看下方诊断信息'}`,
+        res?.ok ? 'info' : 'warn',
+      );
+    } catch (e) {
+      toast?.(`重试拉起代理失败：${e.message}`, 'error');
+    } finally {
+      setRetryingAgent(false);
+    }
+  };
+
   const cur = localStatus || {};
   const env = cur.env || null;
   const isRdpConnected = Boolean(cur.rdpConnected);
   const isRdpConnecting = Boolean(cur.rdpConnecting) || connecting;
   const isAgentOnline = Boolean(cur.agentConnected || cur.connected);
+  const agentLaunchState = isAgentOnline ? 'online' : String(cur.agentLaunchState || (isRdpConnected ? 'starting' : 'idle'));
+  const isAgentTerminalFail = isRdpConnected && !isAgentOnline && (agentLaunchState === 'failed' || agentLaunchState === 'timeout');
   const isConnectedAny = isRdpConnected || isAgentOnline;
 
   const headerSubtitle = !env
@@ -393,7 +425,11 @@ export default function ChildSessionWorkspace({
     : (isRdpConnected && isAgentOnline)
       ? `已连接（子会话 #${cur.childSessionId ?? '—'} · 代理在线）`
       : isRdpConnected
-        ? `已连接 RDP（子会话 #${cur.childSessionId ?? '—'} · 等待代理上线…）`
+        ? agentLaunchState === 'failed'
+          ? `已连接 RDP（子会话 #${cur.childSessionId ?? '—'} · 代理拉起失败）`
+          : agentLaunchState === 'timeout'
+            ? `已连接 RDP（子会话 #${cur.childSessionId ?? '—'} · 代理上线超时）`
+            : `已连接 RDP（子会话 #${cur.childSessionId ?? '—'} · 等待代理上线…）`
         : isAgentOnline
           ? `代理已连接（PID ${cur.agentInfo?.pid || '—'}）`
           : '未连接';
@@ -509,6 +545,14 @@ export default function ChildSessionWorkspace({
                 </span>
               </div>
             )}
+            {env?.hasCompatRunAsAdmin && (
+              <div className="cs-kv-row">
+                <span className="cs-kv-label">兼容性提权标记：</span>
+                <span className="cs-kv-val err">
+                  检测到 RUNASADMIN 兼容标记（可能导致子会话代理拉起报 740），请点击右上角「一键修复」自动清理
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="cs-env-notes">
@@ -536,9 +580,21 @@ export default function ChildSessionWorkspace({
         <section className="cs-card">
           <div className="cs-card-head">
             <h2 className="cs-card-title">本地回环 RDP 会话控制</h2>
-            <span className={`cs-pill ${isConnectedAny ? 'ok' : (isRdpConnecting ? 'info' : 'muted')}`}>
-              {isRdpConnecting ? <Loader2 size={12} className="spin" /> : isConnectedAny ? <CheckCircle2 size={12} /> : <XCircle size={12} />}
-              {isRdpConnecting ? '连接中' : isConnectedAny ? '已连接' : '未连接'}
+            <span className={`cs-pill ${isAgentTerminalFail ? 'warn' : (isConnectedAny ? 'ok' : (isRdpConnecting ? 'info' : 'muted'))}`}>
+              {isRdpConnecting
+                ? <Loader2 size={12} className="spin" />
+                : isAgentTerminalFail
+                  ? <AlertTriangle size={12} />
+                  : isConnectedAny
+                    ? <CheckCircle2 size={12} />
+                    : <XCircle size={12} />}
+              {isRdpConnecting
+                ? '连接中'
+                : isAgentTerminalFail
+                  ? '代理异常'
+                  : isConnectedAny
+                    ? '已连接'
+                    : '未连接'}
             </span>
           </div>
 
@@ -546,7 +602,7 @@ export default function ChildSessionWorkspace({
             <div className="cs-form-row">
               <label className="cs-form-label">连接状态：</label>
               <div className="cs-form-val">
-                <span className={`cs-status-text ${isConnectedAny ? 'ok' : ''}`}>{connStatusLabel}</span>
+                <span className={`cs-status-text ${isAgentTerminalFail ? 'warn' : (isConnectedAny ? 'ok' : '')}`}>{connStatusLabel}</span>
               </div>
             </div>
 
@@ -665,6 +721,12 @@ export default function ChildSessionWorkspace({
                 <span>{cur.lastError}</span>
               </div>
             )}
+            {isRdpConnected && !isAgentOnline && cur.lastAgentDiagnostics && (
+              <div className="cs-alert-err">
+                <AlertTriangle size={14} />
+                <span>代理启动诊断：{cur.lastAgentDiagnostics}</span>
+              </div>
+            )}
 
             <div className="cs-action-bar">
               <button
@@ -676,6 +738,19 @@ export default function ChildSessionWorkspace({
                 {isRdpConnecting ? <Loader2 size={14} className="spin" /> : <Plug size={14} />}
                 {isRdpConnecting ? '正在连接…' : '连接子会话'}
               </button>
+
+              {isRdpConnected && !isAgentOnline && (
+                <button
+                  type="button"
+                  className={isAgentTerminalFail ? 'btn primary' : 'btn'}
+                  disabled={retryingAgent || disconnecting}
+                  onClick={handleRetryAgent}
+                  title="重新向当前子会话派发代理启动请求"
+                >
+                  {retryingAgent ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
+                  重试拉起代理
+                </button>
+              )}
 
               <button
                 type="button"

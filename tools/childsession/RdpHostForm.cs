@@ -891,9 +891,24 @@ namespace MeoChildSessionHost
             return GetStatus();
         }
 
-        public Dictionary<string, object> DisconnectSession(bool logoffSession = false)
+        public Dictionary<string, object> DisconnectSession(bool logoffSession = false, int expectedSessionId = 0, bool allowConflictOnHostShutdown = false)
         {
-            int sidToLogoff = _childSessionId > 0 ? _childSessionId : EnvDiagnostics.GetChildSessionId();
+            int liveSid = EnvDiagnostics.GetChildSessionId();
+            bool internalConflict = _childSessionId > 0 && liveSid > 0 && _childSessionId != liveSid;
+            bool cachedMismatch = expectedSessionId > 0 && _childSessionId > 0 && _childSessionId != expectedSessionId;
+            bool liveMismatch = expectedSessionId > 0 && liveSid > 0 && liveSid != expectedSessionId;
+            // Reject conflicting cached vs live WTS SIDs UNCONDITIONALLY (regardless of expectedSessionId),
+            // as well as mismatches against expectedSessionId, BEFORE COM Disconnect or LogoffSessionById!
+            if (cachedMismatch || liveMismatch || (internalConflict && !allowConflictOnHostShutdown))
+            {
+                var skipped = GetStatus();
+                skipped["ok"] = false;
+                skipped["skipped"] = true;
+                skipped["reason"] = "session_id_mismatch";
+                skipped["logoffRequested"] = logoffSession;
+                skipped["logoffConfirmed"] = false;
+                return skipped;
+            }
             if (_rdpHost != null && (_connected || _connecting))
             {
                 try
@@ -902,20 +917,61 @@ namespace MeoChildSessionHost
                 }
                 catch { }
             }
-            if (logoffSession && sidToLogoff > 0 && sidToLogoff != (int)EnvDiagnostics.GetCurrentSessionId())
+            // Require a positive, explicitly verified expectedSessionId before logging off a Windows session.
+            // Missing ownership (expectedSessionId <= 0) is treated strictly as disconnect-only.
+            Dictionary<string, object> logoffRes = null;
+            bool logoffConfirmed = false;
+            if (logoffSession && expectedSessionId > 0)
             {
                 try
                 {
-                    NativeMethods.WTSLogoffSession(NativeMethods.WTS_CURRENT_SERVER_HANDLE, sidToLogoff, false);
+                    logoffRes = EnvDiagnostics.LogoffSessionById(expectedSessionId);
+                    logoffConfirmed = logoffRes != null
+                        && logoffRes.ContainsKey("ok")
+                        && Convert.ToBoolean(logoffRes["ok"])
+                        && !(logoffRes.ContainsKey("skipped") && Convert.ToBoolean(logoffRes["skipped"]));
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    logoffRes = new Dictionary<string, object> {
+                        { "ok", false },
+                        { "error", ex.Message }
+                    };
+                }
             }
             _connected = false;
             _connecting = false;
             _childSessionId = -1;
             _previewVisible = false;
             ApplyWindowStyle();
-            return GetStatus();
+            var res = GetStatus();
+            res["logoffRequested"] = logoffSession;
+            res["logoffConfirmed"] = logoffConfirmed;
+            if (logoffSession && expectedSessionId > 0 && !logoffConfirmed)
+            {
+                res["ok"] = false;
+                if (logoffRes != null && logoffRes.ContainsKey("skipped") && Convert.ToBoolean(logoffRes["skipped"]))
+                {
+                    res["logoffSkipped"] = true;
+                }
+                if (logoffRes != null && logoffRes.ContainsKey("reason"))
+                {
+                    res["logoffReason"] = logoffRes["reason"];
+                }
+                if (logoffRes != null && logoffRes.ContainsKey("win32Error"))
+                {
+                    res["logoffWin32Error"] = logoffRes["win32Error"];
+                }
+                if (logoffRes != null && logoffRes.ContainsKey("error"))
+                {
+                    res["logoffError"] = logoffRes["error"];
+                }
+                else if (logoffRes != null && logoffRes.ContainsKey("win32Error"))
+                {
+                    res["logoffError"] = "WTSLogoffSession failed (Win32=" + logoffRes["win32Error"] + ")";
+                }
+            }
+            return res;
         }
 
         public Dictionary<string, object> SetPreview(bool show)
@@ -927,14 +983,20 @@ namespace MeoChildSessionHost
 
         public Dictionary<string, object> GetStatus()
         {
-            int liveSid = EnvDiagnostics.GetChildSessionId();
-            if (_connected && liveSid > 0) _childSessionId = liveSid;
+            int liveSid = _connected ? EnvDiagnostics.GetChildSessionId() : -1;
+            // Preserve conflicting cached SID evidence on passive status reads: only populate _childSessionId when unknown
+            bool sidConflict = _connected && _childSessionId > 0 && liveSid > 0 && _childSessionId != liveSid;
+            if (_connected && _childSessionId <= 0 && liveSid > 0) _childSessionId = liveSid;
+            int activeSid = _connected ? (liveSid > 0 ? liveSid : _childSessionId) : -1;
             return new Dictionary<string, object> {
                 { "ok", true },
                 { "connected", _connected },
                 { "connecting", _connecting },
                 { "previewVisible", _previewVisible },
-                { "childSessionId", _childSessionId > 0 ? (object)_childSessionId : (liveSid > 0 ? (object)liveSid : null) },
+                { "childSessionId", activeSid > 0 ? (object)activeSid : null },
+                { "cachedChildSessionId", _childSessionId > 0 ? (object)_childSessionId : null },
+                { "liveChildSessionId", liveSid > 0 ? (object)liveSid : null },
+                { "sessionIdConflict", sidConflict },
                 { "width", _width },
                 { "height", _height },
                 { "cleanShell", _cleanShell },
@@ -948,7 +1010,7 @@ namespace MeoChildSessionHost
             TransientStartupGuard.Disarm();
             StopStartupDisarmTimer();
             StopMainPopupShield();
-            try { DisconnectSession(false); } catch { }
+            try { DisconnectSession(false, 0, true); } catch { }
             try { if (_rdpHost != null) _rdpHost.DetachEvents(); } catch { }
             _allowRealClose = true;
             try { Close(); } catch { }

@@ -31,7 +31,7 @@ async function releaseRunDevices(run, { releaseRunCaptures, childSession, winhel
   await Promise.all(cleanup);
   run.mockCapture = null;
   run.usedHud = run.usedOverlay = false;
-  if (remote) await attempt(run, '登记子会话结束', () => childSession?.notifyRunFinished?.());
+  if (remote) await attempt(run, '登记子会话结束', () => childSession?.notifyRunFinished?.(run.childRunToken));
 }
 
 function sendFinishedNotification(run, notifications, imageBase64) {

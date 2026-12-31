@@ -114,7 +114,15 @@ function registerChildSessionRoutes(router) {
       const status = await ctx.services.childSession.disconnect({
         logoff: body?.logoff ?? null,
       });
-      sendJson(ctx.res, 200, { ok: true, status });
+      sendJson(ctx.res, 200, {
+        ok: status?.ok !== false && status?.skipped !== true,
+        skipped: status?.skipped === true,
+        logoffConfirmed: status?.logoffConfirmed === true,
+        logoffDowngraded: status?.logoffDowngraded === true,
+        ...(status?.win32Error !== undefined ? { win32Error: status.win32Error } : {}),
+        reason: status?.reason || '',
+        status,
+      });
     } catch (e) {
       sendError(ctx.res, 400, e.message || String(e));
     }
@@ -182,6 +190,15 @@ function registerChildSessionRoutes(router) {
       sendJson(ctx.res, 200, res);
     } catch (e) {
       sendError(ctx.res, 500, e.message || String(e));
+    }
+  });
+
+  router.add('POST', '/api/child-session/retry-agent', async (ctx) => {
+    try {
+      const res = await ctx.services.childSession.retryAgentLaunch();
+      sendJson(ctx.res, 200, res);
+    } catch (e) {
+      sendError(ctx.res, 400, e.message || String(e));
     }
   });
 }

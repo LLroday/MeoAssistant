@@ -409,6 +409,7 @@ export const api = {
   installChildSessionAutostart: () => request('/api/child-session/autostart/install', { method: 'POST' }),
   removeChildSessionAutostart: () => request('/api/child-session/autostart/remove', { method: 'POST' }),
   pingChildSession: () => request('/api/child-session/ping', { method: 'POST' }),
+  retryChildSessionAgent: () => request('/api/child-session/retry-agent', { method: 'POST' }),
 
   // Quick Material Collections
   collectorContext: () => request('/api/collections/context'),
