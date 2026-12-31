@@ -604,6 +604,10 @@ HANDLERS['vision.feature_match'] = async (ctx, node, p, inputs) => {
 };
 
 HANDLERS['vision.detect_onnx'] = async (ctx, node, p, inputs) => {
+  const modelPath = ctx.render(text(p.modelPath, '')).trim();
+  if (!modelPath) {
+    throw new NodeError('vision.detect_onnx 需要提供 modelPath（相对 data/ 或 data/user-data/ 的 .onnx 路径）');
+  }
   if (ctx.dryRun && !ctx.window && !ctx.windowTitle()) {
     return new Result(null, { found: false, count: 0, x: 0, y: 0, label: '', score: 0, boxes: [] });
   }
@@ -615,7 +619,7 @@ HANDLERS['vision.detect_onnx'] = async (ctx, node, p, inputs) => {
   const labels = text(p.labels, '').split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean);
   const raw = await ctx.host.detectOnnx({
     captureId: cap.captureId,
-    modelPath: ctx.render(text(p.modelPath, '')).trim(),
+    modelPath,
     region: toPhysicalRegion(regionOf(inputs, p), sc),
     confidence: num(p.confidence, 0.35),
     iou: num(p.iou, 0.45),

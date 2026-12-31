@@ -805,12 +805,16 @@ function createMeoSdk(ctx, nodeId = null) {
     },
     detectOnnx: async (modelPath, opts = {}) => {
       await guard();
+      const mp = text(modelPath, '').trim();
+      if (!mp) {
+        throw new NodeError('meo.detectOnnx 需要提供 modelPath（相对 data/ 或 data/user-data/ 的 .onnx 路径）');
+      }
       if (typeof ctx.host.detectOnnx !== 'function') {
         throw new NodeError('当前宿主不支持 detectOnnx（需要 Tier 1 Pro 视觉内核）');
       }
       const o = (typeof opts === 'object' && opts) ? opts : {};
       const params = {
-        modelPath: text(modelPath, ''),
+        modelPath: mp,
         region: text(o.region, ''),
         confidence: num(o.confidence, 0.35),
         iou: num(o.iou, 0.45),
@@ -818,14 +822,30 @@ function createMeoSdk(ctx, nodeId = null) {
         maxResults: integer(o.maxResults, 50),
         labels: Array.isArray(o.labels) ? o.labels : [],
       };
+      let sc = null;
       if (o.sourceKey) {
         params.sourceKey = text(o.sourceKey, '');
+      } else if (o.captureId !== undefined && o.captureId !== null && o.captureId !== '' && o.captureId !== 0) {
+        const cid = integer(o.captureId, 0);
+        if (cid <= 0) {
+          throw new NodeError('meo.detectOnnx 的 captureId 必须为正整数');
+        }
+        params.captureId = cid;
+        const capMeta = (ctx.captureCache && integer(ctx.captureCache.captureId, 0) === cid)
+          ? ctx.captureCache
+          : (ctx.window || null);
+        sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(capMeta) : null;
       } else {
         const cap = await ctx.capture(o.fresh !== false);
         if (!cap) return { found: false, count: 0, boxes: [] };
         params.captureId = cap.captureId;
+        sc = typeof ctx.getCoordScale === 'function' ? ctx.getCoordScale(cap) : null;
       }
-      return ctx.host.detectOnnx(params);
+      if (sc?.active) {
+        params.region = toPhysicalRegion(params.region, sc);
+      }
+      const raw = await ctx.host.detectOnnx(params);
+      return toLogicalBoxResult(raw, sc);
     },
     ocr: async (region = '', opts = {}) => {
       await guard();

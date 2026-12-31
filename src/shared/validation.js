@@ -86,6 +86,47 @@ function stripCommentsAndStrings(src) {
   return out;
 }
 
+function stripCommentsOnly(src) {
+  let out = '';
+  const s = String(src || '');
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    const next = s[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < s.length && s[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i += 1;
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      const q = ch;
+      out += q;
+      i += 1;
+      while (i < s.length) {
+        if (s[i] === '\\') {
+          out += s.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        out += s[i];
+        const done = s[i] === q;
+        i += 1;
+        if (done) break;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 /** Extract the balanced argument text of the first inline `meo.nav.<method>(...)` call. */
 function findNavCallArgs(src, methodName) {
   const re = new RegExp(`\\bmeo\\s*\\.\\s*nav\\s*\\.\\s*${methodName}\\s*\\(`);
@@ -228,6 +269,16 @@ function lintMeoScript(rawCode, label, nodeId, issues, flow) {
       if (!/\b(automationId|name|controlType|className)\b/.test(body)) {
         issues.push(issue('error', `${label}调用 meo.ui.controlAction 至少需要提供 automationId / name / controlType / className 之一`, nodeId));
       }
+    }
+  }
+
+  // 2e. GAP-152 meo.detectOnnx Fail-Loud static linting
+  if (/\bmeo\s*\.\s*detectOnnx\s*\(\s*\)/.test(cleaned)) {
+    issues.push(issue('error', `${label}调用 meo.detectOnnx() 缺少必填 modelPath（相对 data/ 或 data/user-data/ 的 .onnx 路径）`, nodeId));
+  } else if (/\bmeo\s*\.\s*detectOnnx\s*\(/.test(cleaned)) {
+    const noComments = stripCommentsOnly(code);
+    if (/\bmeo\s*\.\s*detectOnnx\s*\(\s*(?:(['"`])\s*\1|null|undefined)\s*[,)]/.test(noComments)) {
+      issues.push(issue('error', `${label}调用 meo.detectOnnx 的 modelPath 不能为空（请填写相对 data/ 或 data/user-data/ 的 .onnx 路径）`, nodeId));
     }
   }
   for (const m of cleaned.matchAll(/\bmeo\s*\.\s*sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)/g)) {
@@ -1227,6 +1278,11 @@ function validate(flow, optsOrAssets = {}, maybeFlowIds = null) {
       if (!isExpr(checks)) {
         const problems = inspectChecks(checks, { cdp: flow.settings?.input_mode === 'cdp', assetExists: opts.assetExists });
         for (const msg of problems) issues.push(issue('error', msg, n.id));
+      }
+    }
+    if (n.type === 'vision.detect_onnx') {
+      if (!isExpr(values.modelPath) && !text(values.modelPath).trim()) {
+        issues.push(issue('error', 'ONNX AI 目标检测必须填写 modelPath（相对 data/ 或 data/user-data/ 的 .onnx 路径）', n.id));
       }
     }
     if (n.type === 'vision.read_number') {

@@ -434,12 +434,18 @@ add({
     pin('boxes', '全部目标框', 'json'),
   ],
   props: [
-    prop('modelPath', 'ONNX 模型路径', 'text', '', { placeholder: '如 models/detector_v8.onnx（相对 data/ 或绝对路径）' }),
+    prop('modelPath', 'ONNX 模型路径', 'text', '', {
+      placeholder: '如 models/detector_v8.onnx（相对 data/ 或 data/user-data/）',
+      help: '必填；填写相对 data/ 或 data/user-data/ 的 .onnx 模型路径（亦支持绝对路径）',
+    }),
     { ...REGION_PROP },
     prop('confidence', '置信度阈值', 'number', 0.35, { min: 0.05, max: 0.99, step: 0.05 }),
     prop('iou', 'NMS IoU 阈值', 'number', 0.45, { min: 0.05, max: 0.95, step: 0.05 }),
-    prop('imgSize', '输入尺寸(px)', 'number', 640, { min: 128, max: 1920, step: 32 }),
-    prop('labels', '类别标签(逗号分隔)', 'textarea', '', { placeholder: '如 rare_target,chest,boss' }),
+    prop('imgSize', '输入尺寸(px)', 'number', 640, { min: 128, max: 1920, step: 32, help: '模型静态输入维度会自动读取，仅在动态输入时作为回退尺寸' }),
+    prop('labels', '类别标签映射(逗号分隔)', 'textarea', '', {
+      placeholder: '如 target,chest,boss（按 classId 0,1,2... 顺序映射）',
+      help: '按模型输出 classId（0 起）依次映射为输出 label 名称，不作为过滤条件',
+    }),
   ],
   keywords: 'onnx yolo ai detect object 3d 深度学习 目标检测 稀有目标 怪物 模型',
 });
